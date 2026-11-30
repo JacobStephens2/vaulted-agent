@@ -40,6 +40,18 @@ impl BwSecret {
         }
     }
 
+    /// The exact identity keys shared by listing lookup and Refs file merge.
+    pub(crate) fn match_keys(&self) -> [BwRef<'_>; 3] {
+        [
+            BwRef::Id(&self.id),
+            BwRef::Name(&self.key),
+            BwRef::Project {
+                project: &self.project,
+                key: &self.key,
+            },
+        ]
+    }
+
     /// `  (project: P)`, or nothing for a secret in no project: the suffix a
     /// listing line names the project with.
     pub fn project_note(&self) -> String {
@@ -52,7 +64,7 @@ impl BwSecret {
 }
 
 /// A well-formed Bitwarden reference: one of the four forms.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BwRef<'a> {
     /// `UUID` or `uuid:UUID`.
     Id(&'a str),
@@ -108,11 +120,7 @@ impl<'a> BwRef<'a> {
     /// True when this reference selects `secret`: the same id, the same key
     /// for `name:`, the same project and key for `project:`.
     pub fn selects(&self, secret: &BwSecret) -> bool {
-        match *self {
-            BwRef::Id(id) => secret.id == id,
-            BwRef::Name(key) => secret.key == key,
-            BwRef::Project { project, key } => secret.project == project && secret.key == key,
-        }
+        secret.match_keys().contains(self)
     }
 }
 

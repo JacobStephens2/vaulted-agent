@@ -42,9 +42,9 @@ the maintenance verb (ADR-0003).
 
 Three consequences follow, and they are the whole feature:
 
-1. **Merge stops double-mapping a renamed secret.** `text_has_secret` counts a
-   recorded UUID as "this secret is already mapped", so the new key does not get
-   a second line.
+1. **Merge stops double-mapping a renamed secret.** The Refs file writer treats
+   a valid Source recording as an existing ID match, independently of the
+   primary reference. The new key therefore does not get a second line.
 2. **The scan gains a verdict between resolvable and dangling.** A reference
    matching nothing whose recorded UUID *is* in the listing is `Renamed`, and it
    carries the key that secret has now.
