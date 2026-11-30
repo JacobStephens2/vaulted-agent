@@ -37,14 +37,13 @@ The reference stays in `name:` form. Readability is why that form was chosen,
 and the UUID is metadata about the line rather than the thing being resolved.
 
 `setup` and `refresh` both generate lines, so both write recordings. Only
-`refresh` ever acts on one: fixing a manifest is maintenance, and `refresh` is
-the maintenance verb (ADR-0003).
+`refresh` repairs a mapping based on its recording (ADR-0003).
 
 Three consequences follow, and they are the whole feature:
 
-1. **Merge stops double-mapping a renamed secret.** `text_has_secret` counts a
-   recorded UUID as "this secret is already mapped", so the new key does not get
-   a second line.
+1. **Merge stops double-mapping a renamed secret.** The Refs file writer treats
+   a valid Source recording as an existing ID match, independently of the
+   primary reference. The new key therefore does not get a second line.
 2. **The scan gains a verdict between resolvable and dangling.** A reference
    matching nothing whose recorded UUID *is* in the listing is `Renamed`, and it
    carries the key that secret has now.
@@ -126,10 +125,10 @@ would silently truncate a password.
   about to do, because a removal and a repair are not the same act.
 - A placeholder UUID records nothing. Invariant 4 keeps placeholders loud, and a
   zero UUID must never be the evidence that turns a line into a rename.
-- A recorded UUID is consulted only for a reference that already failed to
-  match. A working mapping is never reclassified on the strength of a stale
-  recording, so a hand-edited line whose comment went out of date stays working
-  and stays untouched.
+- When the scan classifies existing mappings, it consults a recorded UUID only
+  for a reference that already failed to match. A working mapping is never
+  reclassified on the strength of a stale recording, so a hand-edited line whose
+  comment went out of date stays working and stays untouched.
 - Deletion is still prune's case. The recording proves a rename only while the
   secret is still visible to the manager token.
 - A repair cannot introduce a duplicate variable, because it keeps the variable

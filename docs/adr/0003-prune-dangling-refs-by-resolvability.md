@@ -36,10 +36,10 @@ requires `--prune` or an interactive confirmation, defaulting to no).
 
 ## The tension this record exists for
 
-Story #14 established the opposite instinct. `write_refs_merge` deliberately
-refuses to append a second mapping under a VAR the operator already pinned, and
-`text_has_var` exists for no other reason. Read quickly, #14 says *operator lines
-are not refresh's to touch*, and this ADR says refresh may delete one.
+Story #14 established the opposite instinct. The Refs file writer checks the
+existing variable names during merge and skips any addition under a VAR the
+operator already pinned. Read quickly, #14 says *operator lines are not
+refresh's to touch*, and this ADR says refresh may delete one.
 
 They do not actually conflict, and the distinction is the whole decision:
 

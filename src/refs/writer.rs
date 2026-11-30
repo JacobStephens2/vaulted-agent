@@ -17,6 +17,7 @@ use crate::bitwarden::{
     BwRef, BwSecret,
 };
 use crate::error::{Error, Result};
+use crate::manifest_entry;
 use crate::onepassword::OpRef;
 
 /// Merge into what is there, or regenerate the file.
@@ -112,15 +113,6 @@ impl Mapping {
             },
         }
     }
-
-    /// True when the Refs file text already maps this mapping's secret, under
-    /// any variable.
-    fn already_mapped(&self, text: &str) -> bool {
-        match &self.identity {
-            Identity::Bitwarden(secret) => text_has_secret(text, secret),
-            Identity::OnePassword { reference } => text_has_reference(text, reference),
-        }
-    }
 }
 
 /// What one write did.
@@ -188,24 +180,7 @@ pub fn write_refs(
         RefsStyle::Bitwarden => split_glued_bitwarden_text(&existing),
         RefsStyle::OnePassword { .. } => (existing, 0),
     };
-    let mut new_lines = String::new();
-    let mut added = 0usize;
-    // Variables claimed earlier in this run; the file's own are checked by
-    // `text_has_var`.
-    let mut claimed = HashSet::new();
-    for m in mappings {
-        if m.already_mapped(&existing) {
-            continue;
-        }
-        // Story #14: never append a second mapping under a VAR the operator
-        // already pinned.
-        if text_has_var(&existing, &m.var) || !claimed.insert(m.var.as_str()) {
-            continue;
-        }
-        new_lines.push_str(&m.line);
-        new_lines.push('\n');
-        added += 1;
-    }
+    let (new_lines, added) = new_mapping_lines(&existing, mappings);
     if added == 0 && recovered == 0 && fresh.is_empty() {
         return Ok(RefsWrite::default());
     }
@@ -283,57 +258,86 @@ fn replace_body(mappings: &[Mapping], style: RefsStyle, source: &str) -> (String
     (body, added)
 }
 
-/// True if the refs file already maps this secret: a line whose reference
-/// selects it (same id, same key for `name:`, same project and key for
-/// `project:`), or whose source recording names its id.
-///
-/// The reference is parsed as the launch parses it, so `project:P/a/b` maps
-/// key `a/b` in project `P`. Listing-free: the secret record is all it needs.
-///
-/// Reads values as the launch does, so `A="name:KEY"` counts as mapping `KEY`.
-fn text_has_secret(text: &str, secret: &BwSecret) -> bool {
-    crate::manifest_entry::parse(text).entries.iter().any(|e| {
-        let v = e.value.as_str();
-        // A recorded UUID is the secret's identity, so a line still mapping it
-        // under its old key counts as mapped. Without this the rename would
-        // come back as "1 dangling, 1 new" — the outcome ADR-0004 exists to
-        // replace.
-        (!secret.id.is_empty() && recorded_uuid(v) == Some(secret.id.as_str()))
-            || BwRef::parse(reference_of(v)).is_ok_and(|r| r.selects(secret))
-    })
+/// Select the lines to append in candidate order, keeping the first eligible
+/// mapping for each new variable.
+fn new_mapping_lines(existing: &str, mappings: &[Mapping]) -> (String, usize) {
+    if mappings.is_empty() {
+        return (String::new(), 0);
+    }
+    let parsed = manifest_entry::parse(existing);
+    let index = ExistingMappings::new(&parsed.entries);
+    let mut lines = String::new();
+    let mut claimed = HashSet::new();
+    for m in mappings {
+        // Story #14 protects operator-pinned variables. A candidate only
+        // claims its variable after both checks against the file pass.
+        if index.contains_identity(&m.identity)
+            || index.variables.contains(m.var.as_str())
+            || !claimed.insert(m.var.as_str())
+        {
+            continue;
+        }
+        lines.push_str(&m.line);
+        lines.push('\n');
+    }
+    (lines, claimed.len())
 }
 
-/// True if a VAR= line already exists (protects hand-edited custom mappings; story #14).
-fn text_has_var(text: &str, var: &str) -> bool {
-    crate::manifest_entry::parse(text)
-        .entries
-        .iter()
-        .any(|e| e.var == var)
+/// Membership of mappings already in the file, before any candidates are
+/// accepted. The candidate Backend determines which reference keys to check.
+#[derive(Default)]
+struct ExistingMappings<'a> {
+    variables: HashSet<&'a str>,
+    bitwarden: HashSet<BwRef<'a>>,
+    onepassword: HashSet<OpMatchKey<'a>>,
 }
 
-/// A reference reduced to the field it identifies (`OpRef::canonical`), so a
-/// generated mapping can be recognised in a manifest an operator wrote by hand.
-///
-/// Comparing the strings byte for byte instead reports "not present" for a
-/// field the manifest already maps under the other form, and merge appends a
-/// second mapping under the generated name. On a 60-item vault that was 81
-/// duplicate variables, every one of them a live credential in the agent's
-/// environment twice.
-fn canonical_reference(reference: &str) -> String {
-    match OpRef::parse(reference) {
-        Some(r) => r.canonical().to_string(),
-        None => reference.to_string(),
+impl<'a> ExistingMappings<'a> {
+    fn new(entries: &'a [manifest_entry::Entry]) -> Self {
+        let mut index = Self::default();
+        for entry in entries {
+            index.variables.insert(entry.var.as_str());
+            let value = entry.value.as_str();
+            if let Ok(reference) = BwRef::parse(reference_of(value)) {
+                index.bitwarden.insert(reference);
+            }
+            // A Source recording also represents its secret, even if the
+            // primary reference is malformed or selects another secret.
+            if let Some(id) = recorded_uuid(value) {
+                index.bitwarden.insert(BwRef::Id(id));
+            }
+            index.onepassword.insert(OpMatchKey::new(value));
+        }
+        index
+    }
+
+    fn contains_identity(&self, identity: &Identity) -> bool {
+        match identity {
+            Identity::Bitwarden(secret) => secret
+                .match_keys()
+                .iter()
+                .any(|key| self.bitwarden.contains(key)),
+            Identity::OnePassword { reference } => {
+                self.onepassword.contains(&OpMatchKey::new(reference))
+            }
+        }
     }
 }
 
-/// True if the refs file already points at this field, under any name and
-/// through either the section-qualified or the unqualified form.
-fn text_has_reference(text: &str, reference: &str) -> bool {
-    let want = canonical_reference(reference);
-    crate::manifest_entry::parse(text)
-        .entries
-        .iter()
-        .any(|e| canonical_reference(&e.value) == want)
+/// The canonical 1Password field or the exact text outside the grammar.
+#[derive(PartialEq, Eq, Hash)]
+enum OpMatchKey<'a> {
+    Reference(OpRef<'a>),
+    Raw(&'a str),
+}
+
+impl<'a> OpMatchKey<'a> {
+    fn new(value: &'a str) -> Self {
+        match OpRef::parse(value) {
+            Some(reference) => Self::Reference(reference.canonical()),
+            None => Self::Raw(value),
+        }
+    }
 }
 
 /// Split every glued mapping in a refs file. Unchanged bytes when there is
@@ -467,33 +471,28 @@ mod tests {
 
     #[test]
     fn substring_uuid_in_comment_is_not_a_hit() {
-        let text = "# note about 00000000-0000-0000-0000-000000000001\nOPENAI=name:other\n";
-        assert!(!text_has_secret(
-            text,
-            &BwSecret::new(
-                "00000000-0000-0000-0000-000000000001",
-                "openai-api-key",
-                "tools"
-            )
-        ));
-    }
-
-    #[test]
-    fn name_ref_line_is_a_hit() {
-        let text = "OPENAI_API_KEY=name:openai-api-key\n";
-        assert!(text_has_secret(
-            text,
-            &BwSecret::new("id-x", "openai-api-key", "tools")
-        ));
-    }
-
-    #[test]
-    fn bare_uuid_value_is_a_hit() {
-        let text = "X=00000000-0000-0000-0000-000000000099\n";
-        assert!(text_has_secret(
-            text,
-            &BwSecret::new("00000000-0000-0000-0000-000000000099", "anything", "")
-        ));
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("bws.refs");
+        fs::write(
+            &p,
+            "# note about 00000000-0000-0000-0000-000000000001\nOPENAI=name:other\n",
+        )
+        .unwrap();
+        let m = bw(&[("00000000-0000-0000-0000-000000000001", "openai-api-key")]);
+        assert_eq!(
+            merge(&p, &m, RefsStyle::Bitwarden),
+            RefsWrite {
+                added: 1,
+                ..RefsWrite::default()
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(&p).unwrap(),
+            "# note about 00000000-0000-0000-0000-000000000001\n\
+             OPENAI=name:other\n\n\n\
+             # --- appended by test ---\n\
+             OPENAI_API_KEY=name:openai-api-key # uuid:00000000-0000-0000-0000-000000000001\n"
+        );
     }
 
     #[test]
@@ -603,20 +602,33 @@ mod tests {
     }
 
     #[test]
-    fn merge_never_claims_a_var_twice_in_one_run() {
+    fn merge_claims_a_var_only_for_the_first_eligible_mapping() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("op.refs");
         fs::write(&p, "PINNED=op://V/p/f\n").unwrap();
         let out = merge(
             &p,
-            &op(&[("A_KEY", "op://V/a/one"), ("A_KEY", "op://V/a/two")]),
+            &op(&[
+                ("A_KEY", "op://V/p/f"),
+                ("A_KEY", "op://V/a/one"),
+                ("A_KEY", "op://V/a/two"),
+                ("B_KEY", "op://V/a/one"),
+            ]),
             op_style(&[]),
         );
-        assert_eq!(out.added, 1);
-        let body = fs::read_to_string(&p).unwrap();
         assert_eq!(
-            mapping_lines(&body),
-            vec!["PINNED=op://V/p/f", "A_KEY=op://V/a/one"]
+            out,
+            RefsWrite {
+                added: 2,
+                ..RefsWrite::default()
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(&p).unwrap(),
+            "PINNED=op://V/p/f\n\n\n\
+             # --- appended by test ---\n\
+             A_KEY=op://V/a/one\n\
+             B_KEY=op://V/a/one\n"
         );
     }
 
@@ -628,9 +640,7 @@ mod tests {
         let before = "OPENAI_API_KEY=uuid:00000000-0000-0000-0000-000000000009\n";
         fs::write(&p, before).unwrap();
         let m = bw(&[("other-id", "openai.api.key")]);
-        assert_eq!(m[0].var, "OPENAI_API_KEY");
-        assert!(!m[0].already_mapped(before));
-        assert_eq!(merge(&p, &m, RefsStyle::Bitwarden).added, 0);
+        assert_eq!(merge(&p, &m, RefsStyle::Bitwarden), RefsWrite::default());
         assert_eq!(fs::read_to_string(&p).unwrap(), before);
     }
 
@@ -665,11 +675,37 @@ mod tests {
         // A genuinely different field on the same item is still added.
         let other = op(&[("ITEM_TOKEN", "op://V/item/add more/token")]);
         assert_eq!(merge(&q, &other, op_style(&[])).added, 1);
-        // An operator-named section is not a default one, so it is not folded
-        // away and two such fields stay distinct.
+    }
+
+    #[test]
+    fn op_merge_keeps_named_sections_case_and_raw_references_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("op.refs");
+        fs::write(&p, "PINNED=op://V/host/mysql/password\nRAW='op://V/host'\n").unwrap();
+        let m = op(&[
+            ("SAME_SECTION", "op://V/host/mysql/password"),
+            ("SAME_RAW", "op://V/host"),
+            ("DEFAULT_SECTION", "op://V/host/password"),
+            ("SECTION_CASE", "op://V/host/MySQL/password"),
+            ("VAULT_CASE", "op://v/host/mysql/password"),
+            ("RAW_CASE", "op://V/HOST"),
+        ]);
         assert_eq!(
-            canonical_reference("op://V/host/mysql/password"),
-            "op://V/host/mysql/password"
+            merge(&p, &m, op_style(&[])),
+            RefsWrite {
+                added: 4,
+                ..RefsWrite::default()
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(&p).unwrap(),
+            "PINNED=op://V/host/mysql/password\n\
+             RAW='op://V/host'\n\n\n\
+             # --- appended by test ---\n\
+             DEFAULT_SECTION=op://V/host/password\n\
+             SECTION_CASE=op://V/host/MySQL/password\n\
+             VAULT_CASE=op://v/host/mysql/password\n\
+             RAW_CASE=op://V/HOST\n"
         );
     }
 
@@ -851,13 +887,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("bws.refs");
         let u = "00000000-0000-0000-0000-000000000001";
-        fs::write(
-            &p,
-            format!("ASSEMBLY_API_KEY=name:ASSEMBLY_API_KEY # uuid:{u}\n"),
-        )
-        .unwrap();
+        let before = format!("ASSEMBLY_API_KEY=name:ASSEMBLY_API_KEY # uuid:{u}\n");
+        fs::write(&p, &before).unwrap();
         let out = merge(&p, &bw(&[(u, "ASSEMBLY_AI_API_KEY")]), RefsStyle::Bitwarden);
-        assert_eq!(out.added, 0, "{}", fs::read_to_string(&p).unwrap());
+        assert_eq!(out, RefsWrite::default());
+        assert_eq!(fs::read_to_string(&p).unwrap(), before);
+    }
+
+    #[test]
+    fn merge_checks_source_recordings_independently_of_the_primary_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("bws.refs");
+        let before = "\
+            BROKEN=unknown # uuid:00000000-0000-0000-0000-000000000001\n\
+            EDITED=name:OTHER # uuid:00000000-0000-0000-0000-000000000002\n";
+        fs::write(&p, before).unwrap();
+        let m = bw(&[
+            ("00000000-0000-0000-0000-000000000001", "FIRST"),
+            ("00000000-0000-0000-0000-000000000002", "SECOND"),
+            ("00000000-0000-0000-0000-000000000003", "OTHER"),
+        ]);
+        assert_eq!(merge(&p, &m, RefsStyle::Bitwarden), RefsWrite::default());
+        assert_eq!(fs::read_to_string(&p).unwrap(), before);
     }
 
     #[test]
@@ -870,14 +921,52 @@ mod tests {
             C=name:KEY_C\n\
             D=project:tools/KEY_D\n";
         fs::write(&p, before).unwrap();
-        let m = bw(&[
+        let mut m = bw(&[
             ("00000000-0000-0000-0000-00000000000a", "KEY_A"),
             ("00000000-0000-0000-0000-00000000000b", "KEY_B"),
             ("id-c", "KEY_C"),
             ("id-d", "KEY_D"),
         ]);
+        m.push(Mapping::bitwarden(&BwSecret::new(
+            "other-id", "KEY_C", "other",
+        )));
         assert_eq!(merge(&p, &m, RefsStyle::Bitwarden), RefsWrite::default());
         assert_eq!(fs::read_to_string(&p).unwrap(), before);
+    }
+
+    #[test]
+    fn bitwarden_merge_matches_keys_projects_and_ids_case_sensitively() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("bws.refs");
+        fs::write(
+            &p,
+            "BY_KEY=name:key\n\
+             BY_PROJECT=project:Tools/project-key\n\
+             BY_ID=uuid:00000000-0000-0000-0000-00000000000a\n",
+        )
+        .unwrap();
+        let m = bw(&[
+            ("id-k", "KEY"),
+            ("id-p", "project-key"),
+            ("00000000-0000-0000-0000-00000000000A", "ID_KEY"),
+        ]);
+        assert_eq!(
+            merge(&p, &m, RefsStyle::Bitwarden),
+            RefsWrite {
+                added: 3,
+                ..RefsWrite::default()
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(&p).unwrap(),
+            "BY_KEY=name:key\n\
+             BY_PROJECT=project:Tools/project-key\n\
+             BY_ID=uuid:00000000-0000-0000-0000-00000000000a\n\n\n\
+             # --- appended by test ---\n\
+             KEY=name:KEY\n\
+             PROJECT_KEY=name:project-key\n\
+             ID_KEY=name:ID_KEY # uuid:00000000-0000-0000-0000-00000000000A\n"
+        );
     }
 
     #[test]
@@ -968,10 +1057,49 @@ mod tests {
     }
 
     #[test]
-    fn a_quoted_variable_is_already_claimed() {
-        assert!(text_has_var("A=\"name:X\"\n", "A"));
-        // A line inside a multi-line value is not a variable of its own.
-        assert!(!text_has_var("A=\"x\nB=1\n\"\n", "B"));
+    fn merge_uses_parsed_variables_even_when_the_manifest_has_faults() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("op.refs");
+        fs::write(
+            &p,
+            "malformed line\nPINNED=\"literal\nINNER=op://V/a/f\n\"\n",
+        )
+        .unwrap();
+        let m = op(&[
+            ("PINNED", "op://V/p/f"),
+            ("pinned", "op://V/lower/f"),
+            ("INNER", "op://V/a/f"),
+        ]);
+        assert_eq!(
+            merge(&p, &m, op_style(&[])),
+            RefsWrite {
+                added: 2,
+                ..RefsWrite::default()
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(&p).unwrap(),
+            "malformed line\nPINNED=\"literal\nINNER=op://V/a/f\n\"\n\n\n\
+             # --- appended by test ---\n\
+             pinned=op://V/lower/f\n\
+             INNER=op://V/a/f\n"
+        );
+    }
+
+    #[test]
+    fn merge_checks_reference_identity_by_mapping_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("mixed.refs");
+        let before = "PINNED_OP=op://V/item/add more/f\nPINNED_BW=name:KEY\n";
+        fs::write(&p, before).unwrap();
+        let m = [
+            Mapping::onepassword("NEW_OP", "op://V/item/f"),
+            Mapping::bitwarden(&BwSecret::new("id-k", "KEY", "tools")),
+        ];
+        for style in [RefsStyle::Bitwarden, op_style(&[])] {
+            assert_eq!(merge(&p, &m, style), RefsWrite::default());
+            assert_eq!(fs::read_to_string(&p).unwrap(), before);
+        }
     }
 
     #[cfg(unix)]
