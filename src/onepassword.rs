@@ -27,7 +27,7 @@ use crate::validate::is_placeholder_ref;
 /// references return different values.
 ///
 /// Spaces are fine: `op inject` reads a dotenv value to end of line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OpRef<'a> {
     pub vault: &'a str,
     pub item: &'a str,

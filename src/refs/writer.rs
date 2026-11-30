@@ -7,7 +7,6 @@
 //! both at once. Every write goes through File replace (`replace_refs_file`): a
 //! truncated manifest is an install that launches nothing.
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -290,7 +289,7 @@ fn new_mapping_lines(existing: &str, mappings: &[Mapping]) -> (String, usize) {
 struct ExistingMappings<'a> {
     variables: HashSet<&'a str>,
     bitwarden: HashSet<BwRef<'a>>,
-    onepassword: HashSet<Cow<'a, str>>,
+    onepassword: HashSet<OpMatchKey<'a>>,
 }
 
 impl<'a> ExistingMappings<'a> {
@@ -307,7 +306,7 @@ impl<'a> ExistingMappings<'a> {
             if let Some(id) = recorded_uuid(value) {
                 index.bitwarden.insert(BwRef::Id(id));
             }
-            index.onepassword.insert(canonical_reference(value));
+            index.onepassword.insert(OpMatchKey::new(value));
         }
         index
     }
@@ -318,19 +317,26 @@ impl<'a> ExistingMappings<'a> {
                 .match_keys()
                 .iter()
                 .any(|key| self.bitwarden.contains(key)),
-            Identity::OnePassword { reference } => self
-                .onepassword
-                .contains(canonical_reference(reference).as_ref()),
+            Identity::OnePassword { reference } => {
+                self.onepassword.contains(&OpMatchKey::new(reference))
+            }
         }
     }
 }
 
-/// Fold a 1Password default section into the unqualified form. Values outside
-/// the reference grammar match by exact text.
-fn canonical_reference(reference: &str) -> Cow<'_, str> {
-    match OpRef::parse(reference) {
-        Some(r) => Cow::Owned(r.canonical().to_string()),
-        None => Cow::Borrowed(reference),
+/// The canonical 1Password field or the exact text outside the grammar.
+#[derive(PartialEq, Eq, Hash)]
+enum OpMatchKey<'a> {
+    Reference(OpRef<'a>),
+    Raw(&'a str),
+}
+
+impl<'a> OpMatchKey<'a> {
+    fn new(value: &'a str) -> Self {
+        match OpRef::parse(value) {
+            Some(reference) => Self::Reference(reference.canonical()),
+            None => Self::Raw(value),
+        }
     }
 }
 
