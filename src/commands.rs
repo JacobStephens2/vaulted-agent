@@ -748,24 +748,26 @@ fn run_refusal(service_user: Option<&str>, allow_run: bool) -> Option<String> {
 /// Why a Manifest override on this Harness is refused, or None when it may proceed.
 ///
 /// The override does not change the Backend. Once a Service user is set and
-/// `run` is refused, plainfile is refused before the file is read: the caller
-/// names a file of secret values, and that file would be read as the Service
-/// user. Every other Backend, including pass and sops, is left as it was.
-/// Callers must refuse before the Manifest is resolved.
-fn plainfile_override_refusal(
+/// `run` is refused, a Backend whose Manifest holds secret values is refused
+/// before the file is read: the caller names a file of secret values, and
+/// that file would be read (and, for sops, decrypted with the age key) as the
+/// Service user. That is plainfile and sops, the two payload Backends. A
+/// refs Backend (bitwarden, onepassword, pass) only selects references and
+/// still proceeds. Callers must refuse before the Manifest is resolved.
+fn manifest_override_refusal(
     backend: Backend,
     service_user: Option<&str>,
     allow_run: bool,
     harness: &str,
 ) -> Option<String> {
-    if backend != Backend::Plainfile {
+    if !matches!(backend, Backend::Plainfile | Backend::Sops) {
         return None;
     }
     let svc = service_user?;
     // Same gate as `run`. The message is this override's, not `run`'s.
     run_refusal(Some(svc), allow_run)?;
     Some(format!(
-        "-m is refused on plainfile harness '{harness}' while service_user={svc} and run is disabled: \
+        "-m is refused on {backend} harness '{harness}' while service_user={svc} and run is disabled: \
          the override names a file of secret values and does not change the backend, \
          so it is rejected before that file is resolved. Point the harness at a vault \
          backend, or set `allow_run = yes` in defaults.conf if you intend the caller to choose that file."
@@ -912,9 +914,9 @@ pub fn cmd_pick(paths: &Paths) -> Result<Option<String>> {
 ///
 /// On the direct path the override does not change the Backend, and it is not
 /// the same thing as `run -m` once a Service user is set and `run` is refused.
-/// A plainfile Manifest holds secret values, so that override is rejected
-/// here, before the file is resolved. A vault Backend's override only selects
-/// refs and still proceeds.
+/// A plainfile or sops Manifest holds secret values, so that override is
+/// rejected here, before the file is resolved. A vault Backend's override
+/// only selects refs and still proceeds.
 pub fn cmd_launch_harness(
     paths: &Paths,
     name: &str,
@@ -928,7 +930,7 @@ pub fn cmd_launch_harness(
         // read. The override does not change that Backend.
         let defaults = Defaults::load(paths)?;
         let backend = harness.backend.unwrap_or(defaults.default_backend);
-        if let Some(msg) = plainfile_override_refusal(
+        if let Some(msg) = manifest_override_refusal(
             backend,
             defaults.service_user.as_deref(),
             defaults.allow_run,

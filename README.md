@@ -200,10 +200,11 @@ rule grant one harness and have it mean one set of credentials, and a flag
 naming the manifest would undo it. On the direct `va` path the override is
 allowed when no service user is set, or when `run` is allowed, because a caller
 who can run `va` can already run `va run -m` with any manifest. That equivalence
-stops once a service user is set and `run` is refused. A plainfile harness then
-rejects `-m` before that manifest is resolved: the file holds secret values, and
-naming it would let the caller choose any file the service user can read. A
-vault-backend harness still accepts the override.
+stops once a service user is set and `run` is refused. A plainfile or sops
+harness then rejects `-m` before that manifest is resolved: the file holds
+secret values (sops keeps them encrypted at rest, decrypted with the service
+user's age key), and naming it would let the caller choose any file the
+service user can read. A vault-backend harness still accepts the override.
 
 With `service_user` and a sudoers rule that only names `vaulted-agent claude`,
 a line that starts with `-m` will not match. Use conductor links for delegated

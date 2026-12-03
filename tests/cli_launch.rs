@@ -28,6 +28,21 @@ fn write_plain_harness(seam: &CliSeam, name: &str, manifest: &str, command: &str
     .unwrap();
 }
 
+fn write_sops_harness(seam: &CliSeam, name: &str, manifest: &str, command: &str) {
+    // A fake `sops` that decrypts by manifest name, so a test can tell the
+    // configured file's values from the override's.
+    seam.write_executable(
+        "sops",
+        "#!/usr/bin/env bash\nset -euo pipefail\ncase \"${2-}\" in\n  *narrow*) echo 'REPORTING_DB_PASS=readonly' ;;\n  *) echo 'APP_DB_PASS=configured' ;;\nesac\n",
+    );
+    fs::write(seam.config_dir.join("age.key"), "AGE-SECRET-KEY-TEST\n").unwrap();
+    fs::write(
+        seam.config_dir.join(format!("harnesses.d/{name}.conf")),
+        format!("backend  = sops\nmanifest = {manifest}\ncommand  = {command}\n"),
+    )
+    .unwrap();
+}
+
 #[test]
 fn plainfile_launch_injects_only_manifest_secrets() {
     let seam = CliSeam::new();
@@ -436,6 +451,150 @@ fn plainfile_manifest_override_still_launches_when_run_is_allowed() {
     let rec = seam.read_stub_record("agent");
     assert!(rec.contains("ENV REPORTING_DB_PASS=readonly"), "{rec}");
     assert!(!rec.contains("ENV APP_DB_PASS"), "{rec}");
+}
+
+#[test]
+fn sops_manifest_override_is_refused_before_resolve_when_run_is_refused() {
+    // A sops Manifest holds secret values too, encrypted at rest and
+    // decrypted with the Service user's age key. The override does not
+    // change the Backend, so naming another encrypted file would let the
+    // caller choose any file that account can decrypt. Reject it before
+    // that file is resolved, and do not launch.
+    let seam = CliSeam::new();
+    seam.install_stub_agent("agent");
+    fs::write(
+        seam.config_dir.join("manifests/wide.env"),
+        "APP_DB_PASS=encrypted\n",
+    )
+    .unwrap();
+    fs::write(
+        seam.config_dir.join("manifests/narrow.env"),
+        "REPORTING_DB_PASS=encrypted\n",
+    )
+    .unwrap();
+    write_sops_harness(&seam, "claude", "wide.env", "agent");
+    fs::write(
+        seam.config_dir.join("defaults.conf"),
+        "service_user = conductor\n",
+    )
+    .unwrap();
+
+    let out = seam
+        .vaulted_agent()
+        .env("VAULTED_AGENT_HANDOFF", "spawn")
+        .env("VAULTED_AGENT_NO_REEXEC", "1")
+        .args(["-m", "narrow.env", "claude"])
+        .output()
+        .expect("launch");
+    let err = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("-m is refused on sops harness 'claude'"),
+        "{err}"
+    );
+    assert!(err.contains("service_user=conductor"), "{err}");
+    assert!(err.contains("run is disabled"), "{err}");
+    assert!(err.contains("does not change the backend"), "{err}");
+    assert!(
+        !err.contains("launching with manifest"),
+        "override was accepted: {err}"
+    );
+    assert!(!stdout.contains("readonly"), "{stdout}");
+    assert!(!err.contains("readonly"), "{err}");
+    assert!(
+        !seam.work_dir.join("agent.record").exists(),
+        "harness launched: {err}"
+    );
+}
+
+#[test]
+fn sops_manifest_override_still_launches_when_run_is_allowed() {
+    // `allow_run = yes` is the explicit grant that restores `run`. The same
+    // grant restores a sops Manifest override: the caller can already name
+    // any file through `run -m`.
+    let seam = CliSeam::new();
+    seam.install_stub_agent("agent");
+    fs::write(
+        seam.config_dir.join("manifests/wide.env"),
+        "APP_DB_PASS=encrypted\n",
+    )
+    .unwrap();
+    fs::write(
+        seam.config_dir.join("manifests/narrow.env"),
+        "REPORTING_DB_PASS=encrypted\n",
+    )
+    .unwrap();
+    write_sops_harness(&seam, "claude", "wide.env", "agent");
+    fs::write(
+        seam.config_dir.join("defaults.conf"),
+        "service_user = conductor\nallow_run = yes\n",
+    )
+    .unwrap();
+
+    let out = seam
+        .vaulted_agent()
+        .env("VAULTED_AGENT_HANDOFF", "spawn")
+        .env("VAULTED_AGENT_NO_REEXEC", "1")
+        .args(["-m", "narrow.env", "claude"])
+        .output()
+        .expect("launch");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rec = seam.read_stub_record("agent");
+    assert!(rec.contains("ENV REPORTING_DB_PASS=readonly"), "{rec}");
+    assert!(!rec.contains("ENV APP_DB_PASS"), "{rec}");
+}
+
+#[test]
+fn sops_manifest_override_is_refused_when_sops_is_the_default_backend() {
+    // The refusal judges the Backend the launch will use. A Harness with no
+    // `backend =` line falls back to `default_backend`, and the override
+    // does not change either, so a sops default refuses the same way.
+    let seam = CliSeam::new();
+    seam.install_stub_agent("agent");
+    fs::write(
+        seam.config_dir.join("manifests/wide.env"),
+        "APP_DB_PASS=encrypted\n",
+    )
+    .unwrap();
+    fs::write(
+        seam.config_dir.join("manifests/narrow.env"),
+        "REPORTING_DB_PASS=encrypted\n",
+    )
+    .unwrap();
+    write_sops_harness(&seam, "claude", "wide.env", "agent");
+    fs::write(
+        seam.config_dir.join("harnesses.d/claude.conf"),
+        "manifest = wide.env\ncommand = agent\n",
+    )
+    .unwrap();
+    fs::write(
+        seam.config_dir.join("defaults.conf"),
+        "default_backend = sops\nservice_user = conductor\n",
+    )
+    .unwrap();
+
+    let out = seam
+        .vaulted_agent()
+        .env("VAULTED_AGENT_HANDOFF", "spawn")
+        .env("VAULTED_AGENT_NO_REEXEC", "1")
+        .args(["-m", "narrow.env", "claude"])
+        .output()
+        .expect("launch");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("-m is refused on sops harness 'claude'"),
+        "{err}"
+    );
+    assert!(
+        !seam.work_dir.join("agent.record").exists(),
+        "harness launched: {err}"
+    );
 }
 
 #[test]
