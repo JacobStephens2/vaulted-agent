@@ -460,7 +460,8 @@ allowed when no service user is set, or when `run` is allowed, because a caller
 who can run `va` can already run `va run -m` with any manifest. Once a service
 user is set and `run` is refused, a plainfile or sops harness rejects `-m`
 before that manifest is resolved: the file holds secret values. A
-vault-backend harness still accepts the override.
+refs-backend harness (bitwarden, onepassword, pass) still accepts the
+override.
 
 Also refused in front of most management commands (`va -m x doctor`), where
 `run` and `refresh` read their own `-m` from after the command name. Allowed

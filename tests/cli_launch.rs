@@ -28,7 +28,7 @@ fn write_plain_harness(seam: &CliSeam, name: &str, manifest: &str, command: &str
     .unwrap();
 }
 
-fn write_sops_harness(seam: &CliSeam, name: &str, manifest: &str, command: &str) {
+fn install_fake_sops(seam: &CliSeam) {
     // A fake `sops` that decrypts by manifest name, so a test can tell the
     // configured file's values from the override's.
     seam.write_executable(
@@ -36,6 +36,10 @@ fn write_sops_harness(seam: &CliSeam, name: &str, manifest: &str, command: &str)
         "#!/usr/bin/env bash\nset -euo pipefail\ncase \"${2-}\" in\n  *narrow*) echo 'REPORTING_DB_PASS=readonly' ;;\n  *) echo 'APP_DB_PASS=configured' ;;\nesac\n",
     );
     fs::write(seam.config_dir.join("age.key"), "AGE-SECRET-KEY-TEST\n").unwrap();
+}
+
+fn write_sops_harness(seam: &CliSeam, name: &str, manifest: &str, command: &str) {
+    install_fake_sops(seam);
     fs::write(
         seam.config_dir.join(format!("harnesses.d/{name}.conf")),
         format!("backend  = sops\nmanifest = {manifest}\ncommand  = {command}\n"),
@@ -566,7 +570,7 @@ fn sops_manifest_override_is_refused_when_sops_is_the_default_backend() {
         "REPORTING_DB_PASS=encrypted\n",
     )
     .unwrap();
-    write_sops_harness(&seam, "claude", "wide.env", "agent");
+    install_fake_sops(&seam);
     fs::write(
         seam.config_dir.join("harnesses.d/claude.conf"),
         "manifest = wide.env\ncommand = agent\n",
@@ -595,6 +599,87 @@ fn sops_manifest_override_is_refused_when_sops_is_the_default_backend() {
         !seam.work_dir.join("agent.record").exists(),
         "harness launched: {err}"
     );
+}
+
+#[test]
+fn sops_refusal_never_invokes_the_sops_binary() {
+    // The refusal must precede resolve, not merely launch: the fake `sops`
+    // records any invocation, so a resolve-then-refuse order fails here
+    // even though resolved secrets are never printed.
+    let seam = CliSeam::new();
+    seam.install_stub_agent("agent");
+    fs::write(
+        seam.config_dir.join("manifests/wide.env"),
+        "APP_DB_PASS=encrypted\n",
+    )
+    .unwrap();
+    fs::write(
+        seam.config_dir.join("manifests/narrow.env"),
+        "REPORTING_DB_PASS=encrypted\n",
+    )
+    .unwrap();
+    write_sops_harness(&seam, "claude", "wide.env", "agent");
+    let marker = seam.work_dir.join("sops-invoked");
+    seam.write_executable(
+        "sops",
+        &format!(
+            "#!/usr/bin/env bash\ntouch {}\necho 'REPORTING_DB_PASS=readonly'\n",
+            marker.display()
+        ),
+    );
+    fs::write(
+        seam.config_dir.join("defaults.conf"),
+        "service_user = conductor\n",
+    )
+    .unwrap();
+    let out = seam
+        .vaulted_agent()
+        .env("VAULTED_AGENT_HANDOFF", "spawn")
+        .env("VAULTED_AGENT_NO_REEXEC", "1")
+        .args(["-m", "narrow.env", "claude"])
+        .output()
+        .expect("launch");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("-m is refused on sops harness 'claude'"),
+        "{err}"
+    );
+    assert!(!marker.exists(), "sops binary was invoked before refusal");
+    assert!(!seam.work_dir.join("agent.record").exists(), "{err}");
+}
+
+#[test]
+fn sops_manifest_override_launches_when_no_service_user_is_set() {
+    // The refusal needs a Service user *and* disabled `run`. With no
+    // defaults.conf there is no Service user, so -m must proceed.
+    let seam = CliSeam::new();
+    seam.install_stub_agent("agent");
+    fs::write(
+        seam.config_dir.join("manifests/wide.env"),
+        "APP_DB_PASS=encrypted\n",
+    )
+    .unwrap();
+    fs::write(
+        seam.config_dir.join("manifests/narrow.env"),
+        "REPORTING_DB_PASS=encrypted\n",
+    )
+    .unwrap();
+    write_sops_harness(&seam, "claude", "wide.env", "agent");
+    let out = seam
+        .vaulted_agent()
+        .env("VAULTED_AGENT_HANDOFF", "spawn")
+        .args(["-m", "narrow.env", "claude"])
+        .output()
+        .expect("launch");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rec = seam.read_stub_record("agent");
+    assert!(rec.contains("ENV REPORTING_DB_PASS=readonly"), "{rec}");
+    assert!(!rec.contains("ENV APP_DB_PASS"), "{rec}");
 }
 
 #[test]
