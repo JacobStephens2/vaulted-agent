@@ -92,6 +92,16 @@ impl Backend {
         matches!(self, Self::Bitwarden | Self::OnePassword)
     }
 
+    /// Whether the Manifest itself holds secret values (a payload Backend),
+    /// as opposed to naming secrets held elsewhere (a refs Backend).
+    /// Exhaustive, so a new Backend must be classified (story #46).
+    pub fn manifest_holds_secret_values(self) -> bool {
+        match self {
+            Self::Plainfile | Self::Sops => true,
+            Self::Bitwarden | Self::OnePassword | Self::Pass => false,
+        }
+    }
+
     /// Accept install/setup aliases (`bws`, `op`, `1password`).
     pub fn parse_loose(s: &str) -> Option<Self> {
         match s.trim() {
