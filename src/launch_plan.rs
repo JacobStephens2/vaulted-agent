@@ -1,14 +1,13 @@
 //! Launch plan: the pure half of the launch path.
 //!
-//! Built from the Harness, the resolved Secret values and the launch facts the
-//! adapter in `launch.rs` gathered. No process env, filesystem, `defaults.conf`
-//! or vault reads happen here, so every plan rule is testable without exec.
+//! Built from the command and child environment settings, the resolved Secret
+//! values, and the launch facts the adapter in `launch.rs` gathered.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use crate::config::{expand_home, Harness};
+use crate::config::expand_home;
 use crate::env_scrub::{apply_aliases, build_child_env, MANAGER_TOKEN_VARS};
 use crate::error::{Error, Result};
 use crate::resume;
@@ -16,11 +15,22 @@ use crate::secret::SecretValue;
 
 /// Pure launch plan: everything needed to start the agent without executing yet.
 #[derive(Debug, Clone)]
-pub struct LaunchPlan {
+pub(crate) struct LaunchPlan {
     pub program: String,
     pub args: Vec<String>,
     pub workdir: PathBuf,
     pub env: HashMap<OsString, OsString>,
+}
+
+/// The command and settings used to assemble agent argv and the child env.
+#[derive(Default)]
+pub(crate) struct LaunchCommand {
+    pub argv: Vec<String>,
+    pub bin_dir: Option<String>,
+    pub labels: bool,
+    pub keep: Vec<String>,
+    pub aliases: Vec<(String, String)>,
+    pub env_sets: Vec<(String, String)>,
 }
 
 /// What the adapter learned about this launch before the plan is assembled.
@@ -38,21 +48,21 @@ pub(crate) struct LaunchFacts {
 
 /// Assemble the plan: aliases → child env → `env=` → `bin`/PATH → argv.
 pub(crate) fn plan(
-    harness: &Harness,
+    command: &LaunchCommand,
     mut secrets: HashMap<String, SecretValue>,
     facts: LaunchFacts,
 ) -> Result<LaunchPlan> {
     // Per-harness renames after inject (issue #66). Mutates the secrets map
     // only; values are still never logged. Fail closed if a source is missing.
-    apply_aliases(&mut secrets, &harness.aliases)?;
+    apply_aliases(&mut secrets, &command.aliases)?;
 
-    let mut child_env = build_child_env(&facts.parent_env, &harness.keep, &secrets);
+    let mut child_env = build_child_env(&facts.parent_env, &command.keep, &secrets);
 
     // Harness `env = NAME = value`: non-secret child vars (e.g. temporary
     // KIMI_CODE_LEGACY_FLAG on kimi.conf until kimi-code#2746). Not for secrets.
-    // Conf parsing refuses manager-token names too, but a Harness can be built
-    // without a conf (`run`, tests), so invariant 1 is held here as well.
-    for (k, v) in &harness.env_sets {
+    // Conf parsing also refuses manager-token names. Enforce invariant 1 for
+    // every plan input.
+    for (k, v) in &command.env_sets {
         if MANAGER_TOKEN_VARS.contains(&k.as_str()) {
             return Err(Error::Message(format!(
                 "harness env cannot set manager-token name '{k}'"
@@ -62,8 +72,7 @@ pub(crate) fn plan(
     }
 
     let home = &facts.home;
-    let mut cmdline = harness.command.clone();
-    if let Some(bin) = &harness.bin_dir {
+    if let Some(bin) = &command.bin_dir {
         let bin = expand_home(bin, home);
         let path = child_env
             .get(OsStr::new("PATH"))
@@ -72,18 +81,18 @@ pub(crate) fn plan(
         child_env.insert(OsString::from("PATH"), OsString::from(path));
     }
 
-    if cmdline.is_empty() {
+    let Some((program, fixed_args)) = command.argv.split_first() else {
         return Err(Error::Message("empty command".into()));
-    }
-    let program = expand_home(&cmdline.remove(0), home);
+    };
+    let program = expand_home(program, home);
     let agent_base = Path::new(&program)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(&program);
 
-    let extra = resume::normalize_argv(agent_base, &facts.extra_args, harness.labels)?;
+    let extra = resume::normalize_argv(agent_base, &facts.extra_args, command.labels)?;
 
-    let mut args = cmdline;
+    let mut args = fixed_args.to_vec();
     args.extend(extra);
 
     Ok(LaunchPlan {
@@ -98,18 +107,10 @@ pub(crate) fn plan(
 mod tests {
     use super::*;
 
-    fn harness(command: &[&str]) -> Harness {
-        Harness {
-            name: "h".into(),
-            backend: None,
-            manifest: "m.env".into(),
-            bin_dir: None,
-            workdir: None,
-            labels: false,
-            keep: vec![],
-            aliases: vec![],
-            env_sets: vec![],
-            command: command.iter().map(|s| s.to_string()).collect(),
+    fn command(argv: &[&str]) -> LaunchCommand {
+        LaunchCommand {
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            ..LaunchCommand::default()
         }
     }
 
@@ -145,7 +146,7 @@ mod tests {
     #[test]
     fn injected_secret_reaches_child() {
         let p = plan(
-            &harness(&["agent"]),
+            &command(&["agent"]),
             secrets(&[("APP_DB_PASS", "secret-value")]),
             facts(),
         )
@@ -157,7 +158,7 @@ mod tests {
     #[test]
     fn manager_token_absent_from_child_by_every_route() {
         for &tok in MANAGER_TOKEN_VARS {
-            let mut h = harness(&["agent"]);
+            let mut h = command(&["agent"]);
             h.keep = vec![tok.into()];
             let p = plan(
                 &h,
@@ -174,7 +175,7 @@ mod tests {
 
     #[test]
     fn keep_passes_named_parent_var_and_nothing_else() {
-        let mut h = harness(&["agent"]);
+        let mut h = command(&["agent"]);
         h.keep = vec!["SSH_AUTH_SOCK".into()];
         let p = plan(
             &h,
@@ -196,7 +197,7 @@ mod tests {
 
     #[test]
     fn alias_copies_source() {
-        let mut h = harness(&["agent"]);
+        let mut h = command(&["agent"]);
         h.aliases = vec![("OPENAI_API_KEY".into(), "FIREWORKS_AI_API_KEY".into())];
         let p = plan(&h, secrets(&[("FIREWORKS_AI_API_KEY", "fw")]), facts()).unwrap();
         assert_eq!(get(&p, "OPENAI_API_KEY").as_deref(), Some("fw"));
@@ -205,7 +206,7 @@ mod tests {
 
     #[test]
     fn alias_missing_source_fails_closed() {
-        let mut h = harness(&["agent"]);
+        let mut h = command(&["agent"]);
         h.aliases = vec![("OPENAI_API_KEY".into(), "FIREWORKS_AI_API_KEY".into())];
         let err = plan(&h, secrets(&[("OPENAI_API_KEY", "oai")]), facts()).unwrap_err();
         assert!(
@@ -216,7 +217,7 @@ mod tests {
 
     #[test]
     fn env_sets_a_value() {
-        let mut h = harness(&["agent"]);
+        let mut h = command(&["agent"]);
         h.env_sets = vec![("KIMI_CODE_LEGACY_FLAG".into(), "1".into())];
         let p = plan(&h, HashMap::new(), facts()).unwrap();
         assert_eq!(get(&p, "KIMI_CODE_LEGACY_FLAG").as_deref(), Some("1"));
@@ -224,7 +225,7 @@ mod tests {
 
     #[test]
     fn env_refuses_manager_token_name() {
-        let mut h = harness(&["agent"]);
+        let mut h = command(&["agent"]);
         h.env_sets = vec![("BWS_ACCESS_TOKEN".into(), "x".into())];
         let err = plan(&h, HashMap::new(), facts()).unwrap_err();
         assert!(
@@ -235,7 +236,7 @@ mod tests {
 
     #[test]
     fn bin_prepended_to_path_with_home_expanded() {
-        let mut h = harness(&["agent"]);
+        let mut h = command(&["agent"]);
         h.bin_dir = Some("$HOME/.local/bin".into());
         let p = plan(
             &h,
@@ -254,7 +255,7 @@ mod tests {
 
     #[test]
     fn bin_becomes_path_when_parent_has_none() {
-        let mut h = harness(&["agent"]);
+        let mut h = command(&["agent"]);
         h.bin_dir = Some("${HOME}/bin".into());
         let p = plan(&h, HashMap::new(), facts()).unwrap();
         assert_eq!(get(&p, "PATH").as_deref(), Some("/home/op/bin"));
@@ -263,7 +264,7 @@ mod tests {
     #[test]
     fn home_expanded_in_program() {
         let p = plan(
-            &harness(&["$HOME/bin/agent", "--x"]),
+            &command(&["$HOME/bin/agent", "--x"]),
             HashMap::new(),
             facts(),
         )
@@ -274,14 +275,14 @@ mod tests {
 
     #[test]
     fn empty_command_refused() {
-        let err = plan(&harness(&[]), HashMap::new(), facts()).unwrap_err();
+        let err = plan(&command(&[]), HashMap::new(), facts()).unwrap_err();
         assert!(format!("{err}").contains("empty command"), "{err}");
     }
 
     #[test]
     fn resume_labels_normalized_when_labels_on() {
         let extra = vec!["--resume".to_string(), "my label".to_string()];
-        let mut h = harness(&["claude", "--fixed"]);
+        let mut h = command(&["claude", "--fixed"]);
         h.labels = true;
         let on = plan(
             &h,
@@ -310,7 +311,7 @@ mod tests {
 
     #[test]
     fn workdir_carried_unchanged() {
-        let p = plan(&harness(&["agent"]), HashMap::new(), facts()).unwrap();
+        let p = plan(&command(&["agent"]), HashMap::new(), facts()).unwrap();
         assert_eq!(p.workdir, PathBuf::from("/work"));
     }
 }

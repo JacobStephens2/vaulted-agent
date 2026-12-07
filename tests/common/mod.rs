@@ -82,6 +82,10 @@ impl CliSeam {
         );
         cmd.env("PATH", path);
         cmd.current_dir(&self.work_dir);
+        // Keep the fixture's Machine defaults and working directory in effect.
+        cmd.env_remove("VAULTED_AGENT_SERVICE_USER");
+        cmd.env_remove("VAULTED_AGENT_DEFAULT_BACKEND");
+        cmd.env_remove("VAULTED_AGENT_CALLER_CWD");
         cmd.env_remove("BWS_ACCESS_TOKEN");
         cmd.env_remove("OP_SERVICE_ACCOUNT_TOKEN");
         cmd

@@ -120,6 +120,102 @@ fn va_run_injects_plainfile_into_command() {
 }
 
 #[test]
+fn va_run_injects_a_relative_manifest_from_a_relative_config_dir() {
+    let seam = CliSeam::new();
+    seam.install_stub_agent("agent");
+    fs::write(
+        seam.config_dir.join("manifests/full.env"),
+        "APP_DB_PASS=from-relative-manifest\n",
+    )
+    .unwrap();
+
+    let out = seam
+        .vaulted_agent()
+        .current_dir(&seam.root)
+        .env("VAULTED_AGENT_CONFIG_DIR", "etc")
+        .env("VAULTED_AGENT_HANDOFF", "spawn")
+        .args([
+            "run",
+            "--manifest=full.env",
+            "--backend=plainfile",
+            "--",
+            "agent",
+        ])
+        .output()
+        .expect("run");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rec = seam.read_stub_record("agent");
+    assert!(
+        rec.contains("ENV APP_DB_PASS=from-relative-manifest"),
+        "{rec}"
+    );
+}
+
+#[test]
+fn va_run_refuses_delegated_execution_before_option_validation() {
+    let seam = CliSeam::new();
+    seam.install_stub_agent("agent");
+    fs::write(
+        seam.config_dir.join("defaults.conf"),
+        "service_user = conductor\ndefault_backend = plainfile\n",
+    )
+    .unwrap();
+    fs::write(
+        seam.config_dir.join("manifests/full.env"),
+        "APP_DB_PASS=synthetic\n",
+    )
+    .unwrap();
+
+    for args in [
+        &["run", "--bad-option", "-m", "full.env", "--", "agent"][..],
+        &["run", "-m", "full.env", "--", "agent"][..],
+    ] {
+        let out = seam.vaulted_agent().args(args).output().expect("run");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}: {err}");
+        assert!(
+            err.contains("run is disabled while service_user=conductor is configured"),
+            "{args:?}: {err}"
+        );
+        assert!(!seam.work_dir.join("agent.record").exists(), "{args:?}");
+    }
+}
+
+#[test]
+fn va_run_launches_when_delegated_execution_is_explicitly_allowed() {
+    let seam = CliSeam::new();
+    seam.install_stub_agent("agent");
+    fs::write(
+        seam.config_dir.join("defaults.conf"),
+        "service_user = conductor\nallow_run = yes\ndefault_backend = plainfile\n",
+    )
+    .unwrap();
+    fs::write(
+        seam.config_dir.join("manifests/full.env"),
+        "APP_DB_PASS=from-delegated-run\n",
+    )
+    .unwrap();
+
+    let out = seam
+        .vaulted_agent()
+        .args(["run", "--manifest", "full.env", "--", "agent", "--example"])
+        .output()
+        .expect("run");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rec = seam.read_stub_record("agent");
+    assert!(rec.contains("ENV APP_DB_PASS=from-delegated-run"), "{rec}");
+    assert!(rec.starts_with("ARGV: --example\n"), "{rec}");
+}
+
+#[test]
 fn pass_backend_resolves_via_fake_pass() {
     let seam = CliSeam::new();
     seam.write_executable(

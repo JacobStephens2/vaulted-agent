@@ -1,36 +1,31 @@
-//! Launch adapter: manifest check → resolve → drop tokens → Workdir preflight
-//! → pure Launch plan (`launch_plan.rs`) → exec (or spawn for tests).
+//! Launch a named Harness or a `run` command after routing and any Service-user
+//! hop. Select and check one Backend and Manifest, resolve Secret values, drop
+//! Manager tokens, preflight the Workdir, then build and hand off the Launch plan.
 
-use std::collections::HashMap;
 use std::env;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::auth::TokenSource;
+use crate::auth::{TokenCache, TokenSource};
 use crate::backend;
 use crate::config::{Backend, Harness, Paths};
 use crate::defaults::Defaults;
 use crate::env_scrub::{parent_env_snapshot, MANAGER_TOKEN_VARS};
 use crate::error::{Error, Result};
-pub use crate::launch_plan::LaunchPlan;
-use crate::launch_plan::{self, LaunchFacts};
-use crate::secret::SecretValue;
+use crate::inventory::Binding;
+use crate::launch_plan::{self, LaunchCommand, LaunchFacts, LaunchPlan};
 use crate::workdir::{self, CallerContext};
 
 /// How to hand off to the agent process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum HandoffMode {
+enum HandoffMode {
     /// Replace the launcher process (production).
-    #[default]
     Exec,
     /// Spawn and wait (CLI acceptance tests).
     Spawn,
 }
 
 impl HandoffMode {
-    /// Prefer explicit opts; fall back to tests-only env for compatibility.
-    pub fn from_env() -> Self {
+    fn from_env() -> Self {
         match env::var("VAULTED_AGENT_HANDOFF").as_deref() {
             Ok("spawn") | Ok("test") => Self::Spawn,
             _ => Self::Exec,
@@ -38,31 +33,214 @@ impl HandoffMode {
     }
 }
 
-pub struct LaunchOpts {
-    /// How this invocation obtains the Manager token, if the Backend needs one.
-    pub token_source: TokenSource,
-    pub extra_args: Vec<String>,
-    /// When set, overrides env-based handoff.
-    pub handoff: Option<HandoffMode>,
+struct SelectedLaunch<'a> {
+    binding: Binding,
+    command: LaunchCommand,
+    workdir: Option<&'a str>,
+    extra_args: &'a [String],
 }
 
-/// The launch adapter: every piece of launch I/O in order, then the pure
-/// Launch plan (`launch_plan::plan`) from what it gathered.
-pub fn build_launch_plan(
+enum ManifestRequest<'a> {
+    Named(&'a str),
+    Override { harness: &'a str, name: &'a str },
+}
+
+/// Delegated launches need an explicit grant before the caller can choose a
+/// command with `run` or a file of Secret values with a Manifest override.
+fn restricted_service_user(defaults: &Defaults) -> Option<&str> {
+    defaults
+        .service_user
+        .as_deref()
+        .filter(|_| !defaults.allow_run)
+}
+
+fn select_binding(
     paths: &Paths,
-    harness: &Harness,
-    opts: &LaunchOpts,
-) -> Result<LaunchPlan> {
-    let manifest = harness.resolve_manifest_path(paths);
-    if !manifest.is_file() {
-        return Err(Error::Io {
+    defaults: &Defaults,
+    backend: Option<Backend>,
+    request: ManifestRequest<'_>,
+) -> Result<Binding> {
+    let backend = backend.unwrap_or(defaults.default_backend);
+    let name = match request {
+        ManifestRequest::Named(name) => name,
+        ManifestRequest::Override { harness, name } => {
+            if let Some(svc) =
+                restricted_service_user(defaults).filter(|_| backend.manifest_holds_secret_values())
+            {
+                return Err(Error::Message(format!(
+                    "-m is refused on {backend} harness '{harness}' while service_user={svc} and run is disabled: \
+                     the override names a file of secret values and does not change the backend, \
+                     so it is rejected before that file is resolved. Point the harness at a refs \
+                     backend (bitwarden, onepassword, pass), or set `allow_run = yes` in defaults.conf \
+                     if you intend the caller to choose that file."
+                )));
+            }
+            name
+        }
+    };
+    let manifest = paths.resolve_manifest(name);
+    if manifest.is_file() {
+        return Ok(Binding { backend, manifest });
+    }
+    Err(match request {
+        ManifestRequest::Override { .. } => Error::Message(format!(
+            "no manifest at {} (-m takes a file in {} or an absolute path)",
+            manifest.display(),
+            paths.manifest_dir.display()
+        )),
+        ManifestRequest::Named(_) => Error::Io {
             path: manifest,
             source: std::io::Error::new(std::io::ErrorKind::NotFound, "manifest not found"),
-        });
+        },
+    })
+}
+
+/// Launch one Harness after the route has checked Conductor entitlement and
+/// taken any Service-user hop.
+pub fn named(
+    paths: &Paths,
+    name: &str,
+    extra_args: &[String],
+    prompt_auth: bool,
+    manifest_override: Option<&str>,
+) -> Result<()> {
+    let defaults = Defaults::load(paths)?;
+    let harness = Harness::load(paths, name)?;
+    let request = match manifest_override {
+        Some(manifest) => ManifestRequest::Override {
+            harness: name,
+            name: manifest,
+        },
+        None => ManifestRequest::Named(&harness.manifest),
+    };
+    let binding = select_binding(paths, &defaults, harness.backend, request)?;
+    if let Some(manifest) = manifest_override {
+        eprintln!(
+            "vaulted-agent: {name} launching with manifest '{manifest}' instead of its configured one"
+        );
     }
 
+    execute(
+        paths,
+        &defaults,
+        prompt_auth,
+        SelectedLaunch {
+            binding,
+            command: LaunchCommand {
+                argv: harness.command,
+                bin_dir: harness.bin_dir,
+                labels: harness.labels,
+                keep: harness.keep,
+                aliases: harness.aliases,
+                env_sets: harness.env_sets,
+            },
+            workdir: harness.workdir.as_deref(),
+            extra_args,
+        },
+    )
+}
+
+/// Run a caller-supplied command after checking the machine's grant.
+pub fn run(paths: &Paths, args: &[String], prompt_auth: bool) -> Result<()> {
     let defaults = Defaults::load(paths)?;
-    let backend_name = harness.backend.unwrap_or(defaults.default_backend);
+    if let Some(svc) = restricted_service_user(&defaults) {
+        return Err(Error::Message(format!(
+            "run is disabled while service_user={svc} is configured: it takes its command from the caller, so a grant of this launcher would also carry `run -- /bin/sh` as {svc}. Set `allow_run = yes` in defaults.conf to re-enable it."
+        )));
+    }
+    let mut manifest = None;
+    let mut backend = None;
+    let mut workdir = "caller";
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "usage: vaulted-agent run -m MANIFEST [--backend NAME] [--workdir DIR] -- cmd [args...]\n\
+                     Inject vault-resolved secrets into any command (no harness file)."
+                );
+                return Ok(());
+            }
+            "-m" | "--manifest" => {
+                i += 1;
+                manifest = Some(
+                    args.get(i)
+                        .ok_or_else(|| Error::Message("run: -m needs a path".into()))?
+                        .as_str(),
+                );
+            }
+            s if s.starts_with("--manifest=") => {
+                manifest = Some(&s["--manifest=".len()..]);
+            }
+            "--backend" => {
+                i += 1;
+                let name = args
+                    .get(i)
+                    .ok_or_else(|| Error::Message("run: --backend needs a name".into()))?;
+                backend = Some(name.parse()?);
+            }
+            s if s.starts_with("--backend=") => {
+                backend = Some(s["--backend=".len()..].parse()?);
+            }
+            "--workdir" => {
+                i += 1;
+                workdir = args
+                    .get(i)
+                    .ok_or_else(|| Error::Message("run: --workdir needs a path".into()))?;
+            }
+            s if s.starts_with("--workdir=") => {
+                workdir = &s["--workdir=".len()..];
+            }
+            "--" => {
+                i += 1;
+                break;
+            }
+            s if s.starts_with('-') => {
+                return Err(Error::Message(format!("run: unknown option '{s}'")));
+            }
+            _ => break,
+        }
+        i += 1;
+    }
+    let command = &args[i..];
+    if command.is_empty() {
+        return Err(Error::Message(
+            "run: missing command after options (try: run -m MANIFEST -- cmd)".into(),
+        ));
+    }
+    let manifest = manifest.ok_or_else(|| Error::Message("run: need -m/--manifest".into()))?;
+    let binding = select_binding(paths, &defaults, backend, ManifestRequest::Named(manifest))?;
+    execute(
+        paths,
+        &defaults,
+        prompt_auth,
+        SelectedLaunch {
+            binding,
+            command: LaunchCommand {
+                argv: command.to_vec(),
+                ..LaunchCommand::default()
+            },
+            workdir: Some(workdir),
+            extra_args: &[],
+        },
+    )
+}
+
+fn execute(
+    paths: &Paths,
+    defaults: &Defaults,
+    prompt_auth: bool,
+    launch: SelectedLaunch<'_>,
+) -> Result<()> {
+    let Binding { backend, manifest } = launch.binding;
+    let service_user = defaults.service_user.as_deref();
+    let token_source = TokenSource::from_configured_mode(defaults.auth_mode, prompt_auth);
+    let resolved = backend::resolve_with(
+        backend,
+        &manifest,
+        paths,
+        &mut TokenCache::for_launch(paths, token_source, service_user),
+    );
 
     // A resolver failure names what the vault could not find — an item title,
     // or a reference its scanner could not read — and the operator needs the
@@ -74,34 +252,33 @@ pub fn build_launch_plan(
     // The common cause is an item renamed in the vault since the manifest was
     // written: the reference stays well-formed and stops resolving, so nothing
     // offline can catch it.
-    let secrets: HashMap<String, SecretValue> =
-        match backend::resolve(backend_name, &manifest, paths, opts.token_source) {
-            Ok(s) => s,
-            Err(e) => {
-                let blamed = match &e {
-                    Error::Resolve(failure) => failure.blame_lines(),
-                    _ => Vec::new(),
-                };
-                if !blamed.is_empty() {
-                    eprintln!(
-                        "vaulted-agent: could not resolve {} reference(s) in {}:",
-                        blamed.len(),
-                        manifest.display()
-                    );
-                    for b in &blamed {
-                        eprintln!("    {b}");
-                    }
-                    eprintln!(
-                        "  An item may have been renamed or removed in the vault. \
-                         Confirm with: vaulted-agent secrets validate"
-                    );
+    let secrets = match resolved {
+        Ok(s) => s,
+        Err(e) => {
+            let blamed = match &e {
+                Error::Resolve(failure) => failure.blame_lines(),
+                _ => Vec::new(),
+            };
+            if !blamed.is_empty() {
+                eprintln!(
+                    "vaulted-agent: could not resolve {} reference(s) in {}:",
+                    blamed.len(),
+                    manifest.display()
+                );
+                for b in &blamed {
+                    eprintln!("    {b}");
                 }
-                return Err(e);
+                eprintln!(
+                    "  An item may have been renamed or removed in the vault. \
+                         Confirm with: vaulted-agent secrets validate"
+                );
             }
-        };
+            return Err(e);
+        }
+    };
 
-    // `resolve` already dropped the token it loaded. Clear the manager-token
-    // vars from the launcher process env too so they are not ambient.
+    // The resolver's cache has dropped the token it loaded. Clear the
+    // manager-token vars from the launcher process env too.
     // Residual plaintext in this process's heap is out of scope for the threat
     // model (explicit child env is the boundary that matters).
     for &name in MANAGER_TOKEN_VARS {
@@ -112,28 +289,25 @@ pub fn build_launch_plan(
     // account. Fail here with a clear remedy rather than a bare exec EACCES
     // (issue #56).
     let caller = CallerContext::from_env();
-    let workdir = workdir::preflight(
-        harness.workdir.as_deref(),
-        &caller,
-        defaults.service_user.as_deref(),
-    )?;
+    let workdir = workdir::preflight(launch.workdir, &caller, service_user)?;
 
     // Snapshot after the token clear above, so the launcher holds no ambient
     // token; the plan strips manager tokens from the child regardless.
-    launch_plan::plan(
-        harness,
+    let plan = launch_plan::plan(
+        &launch.command,
         secrets,
         LaunchFacts {
             workdir,
             home: caller.home,
             parent_env: parent_env_snapshot(),
-            extra_args: opts.extra_args.clone(),
+            extra_args: launch.extra_args.to_vec(),
         },
-    )
+    )?;
+    run_plan(&plan, HandoffMode::from_env())
 }
 
 /// Run a plan via exec (production) or spawn (tests).
-pub fn run_plan(plan: &LaunchPlan, handoff: HandoffMode) -> Result<()> {
+fn run_plan(plan: &LaunchPlan, handoff: HandoffMode) -> Result<()> {
     let mut cmd = Command::new(&plan.program);
     cmd.args(&plan.args)
         .current_dir(&plan.workdir)
@@ -161,39 +335,97 @@ pub fn run_plan(plan: &LaunchPlan, handoff: HandoffMode) -> Result<()> {
     }
 }
 
-pub fn launch_harness(paths: &Paths, harness: &Harness, opts: &LaunchOpts) -> Result<()> {
-    let plan = build_launch_plan(paths, harness, opts)?;
-    let handoff = opts.handoff.unwrap_or_else(HandoffMode::from_env);
-    run_plan(&plan, handoff)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
 
-pub fn launch_run(
-    paths: &Paths,
-    manifest: &Path,
-    backend: Backend,
-    workdir: Option<&str>,
-    command: &[String],
-    token_source: TokenSource,
-) -> Result<()> {
-    let h = Harness {
-        name: "run".into(),
-        backend: Some(backend),
-        manifest: manifest.display().to_string(),
-        bin_dir: None,
-        workdir: workdir.map(|s| s.to_string()),
-        labels: false,
-        keep: vec![],
-        aliases: vec![],
-        env_sets: vec![],
-        command: command.to_vec(),
-    };
-    launch_harness(
-        paths,
-        &h,
-        &LaunchOpts {
-            token_source,
-            extra_args: vec![],
-            handoff: None,
-        },
-    )
+    #[test]
+    fn launch_binding_uses_the_selected_backend_manifest_and_grant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::from_config_dir(tmp.path().join("etc"));
+        fs::create_dir_all(&paths.manifest_dir).unwrap();
+        let configured = tmp.path().join("etc/manifests/configured.env");
+        let replacement = tmp.path().join("etc/manifests/replacement.env");
+        let absolute = tmp.path().join("absolute.env");
+        for file in [&configured, &replacement, &absolute] {
+            fs::write(file, "# empty\n").unwrap();
+        }
+
+        let delegated = Defaults {
+            service_user: Some("conductor".into()),
+            default_backend: Backend::Sops,
+            ..Defaults::default()
+        };
+        let granted = Defaults {
+            allow_run: true,
+            ..delegated.clone()
+        };
+        let single_operator = Defaults {
+            service_user: None,
+            ..delegated.clone()
+        };
+        let override_for_agent = |name| ManifestRequest::Override {
+            harness: "agent",
+            name,
+        };
+        let cases = [
+            (
+                &delegated,
+                None,
+                ManifestRequest::Named("configured.env"),
+                Ok((Backend::Sops, &configured)),
+            ),
+            (
+                &delegated,
+                Some(Backend::Pass),
+                override_for_agent("replacement.env"),
+                Ok((Backend::Pass, &replacement)),
+            ),
+            (
+                &delegated,
+                None,
+                override_for_agent("missing.env"),
+                Err("-m is refused on sops harness 'agent'"),
+            ),
+            (
+                &delegated,
+                Some(Backend::Plainfile),
+                override_for_agent("replacement.env"),
+                Err("-m is refused on plainfile harness 'agent'"),
+            ),
+            (
+                &granted,
+                Some(Backend::Plainfile),
+                override_for_agent(absolute.to_str().unwrap()),
+                Ok((Backend::Plainfile, &absolute)),
+            ),
+            (
+                &single_operator,
+                None,
+                override_for_agent("replacement.env"),
+                Ok((Backend::Sops, &replacement)),
+            ),
+            (
+                &delegated,
+                Some(Backend::Pass),
+                override_for_agent("missing.env"),
+                Err("no manifest at "),
+            ),
+        ];
+        for (defaults, backend, request, expected) in cases {
+            let actual = select_binding(&paths, defaults, backend, request);
+            match expected {
+                Ok((backend, manifest)) => {
+                    let actual = actual.unwrap();
+                    assert_eq!(actual.backend, backend);
+                    assert_eq!(&actual.manifest, manifest);
+                }
+                Err(prefix) => {
+                    let err = actual.unwrap_err().to_string();
+                    assert!(err.starts_with(prefix), "{err}");
+                }
+            }
+        }
+    }
 }
