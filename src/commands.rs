@@ -1,4 +1,4 @@
-//! Management subcommands: secrets, doctor, setup, auth-mode, uninstall, pick, run.
+//! Management subcommands: secrets, doctor, setup, auth-mode, uninstall, pick.
 //! `refresh` lives in its own module and is re-exported here for the router.
 
 use std::collections::HashSet;
@@ -18,7 +18,6 @@ use crate::config::{
 use crate::defaults::Defaults;
 use crate::error::{Error, Result};
 use crate::inventory::{Binding, Inventory, ValidateTarget};
-use crate::launch::{self, LaunchOpts};
 use crate::onepassword;
 use crate::preflight::{self, Form, Mode, VaultProbe};
 use crate::refresh;
@@ -724,136 +723,6 @@ pub fn cmd_uninstall(paths: &Paths, args: &[String]) -> Result<()> {
     uninstall::run(&cmd, facts, auth::interactive_tty(), &mut read_tty_line)
 }
 
-/// Why `run` is refused, or None when it may proceed.
-///
-/// Every other entry point can only start a `command =` line that root wrote
-/// into a harness file. `run` takes its command from the caller, which makes it
-/// the one subcommand that turns this launcher into a general executor.
-///
-/// That is harmless on a single-operator machine, and it is the whole ballgame
-/// once a service account exists: the account agents run as typically holds
-/// broad sudo, so a grant of this launcher meant for one harness would also
-/// carry `run -- /bin/sh` as that account. Configuring `service_user` is the
-/// signal that the launcher is delegated, so `run` is off by default there and
-/// takes an explicit `allow_run = yes` to restore.
-fn run_refusal(service_user: Option<&str>, allow_run: bool) -> Option<String> {
-    match service_user {
-        Some(svc) if !allow_run => Some(format!(
-            "run is disabled while service_user={svc} is configured: it takes its command from the caller, so a grant of this launcher would also carry `run -- /bin/sh` as {svc}. Set `allow_run = yes` in defaults.conf to re-enable it."
-        )),
-        _ => None,
-    }
-}
-
-/// Why a Manifest override on this Harness is refused, or None when it may proceed.
-///
-/// The override does not change the Backend. Once a Service user is set and
-/// `run` is refused, a Backend whose Manifest holds secret values is refused
-/// before the file is read: the caller names a file of secret values, and
-/// that file would be read (and, for sops, decrypted with the age key) as the
-/// Service user. That is plainfile and sops, the two payload Backends. A
-/// refs Backend (bitwarden, onepassword, pass) only selects references and
-/// still proceeds. Callers must refuse before the Manifest is resolved.
-fn manifest_override_refusal(
-    backend: Backend,
-    service_user: Option<&str>,
-    allow_run: bool,
-    harness: &str,
-) -> Option<String> {
-    if !backend.manifest_holds_secret_values() {
-        return None;
-    }
-    let svc = service_user?;
-    // Same gate as `run`. The message is this override's, not `run`'s.
-    run_refusal(Some(svc), allow_run)?;
-    Some(format!(
-        "-m is refused on {backend} harness '{harness}' while service_user={svc} and run is disabled: \
-         the override names a file of secret values and does not change the backend, \
-         so it is rejected before that file is resolved. Point the harness at a refs \
-         backend (bitwarden, onepassword, pass), or set `allow_run = yes` in defaults.conf \
-         if you intend the caller to choose that file."
-    ))
-}
-
-pub fn cmd_run(paths: &Paths, args: &[String], token_source: TokenSource) -> Result<()> {
-    let defaults = Defaults::load(paths)?;
-    if let Some(msg) = run_refusal(defaults.service_user.as_deref(), defaults.allow_run) {
-        return Err(Error::Message(msg));
-    }
-    let mut manifest: Option<String> = None;
-    let mut backend = defaults.default_backend;
-    let mut workdir: Option<String> = Some("caller".into());
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
-                println!(
-                    "usage: vaulted-agent run -m MANIFEST [--backend NAME] [--workdir DIR] -- cmd [args...]\n\
-                     Inject vault-resolved secrets into any command (no harness file)."
-                );
-                return Ok(());
-            }
-            "-m" | "--manifest" => {
-                i += 1;
-                manifest = Some(
-                    args.get(i)
-                        .ok_or_else(|| Error::Message("run: -m needs a path".into()))?
-                        .clone(),
-                );
-            }
-            s if s.starts_with("--manifest=") => {
-                manifest = Some(s["--manifest=".len()..].to_string());
-            }
-            "--backend" => {
-                i += 1;
-                let name = args
-                    .get(i)
-                    .ok_or_else(|| Error::Message("run: --backend needs a name".into()))?;
-                backend = name.parse()?;
-            }
-            s if s.starts_with("--backend=") => {
-                backend = s["--backend=".len()..].parse()?;
-            }
-            "--workdir" => {
-                i += 1;
-                workdir = Some(
-                    args.get(i)
-                        .ok_or_else(|| Error::Message("run: --workdir needs a path".into()))?
-                        .clone(),
-                );
-            }
-            s if s.starts_with("--workdir=") => {
-                workdir = Some(s["--workdir=".len()..].to_string());
-            }
-            "--" => {
-                i += 1;
-                break;
-            }
-            s if s.starts_with('-') => {
-                return Err(Error::Message(format!("run: unknown option '{s}'")));
-            }
-            _ => break,
-        }
-        i += 1;
-    }
-    let cmd: Vec<String> = args[i..].to_vec();
-    if cmd.is_empty() {
-        return Err(Error::Message(
-            "run: missing command after options (try: run -m MANIFEST -- cmd)".into(),
-        ));
-    }
-    let man = manifest.ok_or_else(|| Error::Message("run: need -m/--manifest".into()))?;
-    let man_path = paths.resolve_manifest(&man);
-    launch::launch_run(
-        paths,
-        &man_path,
-        backend,
-        workdir.as_deref(),
-        &cmd,
-        token_source,
-    )
-}
-
 /// The pick menu. `None` when the operator quits without choosing.
 pub fn cmd_pick(paths: &Paths) -> Result<Option<String>> {
     let inventory = Inventory::load(paths)?;
@@ -904,71 +773,6 @@ pub fn cmd_pick(paths: &Paths) -> Result<Option<String>> {
             eprintln!("  not a number");
         }
     }
-}
-
-/// Launch a harness, optionally against a manifest other than its configured one.
-///
-/// The override serves the direct `va <harness>` path (and `va pick`) only.
-/// Under a `*-conductor` symlink it is refused before this is reached, alongside
-/// `-H` and for the same reason: the symlink is what lets a sudoers rule grant
-/// one harness and have that mean one set of credentials.
-///
-/// On the direct path the override does not change the Backend, and it is not
-/// the same thing as `run -m` once a Service user is set and `run` is refused.
-/// A plainfile or sops Manifest holds secret values, so that override is
-/// rejected here, before the file is resolved. A refs Backend's override
-/// only selects references and still proceeds.
-pub fn cmd_launch_harness(
-    paths: &Paths,
-    name: &str,
-    extra_args: &[String],
-    token_source: TokenSource,
-    manifest_override: Option<&str>,
-) -> Result<()> {
-    let mut harness = Harness::load(paths, name)?;
-    if let Some(manifest) = manifest_override {
-        // Judge the Backend the launch will use, before the named file is
-        // read. The override does not change that Backend.
-        let defaults = Defaults::load(paths)?;
-        let backend = harness.backend.unwrap_or(defaults.default_backend);
-        if let Some(msg) = manifest_override_refusal(
-            backend,
-            defaults.service_user.as_deref(),
-            defaults.allow_run,
-            name,
-        ) {
-            return Err(Error::Message(msg));
-        }
-        harness.manifest = manifest.to_string();
-        // Checked here rather than at injection, so a typo is a clear message
-        // instead of a manifest that reads as empty and an agent that starts
-        // with nothing in its environment and fails much later.
-        let path = harness.resolve_manifest_path(paths);
-        if !path.is_file() {
-            return Err(Error::Message(format!(
-                "no manifest at {} (-m takes a file in {} or an absolute path)",
-                path.display(),
-                paths.manifest_dir.display()
-            )));
-        }
-        // Announce it. A flag that quietly changes which credentials an agent
-        // carries is the kind of thing nobody notices until afterwards, and
-        // this line is what a scrollback search finds.
-        eprintln!(
-            "vaulted-agent: {name} launching with manifest '{}' instead of its configured one",
-            harness.manifest
-        );
-    }
-    let harness = harness;
-    launch::launch_harness(
-        paths,
-        &harness,
-        &LaunchOpts {
-            token_source,
-            extra_args: extra_args.to_vec(),
-            handoff: None,
-        },
-    )
 }
 
 pub fn usage(paths: &Paths) {
@@ -1294,25 +1098,6 @@ mod tests {
         let out = sample(&nine);
         assert!(out.ends_with("and 1 more"), "{out}");
         assert!(!out.contains("V8"), "{out}");
-    }
-
-    #[test]
-    fn run_is_refused_once_a_service_user_exists() {
-        let msg = run_refusal(Some("conductor"), false).expect("should refuse");
-        assert!(msg.contains("conductor"));
-        assert!(msg.contains("allow_run"));
-    }
-
-    #[test]
-    fn run_stays_available_on_a_single_operator_machine() {
-        // No service account, so `run` grants nothing the caller lacks.
-        assert_eq!(run_refusal(None, false), None);
-        assert_eq!(run_refusal(None, true), None);
-    }
-
-    #[test]
-    fn allow_run_restores_it_explicitly() {
-        assert_eq!(run_refusal(Some("conductor"), true), None);
     }
 
     #[test]

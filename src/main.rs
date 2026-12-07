@@ -12,6 +12,7 @@ use std::process;
 use vaulted_agent::auth::TokenSource;
 use vaulted_agent::commands;
 use vaulted_agent::config::Paths;
+use vaulted_agent::launch;
 use vaulted_agent::privilege;
 use vaulted_agent::route::{self, Action, Hop, Verb, Via};
 use vaulted_agent::{Error, Result};
@@ -61,15 +62,8 @@ fn main() {
             manifest,
             via,
         } => {
-            let token_source =
-                TokenSource::from_env(&paths, prompt_auth).unwrap_or_else(|e| fail(e));
-            if let Err(e) = commands::cmd_launch_harness(
-                &paths,
-                &harness,
-                &args,
-                token_source,
-                manifest.as_deref(),
-            ) {
+            if let Err(e) = launch::named(&paths, &harness, &args, prompt_auth, manifest.as_deref())
+            {
                 eprintln!("vaulted-agent: {e}");
                 if via == Via::Direct && matches!(e, Error::UnknownHarness { .. }) {
                     commands::usage(&paths);
@@ -109,10 +103,16 @@ fn main() {
                 }
                 Verb::Uninstall => commands::cmd_uninstall(&paths, &args),
                 Verb::Update => vaulted_agent::update::cmd_update(&args),
-                Verb::Run => token_source().and_then(|ts| commands::cmd_run(&paths, &args, ts)),
+                Verb::Run => launch::run(&paths, &args, prompt_auth),
                 Verb::EditManifest => commands::cmd_edit_manifest(&paths, &args),
-                Verb::Pick => token_source()
-                    .and_then(|ts| pick(&paths, argv0, &route.hop, &args, ts, manifest.as_deref())),
+                Verb::Pick => pick(
+                    &paths,
+                    argv0,
+                    &route.hop,
+                    &args,
+                    prompt_auth,
+                    manifest.as_deref(),
+                ),
             };
             if let Err(e) = result {
                 fail(e);
@@ -134,7 +134,7 @@ fn pick(
     argv0: &str,
     hop: &Hop,
     args: &[String],
-    token_source: TokenSource,
+    prompt_auth: bool,
     manifest_override: Option<&str>,
 ) -> Result<()> {
     let Some(chosen) = commands::cmd_pick(paths)? else {
@@ -144,5 +144,5 @@ fn pick(
         let replay = route::pick_replay_argv(launcher_flags, &chosen, args);
         privilege::maybe_reexec_service_user(paths, argv0, &replay)?;
     }
-    commands::cmd_launch_harness(paths, &chosen, args, token_source, manifest_override)
+    launch::named(paths, &chosen, args, prompt_auth, manifest_override)
 }
