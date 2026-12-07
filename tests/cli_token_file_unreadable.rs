@@ -151,8 +151,6 @@ fn run_uses_settled_service_user_to_explain_an_unreadable_token_file() {
         .vaulted_agent()
         .env_remove("VAULTED_AGENT_PROMPT_AUTH")
         .env_remove("VAULTED_AGENT_AUTH_MODE")
-        .env_remove("VAULTED_AGENT_SERVICE_USER")
-        .env_remove("VAULTED_AGENT_DEFAULT_BACKEND")
         .args(["run", "-m", "test.refs", "--", "/bin/true"])
         .output()
         .expect("run");

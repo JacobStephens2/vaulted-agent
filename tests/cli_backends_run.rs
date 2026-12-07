@@ -133,8 +133,6 @@ fn va_run_injects_a_relative_manifest_from_a_relative_config_dir() {
         .vaulted_agent()
         .current_dir(&seam.root)
         .env("VAULTED_AGENT_CONFIG_DIR", "etc")
-        .env_remove("VAULTED_AGENT_SERVICE_USER")
-        .env_remove("VAULTED_AGENT_DEFAULT_BACKEND")
         .env("VAULTED_AGENT_HANDOFF", "spawn")
         .args([
             "run",
@@ -176,13 +174,7 @@ fn va_run_refuses_delegated_execution_before_option_validation() {
         &["run", "--bad-option", "-m", "full.env", "--", "agent"][..],
         &["run", "-m", "full.env", "--", "agent"][..],
     ] {
-        let out = seam
-            .vaulted_agent()
-            .env_remove("VAULTED_AGENT_SERVICE_USER")
-            .env_remove("VAULTED_AGENT_DEFAULT_BACKEND")
-            .args(args)
-            .output()
-            .expect("run");
+        let out = seam.vaulted_agent().args(args).output().expect("run");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "{args:?}: {err}");
         assert!(
@@ -210,8 +202,6 @@ fn va_run_launches_when_delegated_execution_is_explicitly_allowed() {
 
     let out = seam
         .vaulted_agent()
-        .env_remove("VAULTED_AGENT_SERVICE_USER")
-        .env_remove("VAULTED_AGENT_DEFAULT_BACKEND")
         .args(["run", "--manifest", "full.env", "--", "agent", "--example"])
         .output()
         .expect("run");
