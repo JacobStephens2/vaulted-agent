@@ -6,7 +6,7 @@ use std::env;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
-use crate::auth::TokenSource;
+use crate::auth::{TokenCache, TokenSource};
 use crate::backend;
 use crate::config::{Backend, Harness, Paths};
 use crate::defaults::Defaults;
@@ -105,7 +105,6 @@ pub fn named(
     manifest_override: Option<&str>,
 ) -> Result<()> {
     let defaults = Defaults::load(paths)?;
-    let token_source = TokenSource::from_configured_mode(defaults.auth_mode, prompt_auth);
     let harness = Harness::load(paths, name)?;
     let request = match manifest_override {
         Some(manifest) => ManifestRequest::Override {
@@ -124,7 +123,7 @@ pub fn named(
     execute(
         paths,
         &defaults,
-        token_source,
+        prompt_auth,
         SelectedLaunch {
             binding,
             command: LaunchCommand {
@@ -144,7 +143,6 @@ pub fn named(
 /// Run a caller-supplied command after checking the machine's grant.
 pub fn run(paths: &Paths, args: &[String], prompt_auth: bool) -> Result<()> {
     let defaults = Defaults::load(paths)?;
-    let token_source = TokenSource::from_configured_mode(defaults.auth_mode, prompt_auth);
     if let Some(svc) = restricted_service_user(&defaults) {
         return Err(Error::Message(format!(
             "run is disabled while service_user={svc} is configured: it takes its command from the caller, so a grant of this launcher would also carry `run -- /bin/sh` as {svc}. Set `allow_run = yes` in defaults.conf to re-enable it."
@@ -215,7 +213,7 @@ pub fn run(paths: &Paths, args: &[String], prompt_auth: bool) -> Result<()> {
     execute(
         paths,
         &defaults,
-        token_source,
+        prompt_auth,
         SelectedLaunch {
             binding,
             command: LaunchCommand {
@@ -231,10 +229,19 @@ pub fn run(paths: &Paths, args: &[String], prompt_auth: bool) -> Result<()> {
 fn execute(
     paths: &Paths,
     defaults: &Defaults,
-    token_source: TokenSource,
+    prompt_auth: bool,
     launch: SelectedLaunch<'_>,
 ) -> Result<()> {
     let Binding { backend, manifest } = launch.binding;
+    let service_user = defaults.service_user.as_deref();
+    let token_source = TokenSource::from_configured_mode(defaults.auth_mode, prompt_auth);
+    let resolved = backend::resolve_with(
+        backend,
+        &manifest,
+        paths,
+        &mut TokenCache::for_launch(paths, token_source, service_user),
+    );
+
     // A resolver failure names what the vault could not find — an item title,
     // or a reference its scanner could not read — and the operator needs the
     // variable, which is what they will grep the manifest for. `op inject`
@@ -245,7 +252,7 @@ fn execute(
     // The common cause is an item renamed in the vault since the manifest was
     // written: the reference stays well-formed and stops resolving, so nothing
     // offline can catch it.
-    let secrets = match backend::resolve(backend, &manifest, paths, token_source) {
+    let secrets = match resolved {
         Ok(s) => s,
         Err(e) => {
             let blamed = match &e {
@@ -270,8 +277,8 @@ fn execute(
         }
     };
 
-    // `resolve` already dropped the token it loaded. Clear the manager-token
-    // vars from the launcher process env too so they are not ambient.
+    // The resolver's cache has dropped the token it loaded. Clear the
+    // manager-token vars from the launcher process env too.
     // Residual plaintext in this process's heap is out of scope for the threat
     // model (explicit child env is the boundary that matters).
     for &name in MANAGER_TOKEN_VARS {
@@ -282,7 +289,7 @@ fn execute(
     // account. Fail here with a clear remedy rather than a bare exec EACCES
     // (issue #56).
     let caller = CallerContext::from_env();
-    let workdir = workdir::preflight(launch.workdir, &caller, defaults.service_user.as_deref())?;
+    let workdir = workdir::preflight(launch.workdir, &caller, service_user)?;
 
     // Snapshot after the token clear above, so the launcher holds no ambient
     // token; the plan strips manager tokens from the child regardless.

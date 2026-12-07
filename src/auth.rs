@@ -775,12 +775,21 @@ impl TokenSource {
 
     /// Load a manager token of `kind` along this invocation's route.
     pub fn load(&self, paths: &Paths, kind: TokenKind) -> Result<ManagerToken> {
+        self.load_with_reader(paths, kind, || Reader::from_runtime(paths))
+    }
+
+    fn load_with_reader(
+        &self,
+        paths: &Paths,
+        kind: TokenKind,
+        reader: impl FnOnce() -> Reader,
+    ) -> Result<ManagerToken> {
         let key = kind.env_var();
         let env_token = std::env::var(key).unwrap_or_default();
         match self.route(!env_token.is_empty()) {
             TokenRoute::Env => Ok(ManagerToken::new(env_token).with_origin(TokenOrigin::Env)),
             TokenRoute::Prompt => prompt_token(kind),
-            TokenRoute::File => load_from_file(paths, kind),
+            TokenRoute::File => load_from_file(paths, kind, reader),
         }
     }
 }
@@ -803,7 +812,18 @@ impl<'a> TokenCache<'a> {
         Self::with_loader(move |kind| source.load(paths, kind))
     }
 
-    /// The loader seam, so tests can count loads.
+    /// Use Launch's settled Service user if reading the token file fails.
+    pub(crate) fn for_launch(
+        paths: &'a Paths,
+        source: TokenSource,
+        service_user: Option<&'a str>,
+    ) -> Self {
+        Self::with_loader(move |kind| {
+            source.load_with_reader(paths, kind, || Reader::for_service_user(service_user))
+        })
+    }
+
+    /// Supply the token loader that runs on first use of each kind.
     pub(crate) fn with_loader(load: impl FnMut(TokenKind) -> Result<ManagerToken> + 'a) -> Self {
         Self {
             load: Box::new(load),
@@ -837,7 +857,11 @@ impl<'a> TokenCache<'a> {
 }
 
 /// The token file, else a one-shot TTY prompt when the file is missing.
-fn load_from_file(paths: &Paths, kind: TokenKind) -> Result<ManagerToken> {
+fn load_from_file(
+    paths: &Paths,
+    kind: TokenKind,
+    reader: impl FnOnce() -> Reader,
+) -> Result<ManagerToken> {
     let key = kind.env_var();
     let path = kind.file(paths);
     match token_file::probe(path, key) {
@@ -851,7 +875,7 @@ fn load_from_file(paths: &Paths, kind: TokenKind) -> Result<ManagerToken> {
             return Err(Error::Message(token_file::explain_unreadable(
                 path.display(),
                 source,
-                &Reader::from_runtime(paths),
+                &reader(),
             )));
         }
         Probe::Malformed(fault) => {

@@ -120,6 +120,13 @@ pub(crate) struct Reader {
 }
 
 impl Reader {
+    pub(crate) fn for_service_user(service_user: Option<&str>) -> Self {
+        Self {
+            user: privilege::current_user(),
+            service_user: Ok(service_user.map(str::to_owned)),
+        }
+    }
+
     pub(crate) fn from_runtime(paths: &Paths) -> Self {
         Self {
             user: privilege::current_user(),

@@ -120,3 +120,43 @@ fn launch_fails_closed_on_unreadable_token_without_prompting_as_missing() {
     perms.set_mode(0o600);
     fs::set_permissions(&path, perms).unwrap();
 }
+
+#[test]
+fn run_uses_settled_service_user_to_explain_an_unreadable_token_file() {
+    if is_root() {
+        return;
+    }
+    let seam = CliSeam::new();
+    fs::write(
+        seam.config_dir.join("defaults.conf"),
+        "auth_mode = file\ndefault_backend = onepassword\nservice_user = conductor\nallow_run = yes\n",
+    )
+    .unwrap();
+    fs::write(
+        seam.config_dir.join("manifests/test.refs"),
+        "SAMPLE=op://Vault/Item/password\n",
+    )
+    .unwrap();
+    let token = seam.config_dir.join("op.env");
+    fs::write(&token, "OP_SERVICE_ACCOUNT_TOKEN=synthetic\n").unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o000)).unwrap();
+    // The diagnostic looks up the effective account after the token read
+    // fails. Simulate a config update at that point.
+    seam.write_executable(
+        "id",
+        "#!/bin/sh\nprintf 'service_user = changed\\n' > \"$VAULTED_AGENT_CONFIG_DIR/defaults.conf\"\nprintf 'conductor\\n'\n",
+    );
+
+    let out = seam
+        .vaulted_agent()
+        .env_remove("VAULTED_AGENT_PROMPT_AUTH")
+        .env_remove("VAULTED_AGENT_AUTH_MODE")
+        .env_remove("VAULTED_AGENT_SERVICE_USER")
+        .env_remove("VAULTED_AGENT_DEFAULT_BACKEND")
+        .args(["run", "-m", "test.refs", "--", "/bin/true"])
+        .output()
+        .expect("run");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("This is service_user=conductor"), "{err}");
+}
