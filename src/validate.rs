@@ -87,7 +87,7 @@ fn bitwarden_ref_problem(var: &str, r: &str) -> Option<String> {
     // A second `VAR=name:KEY` glued onto this one is the bash 0.3.0 refresh
     // merge (command substitution strips the trailing newline). Fail closed
     // with the recovered lines rather than sending the blob to the vault.
-    if let BwRefFault::ContainsEquals(_) = fault {
+    if let BwRefFault::ContainsEquals = fault {
         if let Some(parts) = split_glued_bitwarden_line(&format!("{var}={r}")) {
             let listed = parts
                 .iter()
@@ -533,12 +533,12 @@ GOOD=op://Vault/item/field\n\
             ("X=\n", "line 1: empty reference for X"),
             (
                 "X=REPLACE_WITH_UUID\n",
-                "line 1: X still has placeholder ref REPLACE_WITH_UUID",
+                "line 1: X still has placeholder ref (use UUID, uuid:UUID, name:KEY, or project:PROJECT/KEY)",
             ),
-            ("X=name:\n", "line 1: X empty name: ref"),
+            ("X=name:\n", "line 1: X empty name: ref (use name:KEY)"),
             (
                 "X=uuid:nope\n",
-                "line 1: X uuid: value is not a UUID: uuid:nope",
+                "line 1: X uuid: value is not a UUID (use uuid:UUID)",
             ),
         ] {
             let checked = check_manifest(text, &[Backend::Bitwarden]);
@@ -551,10 +551,37 @@ GOOD=op://Vault/item/field\n\
     }
 
     #[test]
+    fn a_malformed_bitwarden_reference_names_the_variable_and_omits_the_text() {
+        // A value pasted where a reference belongs can be the secret itself.
+        // The fault names the variable and the accepted form, and nothing else
+        // from that value (issue #196).
+        let secret = "sentinel-secret-value-not-real";
+        let err = gate_text(&format!("OPENAI_API_KEY={secret}\n"), Backend::Bitwarden).unwrap_err();
+        assert_eq!(
+            err,
+            "line 1: OPENAI_API_KEY bad bitwarden ref (use UUID, uuid:UUID, name:KEY, or project:PROJECT/KEY)"
+        );
+        assert!(!err.contains(secret), "{err}");
+
+        let pasted = "sk-live-secret-with-equals";
+        let equals = gate_text(
+            &format!("OPENAI_API_KEY={pasted}=more\n"),
+            Backend::Bitwarden,
+        )
+        .unwrap_err();
+        assert!(equals.contains("OPENAI_API_KEY"), "{equals}");
+        assert!(
+            equals.contains("use UUID, uuid:UUID, name:KEY, or project:PROJECT/KEY"),
+            "{equals}"
+        );
+        assert!(!equals.contains(pasted), "{equals}");
+    }
+
+    #[test]
     fn the_gate_names_the_line_of_the_first_blocking_problem() {
         let err =
             gate_text("A=name:A\n# note\nB=name:B\nC=name:\n", Backend::Bitwarden).unwrap_err();
-        assert_eq!(err, "line 4: C empty name: ref");
+        assert_eq!(err, "line 4: C empty name: ref (use name:KEY)");
     }
 
     #[test]

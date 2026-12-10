@@ -218,7 +218,9 @@ fn a_placeholder_the_launch_refuses_is_reported_with_the_launch_s_wording() {
     assert!(!out.status.success(), "{text}");
     assert!(!text.contains("no problems found"), "{text}");
     assert!(
-        text.contains("line 1: X still has placeholder ref REPLACE_WITH_UUID"),
+        text.contains(
+            "line 1: X still has placeholder ref (use UUID, uuid:UUID, name:KEY, or project:PROJECT/KEY)"
+        ) && !text.contains("REPLACE_WITH_UUID"),
         "{text}"
     );
 }
