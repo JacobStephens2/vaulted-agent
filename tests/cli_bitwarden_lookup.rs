@@ -190,6 +190,24 @@ fn unresolved_refs_fail_closed_even_with_source_recordings() {
 }
 
 #[test]
+fn a_malformed_reference_names_the_variable_and_omits_its_text() {
+    let sentinel = "sentinel-secret-value-not-real";
+    let seam = harness(&format!("OPENAI_API_KEY={sentinel}\n"));
+    let out = launch(&seam);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("OPENAI_API_KEY"), "{stderr}");
+    assert!(
+        stderr.contains("use UUID, uuid:UUID, name:KEY, or project:PROJECT/KEY"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(sentinel), "{stderr}");
+    assert!(!seam.work_dir.join("agy.record").exists());
+    assert_eq!(calls(&seam, "list"), 0);
+    assert_eq!(calls(&seam, "get"), 0);
+}
+
+#[test]
 fn backend_failures_do_not_start_the_child() {
     for (verb, gets) in [("list", 0), ("get", 1)] {
         let seam = harness("NAMED=name:first\nQUALIFIED=project:tools/second\n");

@@ -80,24 +80,23 @@ impl<'a> BwRef<'a> {
     /// or the fault that says why it is none. A placeholder is a fault:
     /// invariant 4 keeps those loud, and nothing should look one up.
     pub fn parse(reference: &'a str) -> std::result::Result<BwRef<'a>, BwRefFault> {
-        let fault = |make: fn(String) -> BwRefFault| Err(make(reference.to_string()));
         if is_placeholder_ref(reference) {
-            return fault(BwRefFault::Placeholder);
+            return Err(BwRefFault::Placeholder);
         }
         // No form contains `=`; one that does is a glued 0.3.0 line.
         if reference.contains('=') {
-            return fault(BwRefFault::ContainsEquals);
+            return Err(BwRefFault::ContainsEquals);
         }
         if let Some(rest) = reference.strip_prefix("uuid:") {
             return if is_uuid(rest) {
                 Ok(BwRef::Id(rest))
             } else {
-                fault(BwRefFault::NotAUuid)
+                Err(BwRefFault::NotAUuid)
             };
         }
         if let Some(key) = reference.strip_prefix("name:") {
             return if key.is_empty() {
-                fault(BwRefFault::EmptyName)
+                Err(BwRefFault::EmptyName)
             } else {
                 Ok(BwRef::Name(key))
             };
@@ -107,13 +106,13 @@ impl<'a> BwRef<'a> {
                 Some((project, key)) if !project.is_empty() && !key.is_empty() => {
                     Ok(BwRef::Project { project, key })
                 }
-                _ => fault(BwRefFault::BadProject),
+                _ => Err(BwRefFault::BadProject),
             };
         }
         if is_uuid(reference) {
             Ok(BwRef::Id(reference))
         } else {
-            fault(BwRefFault::UnknownForm)
+            Err(BwRefFault::UnknownForm)
         }
     }
 
@@ -124,41 +123,49 @@ impl<'a> BwRef<'a> {
     }
 }
 
-/// Why a Bitwarden reference is malformed. Each variant carries the
-/// reference it was found in, and its `Display` is the one wording every caller prints: the
-/// Manifest check as `<VAR> <fault>`, the launch's lookup and `secrets get`
-/// bare.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Why a Bitwarden reference is malformed.
+///
+/// `Display` is the one wording every caller prints. It names the accepted
+/// form and never the reference text: a malformed value may be a secret
+/// pasted where a reference belongs, and the fault is what the caller sees
+/// (issue #196). The Manifest check prints `<VAR> <fault>`, so that fault
+/// names the variable. The launch's lookup and `secrets get` print it bare.
+/// There is no variable on that path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BwRefFault {
     /// A placeholder, never looked up (invariant 4).
-    Placeholder(String),
+    Placeholder,
     /// Contains `=`, which no form does: often a glued 0.3.0 line
     /// ([`split_glued_bitwarden_line`]).
-    ContainsEquals(String),
+    ContainsEquals,
     /// `uuid:` followed by something that is not a UUID.
-    NotAUuid(String),
+    NotAUuid,
     /// `name:` with no key.
-    EmptyName(String),
+    EmptyName,
     /// `project:` without both a project and a key.
-    BadProject(String),
+    BadProject,
     /// None of the four forms.
-    UnknownForm(String),
+    UnknownForm,
 }
+
+/// The four forms a Bitwarden reference may take, named the same way in every
+/// fault that is not already one of them.
+const ACCEPTED_FORMS: &str = "UUID, uuid:UUID, name:KEY, or project:PROJECT/KEY";
 
 impl fmt::Display for BwRefFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            BwRefFault::Placeholder(r) => write!(f, "still has placeholder ref {r}"),
-            BwRefFault::ContainsEquals(r) => {
-                write!(f, "bad bitwarden ref {r} (a reference cannot contain '=')")
+            BwRefFault::Placeholder => {
+                write!(f, "still has placeholder ref (use {ACCEPTED_FORMS})")
             }
-            BwRefFault::NotAUuid(r) => write!(f, "uuid: value is not a UUID: {r}"),
-            BwRefFault::EmptyName(_) => f.write_str("empty name: ref"),
-            BwRefFault::BadProject(r) => write!(f, "want project:PROJECT/SECRET (got {r})"),
-            BwRefFault::UnknownForm(r) => write!(
+            BwRefFault::ContainsEquals => write!(
                 f,
-                "bad bitwarden ref {r} (use UUID, uuid:UUID, name:KEY, or project:PROJECT/KEY)"
+                "bad bitwarden ref (a reference cannot contain '='; use {ACCEPTED_FORMS})"
             ),
+            BwRefFault::NotAUuid => f.write_str("uuid: value is not a UUID (use uuid:UUID)"),
+            BwRefFault::EmptyName => f.write_str("empty name: ref (use name:KEY)"),
+            BwRefFault::BadProject => f.write_str("want project:PROJECT/SECRET"),
+            BwRefFault::UnknownForm => write!(f, "bad bitwarden ref (use {ACCEPTED_FORMS})"),
         }
     }
 }
@@ -510,45 +517,53 @@ mod tests {
     #[test]
     fn each_malformed_reference_has_one_fault_and_one_wording() {
         let u = "6a1c0e94-1111-2222-3333-444444444444";
+        // The accepted forms, as an independent literal. A wording may name
+        // these; it may not repeat the rejected reference.
+        let forms = "UUID, uuid:UUID, name:KEY, or project:PROJECT/KEY";
         for (r, fault, wording) in [
             (
                 "REPLACE_WITH_BITWARDEN_SECRET_UUID",
-                BwRefFault::Placeholder("REPLACE_WITH_BITWARDEN_SECRET_UUID".into()),
-                "still has placeholder ref REPLACE_WITH_BITWARDEN_SECRET_UUID",
+                BwRefFault::Placeholder,
+                "still has placeholder ref (use UUID, uuid:UUID, name:KEY, or project:PROJECT/KEY)",
             ),
             (
                 "name:A=name:B",
-                BwRefFault::ContainsEquals("name:A=name:B".into()),
-                "bad bitwarden ref name:A=name:B (a reference cannot contain '=')",
+                BwRefFault::ContainsEquals,
+                "bad bitwarden ref (a reference cannot contain '='; use UUID, uuid:UUID, name:KEY, or project:PROJECT/KEY)",
             ),
             (
                 "uuid:not-a-uuid",
-                BwRefFault::NotAUuid("uuid:not-a-uuid".into()),
-                "uuid: value is not a UUID: uuid:not-a-uuid",
+                BwRefFault::NotAUuid,
+                "uuid: value is not a UUID (use uuid:UUID)",
             ),
-            (
-                "name:",
-                BwRefFault::EmptyName("name:".into()),
-                "empty name: ref",
-            ),
+            ("name:", BwRefFault::EmptyName, "empty name: ref (use name:KEY)"),
             (
                 "project:P/",
-                BwRefFault::BadProject("project:P/".into()),
-                "want project:PROJECT/SECRET (got project:P/)",
+                BwRefFault::BadProject,
+                "want project:PROJECT/SECRET",
             ),
             (
                 "junk",
-                BwRefFault::UnknownForm("junk".into()),
-                "bad bitwarden ref junk (use UUID, uuid:UUID, name:KEY, or project:PROJECT/KEY)",
+                BwRefFault::UnknownForm,
+                "bad bitwarden ref (use UUID, uuid:UUID, name:KEY, or project:PROJECT/KEY)",
             ),
         ] {
-            assert_eq!(BwRef::parse(r), Err(fault.clone()), "{r}");
+            assert_eq!(BwRef::parse(r), Err(fault), "{r}");
             assert_eq!(fault.to_string(), wording, "{r}");
+            assert!(wording.contains("use ") || wording.contains("want "), "{r}");
+            assert!(
+                !fault.to_string().contains(r) || forms.contains(r),
+                "reference text leaked into the fault for {r}"
+            );
+            assert!(
+                !format!("{fault:?}").contains(r) || forms.contains(r),
+                "reference text leaked into the fault's debug for {r}"
+            );
         }
         // A placeholder is caught before its form: a zero UUID is not an id.
         assert!(matches!(
             BwRef::parse("uuid:00000000-0000-0000-0000-000000000000"),
-            Err(BwRefFault::Placeholder(_))
+            Err(BwRefFault::Placeholder)
         ));
         for r in [
             u,

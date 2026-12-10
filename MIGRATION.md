@@ -1,3 +1,21 @@
+# Migration: a malformed Bitwarden reference no longer echoes its text (unreleased)
+
+**Behaviour change.** A malformed Bitwarden reference used to be printed back
+in the fault. `bad bitwarden ref <text>` was the usual shape, and a
+placeholder, a non-UUID `uuid:`, a `project:` missing a half, or a value
+containing `=` did the same. The text can be a secret pasted where a
+reference belongs. With a Service user, that fault is returned to the caller,
+so the paste showed up on their terminal.
+
+The fault now names the variable and the accepted form, and does not include
+the reference text. A launch, `doctor`, `secrets validate` and `edit-manifest`
+still fail closed on the same lines. `secrets get` of a bad reference prints
+the same fault without a variable, because that command has none.
+
+A 0.3.0 glued `VAR=name:KEY` line still fails closed with the recovered
+mappings. Those lines are `name:KEY` references the splitter reconstructed,
+not the rejected text.
+
 # Migration: one Harness discovery for `install.sh` and `va update` (v0.4.26)
 
 **Behaviour change.** The installer no longer detects agent CLIs itself. It

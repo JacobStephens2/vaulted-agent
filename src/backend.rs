@@ -477,23 +477,22 @@ mod tests {
         assert!(e.contains("uuid:UUID"), "{e}");
         // Malformed refs read as the Manifest check words them, without the
         // variable (`secrets get` skips validate).
-        assert_eq!(
-            err("project:tools"),
-            "want project:PROJECT/SECRET (got project:tools)"
-        );
-        assert_eq!(
-            err("project:/DUP"),
-            "want project:PROJECT/SECRET (got project:/DUP)"
-        );
-        assert_eq!(
-            err("project:tools/"),
-            "want project:PROJECT/SECRET (got project:tools/)"
-        );
-        assert_eq!(err("name:"), "empty name: ref");
+        assert_eq!(err("project:tools"), "want project:PROJECT/SECRET");
+        assert_eq!(err("project:/DUP"), "want project:PROJECT/SECRET");
+        assert_eq!(err("project:tools/"), "want project:PROJECT/SECRET");
+        assert_eq!(err("name:"), "empty name: ref (use name:KEY)");
         assert_eq!(
             err("junk"),
-            "bad bitwarden ref junk (use UUID, uuid:UUID, name:KEY, or project:PROJECT/KEY)"
+            "bad bitwarden ref (use UUID, uuid:UUID, name:KEY, or project:PROJECT/KEY)"
         );
+        // A pasted secret is not a reference, and the fault must not repeat it.
+        let secret = "sentinel-secret-value-not-real";
+        let echoed = err(secret);
+        assert!(
+            echoed.contains("use UUID, uuid:UUID, name:KEY, or project:PROJECT/KEY"),
+            "{echoed}"
+        );
+        assert!(!echoed.contains(secret), "{echoed}");
     }
 
     fn failure(cause: ResolveCause) -> ResolveFailure {
