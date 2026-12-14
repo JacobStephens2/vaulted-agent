@@ -117,7 +117,7 @@ painful, it is its own issue.
 - A per-item read failure (a 502 mid-run) leaves that item's mappings unchecked,
   and is reported as a read failure rather than passed over. A transient vault
   error must never read as "the secret is gone".
-- The prune runs before the merge writes, so a dangling line is out of the file
-  before `refresh` decides what to append into it.
+- Approved edits precede the merge in memory and share its File replace.
+  Merge decides what to append using the edited Refs file contents.
 - `CONTEXT.md` gains **unchecked ref**; **dangling ref** and **prune** keep the
   meanings ADR-0003 gave them.

@@ -177,6 +177,45 @@ GONE_KEY=op://Orchestrator/vanished/api-key
     assert!(!out.contains("Mapped but excluded"), "{out}");
 }
 
+#[test]
+fn generation_refusal_still_applies_approved_prune_edits() {
+    let prefix = "# operator header\r\n# exclude: *\r\n";
+    let dangling = "GONE_KEY=op://Orchestrator/vanished/api-key";
+    let seam = seam_with_manifest(&format!("{prefix}{dangling}\n"));
+    let (ok, out) = refresh(&seam, &["--all", "--prune", "--exclude", "NEW_*"]);
+
+    assert!(!ok, "{out}");
+    let reported = out.find("Dangling refs in").expect(&out);
+    let applied = out.find(&format!("  - {dangling}")).expect(&out);
+    assert!(reported < applied, "{out}");
+    assert!(
+        out.contains("Every referenceable field on what you selected matched an exclusion"),
+        "{out}"
+    );
+    for summary in ["Wrote refs file", "Updated refs file", "No new mappings"] {
+        assert!(!out.contains(summary), "{out}");
+    }
+    assert_eq!(fs::read_to_string(refs_path(&seam)).unwrap(), prefix);
+}
+
+#[test]
+fn generation_refusal_with_replace_still_applies_an_explicit_prune() {
+    let prefix = "# operator header\r\n# exclude: *\r\n";
+    let dangling = "GONE_KEY=op://Orchestrator/vanished/api-key";
+    let seam = seam_with_manifest(&format!("{prefix}{dangling}\n"));
+
+    let (ok, out) = refresh(&seam, &["--all", "--replace", "--prune"]);
+
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("Every referenceable field on what you selected matched an exclusion"),
+        "{out}"
+    );
+    assert!(out.contains(&format!("  - {dangling}")), "{out}");
+    assert!(!out.contains("--replace rewrites the file"), "{out}");
+    assert_eq!(fs::read_to_string(refs_path(&seam)).unwrap(), prefix);
+}
+
 /// `--replace` regenerates the file, so it prunes by construction. Passing both
 /// is a no-op rather than an error — the same contract Bitwarden has.
 #[test]
