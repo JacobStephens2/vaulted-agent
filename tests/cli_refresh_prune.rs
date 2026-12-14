@@ -65,6 +65,35 @@ fn refresh(seam: &CliSeam, args: &[&str]) -> (bool, String) {
 }
 
 #[test]
+fn refresh_leaves_a_refs_file_changed_during_gathering_intact() {
+    let seam = seam_with_manifest(MANIFEST);
+    let path = refs_path(&seam);
+    let fake_bws = seam.install_fake_bws(&seam.root.join("vault.json"));
+    let listing = fake_bws.with_file_name("bws-listing");
+    fs::rename(&fake_bws, &listing).unwrap();
+    seam.write_executable(
+        "bws",
+        &format!(
+            "#!/bin/bash\nset -eu\nprintf '\\n# operator update\\n' >> '{}'\nexec '{}' \"$@\"\n",
+            path.display(),
+            listing.display(),
+        ),
+    );
+
+    let (ok, out) = refresh(&seam, &["--all", "--prune"]);
+
+    assert!(!ok, "refresh accepted a stale snapshot:\n{out}");
+    assert!(out.contains("Dangling refs in"), "{out}");
+    assert!(out.contains("changed") && out.contains("retry"), "{out}");
+    assert!(!out.contains("  - ASSEMBLY_API_KEY="), "{out}");
+    assert!(!out.contains("Updated refs file"), "{out}");
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        format!("{MANIFEST}\n# operator update\n"),
+    );
+}
+
+#[test]
 fn a_dangling_ref_is_reported_and_left_alone_without_prune() {
     // Everything the vault holds is already mapped, so merge has nothing to
     // add and the file must come back byte-identical. That promise is what

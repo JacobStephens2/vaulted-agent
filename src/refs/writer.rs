@@ -1,22 +1,17 @@
-//! The Refs file writer: the one place a Refs file is merged into or replaced.
+//! Compose a merge or replacement of a Refs file in memory.
 //!
-//! `refresh` and `setup bitwarden` hand it a target, the mappings they
-//! generated, a write mode and a Backend style. What differs between Backends —
-//! the header, how "already mapped" is recognised, glued-line recovery and
-//! `# exclude:` directives — is decided here, so a fix like #80's lands for
-//! both at once. Every write goes through File replace (`replace_refs_file`): a
-//! truncated manifest is an install that launches nothing.
+//! Backend style determines the header, mapping identity, glued-line
+//! recovery and `# exclude:` directives.
 
 use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
 
-use super::{read_exclusions, replace_refs_file, EXCLUDE_KEYWORD};
+use super::{read_exclusions, MappingWrite, RefsSnapshot, EXCLUDE_KEYWORD};
 use crate::bitwarden::{
     key_to_var, name_line, recorded_uuid, reference_of, split_glued_bitwarden_line, BwListing,
     BwRef, BwSecret,
 };
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::manifest_entry;
 use crate::onepassword::OpRef;
 
@@ -33,7 +28,11 @@ impl WriteMode {
     /// The mode a run writes with: the one asked for, otherwise replace when
     /// the file does not exist yet and merge when it does.
     pub fn settle(asked: Option<WriteMode>, path: &Path) -> WriteMode {
-        asked.unwrap_or(if path.is_file() {
+        Self::for_existing(asked, path.is_file())
+    }
+
+    pub(super) fn for_existing(asked: Option<WriteMode>, exists: bool) -> WriteMode {
+        asked.unwrap_or(if exists {
             WriteMode::Merge
         } else {
             WriteMode::Replace
@@ -143,14 +142,22 @@ pub fn write_refs(
     style: RefsStyle,
     source: &str,
 ) -> Result<RefsWrite> {
-    let existing = if path.is_file() {
-        fs::read_to_string(path).map_err(|e| Error::Io {
-            path: path.to_path_buf(),
-            source: e,
-        })?
-    } else {
-        String::new()
+    let write = MappingWrite {
+        mappings,
+        mode,
+        style,
+        source,
     };
+    Ok(RefsSnapshot::read(path)?.update(&[], Some(write))?.written)
+}
+
+pub(super) fn write_body(existing: String, write: MappingWrite<'_>) -> (String, RefsWrite) {
+    let MappingWrite {
+        mappings,
+        mode,
+        style,
+        source,
+    } = write;
     let exclusions = match style {
         RefsStyle::Bitwarden => &[][..],
         RefsStyle::OnePassword { exclusions } => exclusions,
@@ -166,14 +173,16 @@ pub fn write_refs(
         let (body, added) = replace_body(mappings, style, source);
         // A merge that maps nothing leaves even an empty file alone.
         if mode == WriteMode::Merge && added == 0 && fresh.is_empty() {
-            return Ok(RefsWrite::default());
+            return (existing, RefsWrite::default());
         }
-        replace_refs_file(path, &body)?;
-        return Ok(RefsWrite {
-            added,
-            recovered: 0,
-            recorded: fresh.len(),
-        });
+        return (
+            body,
+            RefsWrite {
+                added,
+                recovered: 0,
+                recorded: fresh.len(),
+            },
+        );
     }
 
     let (existing, recovered) = match style {
@@ -182,7 +191,7 @@ pub fn write_refs(
     };
     let (new_lines, added) = new_mapping_lines(&existing, mappings);
     if added == 0 && recovered == 0 && fresh.is_empty() {
-        return Ok(RefsWrite::default());
+        return (existing, RefsWrite::default());
     }
     // Patterns given on this run and not yet written down are recorded even
     // when nothing was added, so `--exclude` takes effect on the next refresh
@@ -203,12 +212,14 @@ pub fn write_refs(
     } else {
         format!("{existing}\n\n{}\n{block}", banner_line(source))
     };
-    replace_refs_file(path, &body)?;
-    Ok(RefsWrite {
-        added,
-        recovered,
-        recorded: fresh.len(),
-    })
+    (
+        body,
+        RefsWrite {
+            added,
+            recovered,
+            recorded: fresh.len(),
+        },
+    )
 }
 
 /// The whole file replace writes, and how many mappings it holds.
@@ -411,6 +422,7 @@ fn exclusion_lines(patterns: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     const SRC: &str = "test";
 

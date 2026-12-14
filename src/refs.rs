@@ -1,8 +1,10 @@
 //! Refs files: generating, judging and editing the lines `refresh` and `setup`
 //! manage, for Bitwarden and 1Password.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use crate::bitwarden::{name_line, recorded_uuid, reference_of, BwListing, BwSecret, Lookup};
 use crate::error::{Error, Result};
@@ -180,16 +182,129 @@ pub fn edit_refs_lines(path: &Path, edits: &[(String, RefEdit)]) -> Result<Vec<(
     if edits.is_empty() {
         return Ok(Vec::new());
     }
-    let text = fs::read_to_string(path).map_err(|e| Error::Io {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
-    let planned: std::collections::HashMap<&str, &RefEdit> =
-        edits.iter().map(|(l, e)| (l.as_str(), e)).collect();
+    let snapshot = RefsSnapshot::read(path)?;
+    if snapshot.text().is_none() {
+        return Err(refs_io(path, io::ErrorKind::NotFound.into()));
+    }
+    Ok(snapshot.update(edits, None)?.applied)
+}
+
+/// The Refs file as read before gathering mappings or asking for consent.
+pub(crate) struct RefsSnapshot<'a> {
+    path: &'a Path,
+    existing: Option<ExistingRefs>,
+}
+
+struct ExistingRefs {
+    target: PathBuf,
+    text: String,
+}
+
+/// The mapping portion of an update. An edits-only update omits this plan.
+#[derive(Clone, Copy)]
+pub(crate) struct MappingWrite<'a> {
+    pub mappings: &'a [Mapping],
+    pub mode: WriteMode,
+    pub style: RefsStyle<'a>,
+    pub source: &'a str,
+}
+
+/// What landed in a successful Refs file update.
+#[derive(Debug)]
+pub(crate) struct RefsUpdate {
+    pub applied: Vec<(String, RefEdit)>,
+    pub written: RefsWrite,
+}
+
+impl<'a> RefsSnapshot<'a> {
+    pub(crate) fn read(path: &'a Path) -> Result<Self> {
+        let existing = match existing_target(path).map_err(|e| refs_io(path, e))? {
+            Some(target) => {
+                let text = fs::read_to_string(&target).map_err(|e| refs_io(path, e))?;
+                Some(ExistingRefs { target, text })
+            }
+            None => None,
+        };
+        Ok(Self { path, existing })
+    }
+
+    pub(crate) fn text(&self) -> Option<&str> {
+        self.existing.as_ref().map(|file| file.text.as_str())
+    }
+
+    pub(crate) fn write_mode(&self, asked: Option<WriteMode>) -> WriteMode {
+        WriteMode::for_existing(asked, self.existing.is_some())
+    }
+
+    pub(crate) fn update(
+        self,
+        edits: &[(String, RefEdit)],
+        write: Option<MappingWrite<'_>>,
+    ) -> Result<RefsUpdate> {
+        self.update_with(edits, write, replace_refs_file)
+    }
+
+    fn update_with(
+        self,
+        edits: &[(String, RefEdit)],
+        write: Option<MappingWrite<'_>>,
+        replace: impl FnOnce(&Path, &str) -> Result<()>,
+    ) -> Result<RefsUpdate> {
+        let original = self.text().unwrap_or_default();
+        let (body, applied) =
+            if edits.is_empty() || write.is_some_and(|plan| plan.mode == WriteMode::Replace) {
+                (original.to_owned(), Vec::new())
+            } else {
+                edit_body(original, edits)
+            };
+        let (body, written) = match write {
+            Some(plan) => writer::write_body(body, plan),
+            None => (body, RefsWrite::default()),
+        };
+        if body == original {
+            return Ok(RefsUpdate {
+                applied: Vec::new(),
+                written,
+            });
+        }
+
+        if !self.destination_matches() {
+            return Err(Error::Message(format!(
+                "Refs file {} changed since it was read. Please retry.",
+                self.path.display()
+            )));
+        }
+        replace(self.path, &body)?;
+        Ok(RefsUpdate { applied, written })
+    }
+
+    /// A check immediately before File replace. Compare raw bytes so even a
+    /// change to content that is no longer valid UTF-8 requires a retry.
+    fn destination_matches(&self) -> bool {
+        match (&self.existing, existing_target(self.path)) {
+            (None, Ok(None)) => true,
+            (Some(file), Ok(Some(target))) if file.target == target => {
+                fs::read(target).is_ok_and(|bytes| bytes == file.text.as_bytes())
+            }
+            _ => false,
+        }
+    }
+}
+
+fn existing_target(path: &Path) -> io::Result<Option<PathBuf>> {
+    match fs::canonicalize(path) {
+        Ok(target) => Ok(Some(target)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn edit_body(text: &str, edits: &[(String, RefEdit)]) -> (String, Vec<(String, RefEdit)>) {
+    let planned: HashMap<&str, &RefEdit> = edits.iter().map(|(l, e)| (l.as_str(), e)).collect();
     // Only a line that is a whole entry by itself may be edited. A line inside
     // another entry's multi-line value can read exactly like a mapping, and
     // dropping it would cut that value apart.
-    let editable: std::collections::HashSet<usize> = crate::manifest_entry::parse(&text)
+    let editable: HashSet<usize> = crate::manifest_entry::parse(text)
         .entries
         .iter()
         .filter(|e| !e.is_multiline())
@@ -211,7 +326,7 @@ pub fn edit_refs_lines(path: &Path, edits: &[(String, RefEdit)]) -> Result<Vec<(
                 applied.push((line.to_string(), RefEdit::Remove));
                 continue;
             }
-            Some(RefEdit::Rewrite(new)) => {
+            Some(RefEdit::Rewrite(new)) if new != line => {
                 applied.push((line.to_string(), RefEdit::Rewrite(new.clone())));
                 body.push_str(new);
                 if chunk.ends_with('\n') {
@@ -219,23 +334,23 @@ pub fn edit_refs_lines(path: &Path, edits: &[(String, RefEdit)]) -> Result<Vec<(
                 }
                 continue;
             }
-            None => body.push_str(chunk),
+            _ => body.push_str(chunk),
         }
     }
-    if applied.is_empty() {
-        return Ok(applied);
-    }
-    replace_refs_file(path, &body)?;
-    Ok(applied)
+    (body, applied)
 }
 
 /// Write a whole Refs file through File replace: whole or not at all, keeping
 /// the manifest's owner, group and mode so the Service user can still read it.
 fn replace_refs_file(path: &Path, body: &str) -> Result<()> {
-    file_replace::replace(path, body.as_bytes(), Perms::Keep).map_err(|e| Error::Io {
+    file_replace::replace(path, body.as_bytes(), Perms::Keep).map_err(|e| refs_io(path, e))
+}
+
+fn refs_io(path: &Path, source: io::Error) -> Error {
+    Error::Io {
         path: path.to_path_buf(),
-        source: e,
-    })
+        source,
+    }
 }
 
 /// Classify every mapping line in a 1Password refs file against the
@@ -379,6 +494,181 @@ pub fn parse_index_list(s: &str, n: usize) -> Result<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refs_update_submits_one_body_with_repairs_removals_and_new_mappings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bws.refs");
+        let before = "# operator header \r\n\
+                      REUSED=name:gone\r\n\
+                      KEEP=name:old # uuid:00000000-0000-0000-0000-000000000001\n\
+                      REUSED=name:gone\r\n\
+                      AWS_REGION=us-east-1";
+        fs::write(&path, before).unwrap();
+        let repair = RefEdit::Rewrite(
+            "KEEP=name:renamed # uuid:00000000-0000-0000-0000-000000000001".into(),
+        );
+        let edits = [
+            (
+                "KEEP=name:old # uuid:00000000-0000-0000-0000-000000000001".into(),
+                repair.clone(),
+            ),
+            ("REUSED=name:gone".into(), RefEdit::Remove),
+        ];
+        let mappings = [
+            Mapping::bitwarden(&BwSecret::new(
+                "00000000-0000-0000-0000-000000000001",
+                "renamed",
+                "tools",
+            )),
+            Mapping::bitwarden(&BwSecret::new(
+                "00000000-0000-0000-0000-000000000002",
+                "reused",
+                "tools",
+            )),
+        ];
+        let mut submitted = Vec::new();
+
+        let update = RefsSnapshot::read(&path)
+            .unwrap()
+            .update_with(
+                &edits,
+                Some(MappingWrite {
+                    mappings: &mappings,
+                    mode: WriteMode::Merge,
+                    style: RefsStyle::Bitwarden,
+                    source: "test",
+                }),
+                |destination, body| {
+                    assert_eq!(destination, path);
+                    submitted.push(body.to_owned());
+                    replace_refs_file(destination, body)
+                },
+            )
+            .unwrap();
+
+        let expected = "# operator header \r\n\
+                        KEEP=name:renamed # uuid:00000000-0000-0000-0000-000000000001\n\
+                        AWS_REGION=us-east-1\n\n\
+                        # --- appended by test ---\n\
+                        REUSED=name:reused # uuid:00000000-0000-0000-0000-000000000002\n";
+        assert_eq!(submitted, [expected]);
+        assert_eq!(fs::read_to_string(path).unwrap(), expected);
+        assert_eq!(
+            update.applied,
+            [
+                ("REUSED=name:gone\r".into(), RefEdit::Remove),
+                (edits[0].0.clone(), repair),
+                ("REUSED=name:gone\r".into(), RefEdit::Remove),
+            ]
+        );
+        assert_eq!(
+            update.written,
+            RefsWrite {
+                added: 1,
+                ..RefsWrite::default()
+            }
+        );
+    }
+
+    #[test]
+    fn refs_update_skips_file_replace_when_the_body_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("op.refs");
+        let line = "KEY=op://V/item/key";
+        fs::write(&path, format!("{line}\n")).unwrap();
+        let update = RefsSnapshot::read(&path)
+            .unwrap()
+            .update_with(
+                &[(line.into(), RefEdit::Rewrite(line.into()))],
+                Some(MappingWrite {
+                    mappings: &[Mapping::onepassword("KEY", "op://V/item/key")],
+                    mode: WriteMode::Merge,
+                    style: RefsStyle::OnePassword { exclusions: &[] },
+                    source: "test",
+                }),
+                |_, _| panic!("unchanged Refs file submitted for replacement"),
+            )
+            .unwrap();
+        assert!(update.applied.is_empty());
+        assert_eq!(update.written, RefsWrite::default());
+    }
+
+    #[test]
+    fn refs_update_returns_the_file_replace_error_without_applied_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bws.refs");
+        fs::write(&path, "GONE=name:gone\n").unwrap();
+        let error = RefsSnapshot::read(&path)
+            .unwrap()
+            .update_with(
+                &[("GONE=name:gone".into(), RefEdit::Remove)],
+                None,
+                |p, body| {
+                    assert_eq!(p, path);
+                    assert_eq!(body, "");
+                    Err(refs_io(
+                        p,
+                        io::Error::other("simulated File replace failure"),
+                    ))
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("simulated File replace failure"));
+        assert_eq!(fs::read_to_string(path).unwrap(), "GONE=name:gone\n");
+    }
+
+    #[test]
+    fn refs_update_refuses_a_symlink_retargeted_to_identical_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bws.refs");
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let before = "GONE=name:gone\n";
+        fs::write(&first, before).unwrap();
+        fs::write(&second, before).unwrap();
+        std::os::unix::fs::symlink(&first, &path).unwrap();
+        let snapshot = RefsSnapshot::read(&path).unwrap();
+
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&second, &path).unwrap();
+        let error = snapshot
+            .update(&[("GONE=name:gone".into(), RefEdit::Remove)], None)
+            .unwrap_err();
+
+        assert!(error.to_string().contains("changed since it was read"));
+        assert_eq!(fs::read_link(&path).unwrap(), second);
+        assert_eq!(fs::read_to_string(first).unwrap(), before);
+        assert_eq!(fs::read_to_string(second).unwrap(), before);
+    }
+
+    #[test]
+    fn refs_update_does_not_replace_an_empty_file_created_after_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("op.refs");
+        let snapshot = RefsSnapshot::read(&path).unwrap();
+        assert_eq!(snapshot.write_mode(None), WriteMode::Replace);
+        fs::write(&path, "").unwrap();
+        assert_eq!(
+            RefsSnapshot::read(&path).unwrap().write_mode(None),
+            WriteMode::Merge
+        );
+
+        let error = snapshot
+            .update(
+                &[],
+                Some(MappingWrite {
+                    mappings: &[Mapping::onepassword("KEY", "op://V/item/key")],
+                    mode: WriteMode::Replace,
+                    style: RefsStyle::OnePassword { exclusions: &[] },
+                    source: "test",
+                }),
+            )
+            .unwrap_err();
+
+        assert!(error.to_string().contains("changed since it was read"));
+        assert_eq!(fs::read_to_string(path).unwrap(), "");
+    }
 
     #[test]
     fn index_list_accepts_ranges_as_well_as_numbers() {

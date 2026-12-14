@@ -20,7 +20,9 @@ use crate::config::{Backend, Paths};
 use crate::error::{Error, Result};
 use crate::inventory::{AliasUse, Inventory};
 use crate::onepassword::{self, OpField, OpItem, OpListing};
-use crate::refs::{self, Mapping, RefEdit, RefFate, RefsStyle, ScannedRef, WriteMode};
+use crate::refs::{
+    self, Mapping, MappingWrite, RefEdit, RefFate, RefsSnapshot, RefsStyle, ScannedRef, WriteMode,
+};
 use crate::vault_wiring;
 
 pub fn cmd_refresh(paths: &Paths, args: &[String], token_source: TokenSource) -> Result<()> {
@@ -225,8 +227,7 @@ pub(crate) fn default_refs_file(paths: &Paths, be: Backend) -> Result<PathBuf> {
 /// files, and the CLI tests already drive both through fake `bws` / `op`.
 enum RefreshStep {
     Bitwarden,
-    /// Exclusion patterns: this run's, then (once the target is known) the
-    /// ones the file records.
+    /// Exclusion patterns: the ones the file records, then this run's.
     OnePassword {
         exclusions: Vec<String>,
     },
@@ -281,18 +282,13 @@ impl RefreshStep {
         }
     }
 
-    /// Put the patterns `path` already records ahead of this run's. Read here
-    /// rather than inside the writer so the filtering stays visible: what was
-    /// skipped is reported, never silently dropped.
-    fn read_recorded_exclusions(&mut self, path: &Path) {
+    /// Put the patterns the snapshot already records ahead of this run's so
+    /// gathering can report which fields it skipped.
+    fn include_recorded_exclusions(&mut self, text: &str) {
         let RefreshStep::OnePassword { exclusions } = self else {
             return;
         };
-        let mut recorded = if path.is_file() {
-            refs::read_exclusions(&fs::read_to_string(path).unwrap_or_default())
-        } else {
-            Vec::new()
-        };
+        let mut recorded = refs::read_exclusions(text);
         for p in exclusions.drain(..) {
             if !recorded.contains(&p) {
                 recorded.push(p);
@@ -417,8 +413,6 @@ fn refresh_refs(
         Some(man) => paths.resolve_manifest(&man),
         None => default_refs_file(paths, step.backend())?,
     };
-    let mode = WriteMode::settle(mode, &path);
-
     // Best effort and before the probe: on a host without the directory the
     // probe would otherwise report a false "cannot write". A root-owned
     // directory still fails the probe, with its friendly message.
@@ -430,21 +424,16 @@ fn refresh_refs(
     // discovering the file is root-owned only at the write meant paying all of
     // that to learn something knowable at the start.
     ensure_manifest_writable(&path, origin)?;
-    step.read_recorded_exclusions(&path);
+    let snapshot = RefsSnapshot::read(&path)?;
+    let mode = snapshot.write_mode(mode);
+    step.include_recorded_exclusions(snapshot.text().unwrap_or_default());
 
     // The manager token is loaded and dropped inside this step: nothing after
     // it can reach the vault, and nothing after it holds the token at the write.
     let gathered = step.gather(paths, listing, &path, take_all)?;
 
-    // After the listing, because it is what makes a verdict possible; before
-    // the write, so a pruned line is gone by the time merge decides what to
-    // append.
-    if path.is_file() {
-        let text = fs::read_to_string(&path).map_err(|e| Error::Io {
-            path: path.clone(),
-            source: e,
-        })?;
-        let scan = gathered.fetched.scan(&text);
+    let edits = if let Some(text) = snapshot.text() {
+        let scan = gathered.fetched.scan(text);
         // An Inventory that cannot be read means no alias warnings, never a
         // failed refresh: the warnings are advice about files refresh does not
         // own.
@@ -460,20 +449,23 @@ fn refresh_refs(
         // is not a gate, `secrets validate` is (invariant 5), and it already
         // fails on a dangling ref.
         report.render(&path);
-        apply_ref_edits(&path, &report.edits, origin, mode, prune)?;
-    }
+        approved_ref_edits(report.edits, origin, mode, prune)
+    } else {
+        Vec::new()
+    };
+    let write = gathered.refusal.is_none().then(|| MappingWrite {
+        mappings: &gathered.mappings,
+        mode,
+        style: step.style(),
+        source: origin.header(),
+    });
+    let update = snapshot.update(&edits, write)?;
+    print_applied_edits(&update.applied);
     if let Some(refusal) = gathered.refusal {
         return Err(refusal);
     }
 
-    let written = refs::write_refs(
-        &path,
-        &gathered.mappings,
-        mode,
-        step.style(),
-        origin.header(),
-    )?;
-    step.print_summary(&path, mode, gathered.mappings.len(), written);
+    step.print_summary(&path, mode, gathered.mappings.len(), update.written);
     Ok(())
 }
 
@@ -864,23 +856,13 @@ fn ref_fix_choice(
     }
 }
 
-/// Decide what to do about a report's planned edits, then do it.
-///
-/// Shared by both backends: the gate (`--prune`, an interactive yes, or report
-/// and leave) and the surgical write are the same act whatever made a line
-/// dangling. Only the classification differs.
-fn apply_ref_edits(
-    path: &Path,
-    edits: &[(String, RefEdit)],
+/// Ask for consent after rendering the report and before updating the Refs file.
+fn approved_ref_edits(
+    edits: Vec<(String, RefEdit)>,
     origin: Origin,
     mode: WriteMode,
     prune: bool,
-) -> Result<()> {
-    if edits.is_empty() {
-        return Ok(());
-    }
-    let what = describe_ref_edits(edits);
-
+) -> Vec<(String, RefEdit)> {
     let apply = match ref_fix_choice(
         origin,
         edits.len(),
@@ -888,38 +870,48 @@ fn apply_ref_edits(
         mode == WriteMode::Replace,
         std::io::IsTerminal::is_terminal(&io::stdin()),
     ) {
-        RefFixChoice::NothingPending => return Ok(()),
+        RefFixChoice::NothingPending => false,
         RefFixChoice::ReplaceRegenerates => {
             println!("  --replace rewrites the file, so these go with it.\n");
-            return Ok(());
+            false
         }
         RefFixChoice::Report => {
             println!("  Left in place. Re-run with --prune to apply.\n");
-            return Ok(());
+            false
         }
         RefFixChoice::LeaveToRefresh => {
             println!("  Left in place. To apply: vaulted-agent refresh --prune\n");
-            return Ok(());
+            false
         }
         RefFixChoice::Apply => true,
         RefFixChoice::Ask => {
+            let what = describe_ref_edits(&edits);
             eprint!("{what}? [y/N]: ");
             let _ = io::stderr().flush();
             let mut line = String::new();
-            io::stdin().read_line(&mut line).is_ok()
-                && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+            let accepted = io::stdin().read_line(&mut line).is_ok()
+                && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+            if !accepted {
+                println!("  Left in place.\n");
+            }
+            accepted
         }
     };
-    if !apply {
-        println!("  Left in place.\n");
-        return Ok(());
+    if apply {
+        edits
+    } else {
+        Vec::new()
     }
+}
 
-    let applied = refs::edit_refs_lines(path, edits)?;
+fn print_applied_edits(applied: &[(String, RefEdit)]) {
+    if applied.is_empty() {
+        return;
+    }
     // Verbatim, because scrollback is the recovery path — refresh writes no
     // backup file into the root-owned manifest directory.
-    println!("{}:", describe_ref_edits(&applied));
-    for (line, edit) in &applied {
+    println!("{}:", describe_ref_edits(applied));
+    for (line, edit) in applied {
         match edit {
             RefEdit::Remove => println!("  - {line}"),
             RefEdit::Rewrite(new) => {
@@ -929,7 +921,6 @@ fn apply_ref_edits(
         }
     }
     println!();
-    Ok(())
 }
 
 /// Fail now if the refs file cannot be written later.
