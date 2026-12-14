@@ -431,6 +431,14 @@ fn refresh_refs(
     // The manager token is loaded and dropped inside this step: nothing after
     // it can reach the vault, and nothing after it holds the token at the write.
     let gathered = step.gather(paths, listing, &path, take_all)?;
+    let write = gathered.refusal.is_none().then(|| MappingWrite {
+        mappings: &gathered.mappings,
+        mode,
+        style: step.style(),
+        source: origin.header(),
+    });
+    // Replacement supersedes surgical edits only when generation succeeded.
+    let replaces_file = write.is_some_and(|plan| plan.mode == WriteMode::Replace);
 
     let edits = if let Some(text) = snapshot.text() {
         let scan = gathered.fetched.scan(text);
@@ -449,16 +457,10 @@ fn refresh_refs(
         // is not a gate, `secrets validate` is (invariant 5), and it already
         // fails on a dangling ref.
         report.render(&path);
-        approved_ref_edits(report.edits, origin, mode, prune)
+        approved_ref_edits(report.edits, origin, replaces_file, prune)
     } else {
         Vec::new()
     };
-    let write = gathered.refusal.is_none().then(|| MappingWrite {
-        mappings: &gathered.mappings,
-        mode,
-        style: step.style(),
-        source: origin.header(),
-    });
     let update = snapshot.update(&edits, write)?;
     print_applied_edits(&update.applied);
     if let Some(refusal) = gathered.refusal {
@@ -860,14 +862,14 @@ fn ref_fix_choice(
 fn approved_ref_edits(
     edits: Vec<(String, RefEdit)>,
     origin: Origin,
-    mode: WriteMode,
+    replaces_file: bool,
     prune: bool,
 ) -> Vec<(String, RefEdit)> {
     let apply = match ref_fix_choice(
         origin,
         edits.len(),
         prune,
-        mode == WriteMode::Replace,
+        replaces_file,
         std::io::IsTerminal::is_terminal(&io::stdin()),
     ) {
         RefFixChoice::NothingPending => false,

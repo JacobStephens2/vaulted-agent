@@ -186,7 +186,7 @@ pub(super) fn write_body(existing: String, write: MappingWrite<'_>) -> (String, 
     }
 
     let (existing, recovered) = match style {
-        RefsStyle::Bitwarden => split_glued_bitwarden_text(&existing),
+        RefsStyle::Bitwarden => split_glued_bitwarden_text(existing),
         RefsStyle::OnePassword { .. } => (existing, 0),
     };
     let (new_lines, added) = new_mapping_lines(&existing, mappings);
@@ -351,32 +351,27 @@ impl<'a> OpMatchKey<'a> {
     }
 }
 
-/// Split every glued mapping in a refs file. Unchanged bytes when there is
-/// nothing to split, so a healthy merge stays byte-identical.
-fn split_glued_bitwarden_text(text: &str) -> (String, usize) {
+/// Split glued mappings and keep every untouched physical line as read.
+fn split_glued_bitwarden_text(text: String) -> (String, usize) {
     let mut recovered = 0usize;
-    let mut out = String::new();
-    let mut changed = false;
-    for (i, line) in text.lines().enumerate() {
-        if i > 0 {
-            out.push('\n');
-        }
-        if let Some(parts) = split_glued_bitwarden_line(line) {
+    let mut out = String::with_capacity(text.len());
+    for chunk in text.split_inclusive('\n') {
+        if let Some(parts) = split_glued_bitwarden_line(chunk) {
             recovered += parts.len();
-            changed = true;
-            out.push_str(&parts.join("\n"));
+            let ending = if chunk.ends_with("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            out.push_str(&parts.join(ending));
+            if chunk.ends_with('\n') {
+                out.push_str(ending);
+            }
         } else {
-            out.push_str(line);
+            out.push_str(chunk);
         }
     }
-    if text.ends_with('\n') && !out.ends_with('\n') {
-        out.push('\n');
-    }
-    if changed {
-        (out, recovered)
-    } else {
-        (text.to_string(), 0)
-    }
+    (out, recovered)
 }
 
 /// The separator merge puts above the lines it appends.

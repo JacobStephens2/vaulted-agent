@@ -192,12 +192,41 @@ pub fn edit_refs_lines(path: &Path, edits: &[(String, RefEdit)]) -> Result<Vec<(
 /// The Refs file as read before gathering mappings or asking for consent.
 pub(crate) struct RefsSnapshot<'a> {
     path: &'a Path,
-    existing: Option<ExistingRefs>,
+    destination: RefsDestination,
+    text: String,
 }
 
-struct ExistingRefs {
-    target: PathBuf,
-    text: String,
+#[derive(PartialEq, Eq)]
+enum RefsDestination {
+    Existing(PathBuf),
+    Missing(PathBuf),
+}
+
+impl RefsDestination {
+    fn inspect(path: &Path) -> io::Result<Self> {
+        let missing = match fs::canonicalize(path) {
+            Ok(target) => return Ok(Self::Existing(target)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => e,
+            Err(e) => return Err(e),
+        };
+        // A dangling symlink occupies the path even though it cannot resolve.
+        match fs::symlink_metadata(path) {
+            Ok(_) => return Err(missing),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let name = path.file_name().ok_or(missing)?;
+        let parent = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        // If the leaf is absent, resolving its parent still tells us where
+        // File replace would create it, including through directory symlinks.
+        let resolved_parent = match Self::inspect(parent)? {
+            Self::Existing(target) | Self::Missing(target) => target,
+        };
+        Ok(Self::Missing(resolved_parent.join(name)))
+    }
 }
 
 /// The mapping portion of an update. An edits-only update omits this plan.
@@ -218,22 +247,28 @@ pub(crate) struct RefsUpdate {
 
 impl<'a> RefsSnapshot<'a> {
     pub(crate) fn read(path: &'a Path) -> Result<Self> {
-        let existing = match existing_target(path).map_err(|e| refs_io(path, e))? {
-            Some(target) => {
-                let text = fs::read_to_string(&target).map_err(|e| refs_io(path, e))?;
-                Some(ExistingRefs { target, text })
+        let destination = RefsDestination::inspect(path).map_err(|e| refs_io(path, e))?;
+        let text = match &destination {
+            RefsDestination::Existing(target) => {
+                let bytes = read_regular_file(target).map_err(|e| refs_io(path, e))?;
+                String::from_utf8(bytes)
+                    .map_err(|e| refs_io(path, io::Error::new(io::ErrorKind::InvalidData, e)))?
             }
-            None => None,
+            RefsDestination::Missing(_) => String::new(),
         };
-        Ok(Self { path, existing })
+        Ok(Self {
+            path,
+            destination,
+            text,
+        })
     }
 
     pub(crate) fn text(&self) -> Option<&str> {
-        self.existing.as_ref().map(|file| file.text.as_str())
+        matches!(self.destination, RefsDestination::Existing(_)).then_some(self.text.as_str())
     }
 
     pub(crate) fn write_mode(&self, asked: Option<WriteMode>) -> WriteMode {
-        WriteMode::for_existing(asked, self.existing.is_some())
+        WriteMode::for_existing(asked, self.text().is_some())
     }
 
     pub(crate) fn update(
@@ -250,7 +285,7 @@ impl<'a> RefsSnapshot<'a> {
         write: Option<MappingWrite<'_>>,
         replace: impl FnOnce(&Path, &str) -> Result<()>,
     ) -> Result<RefsUpdate> {
-        let original = self.text().unwrap_or_default();
+        let original = self.text.as_str();
         let (body, applied) =
             if edits.is_empty() || write.is_some_and(|plan| plan.mode == WriteMode::Replace) {
                 (original.to_owned(), Vec::new())
@@ -281,22 +316,26 @@ impl<'a> RefsSnapshot<'a> {
     /// A check immediately before File replace. Compare raw bytes so even a
     /// change to content that is no longer valid UTF-8 requires a retry.
     fn destination_matches(&self) -> bool {
-        match (&self.existing, existing_target(self.path)) {
-            (None, Ok(None)) => true,
-            (Some(file), Ok(Some(target))) if file.target == target => {
-                fs::read(target).is_ok_and(|bytes| bytes == file.text.as_bytes())
+        if !RefsDestination::inspect(self.path).is_ok_and(|observed| observed == self.destination) {
+            return false;
+        }
+        match &self.destination {
+            RefsDestination::Missing(_) => true,
+            RefsDestination::Existing(target) => {
+                read_regular_file(target).is_ok_and(|bytes| bytes == self.text.as_bytes())
             }
-            _ => false,
         }
     }
 }
 
-fn existing_target(path: &Path) -> io::Result<Option<PathBuf>> {
-    match fs::canonicalize(path) {
-        Ok(target) => Ok(Some(target)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular Refs file",
+        ));
     }
+    fs::read(path)
 }
 
 fn edit_body(text: &str, edits: &[(String, RefEdit)]) -> (String, Vec<(String, RefEdit)>) {
@@ -640,6 +679,99 @@ mod tests {
         assert_eq!(fs::read_link(&path).unwrap(), second);
         assert_eq!(fs::read_to_string(first).unwrap(), before);
         assert_eq!(fs::read_to_string(second).unwrap(), before);
+    }
+
+    #[test]
+    fn refs_update_rejects_a_new_dangling_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("op.refs");
+        let target = dir.path().join("pending.refs");
+        let snapshot = RefsSnapshot::read(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let mappings = [Mapping::onepassword("KEY", "op://Vault/Item/Field")];
+        let result = snapshot.update(
+            &[],
+            Some(MappingWrite {
+                mappings: &mappings,
+                mode: WriteMode::Replace,
+                style: RefsStyle::OnePassword { exclusions: &[] },
+                source: "test",
+            }),
+        );
+
+        assert_eq!(fs::read_link(&path).ok(), Some(target));
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("changed since it was read"), "{error}");
+        assert!(error.contains("retry"), "{error}");
+    }
+
+    #[test]
+    fn refs_update_detects_a_retargeted_parent_when_the_file_is_missing() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let active = dir.path().join("active");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        symlink(&first, &active).unwrap();
+
+        let path = active.join("op.refs");
+        let snapshot = RefsSnapshot::read(&path).unwrap();
+        fs::remove_file(&active).unwrap();
+        symlink(&second, &active).unwrap();
+
+        let error = snapshot
+            .update(
+                &[],
+                Some(MappingWrite {
+                    mappings: &[Mapping::onepassword("KEY", "op://V/item/key")],
+                    mode: WriteMode::Replace,
+                    style: RefsStyle::OnePassword { exclusions: &[] },
+                    source: "test",
+                }),
+            )
+            .unwrap_err();
+
+        assert!(error.to_string().contains("changed since it was read"));
+        assert!(!first.join("op.refs").exists());
+        assert!(!second.join("op.refs").exists());
+    }
+
+    #[test]
+    fn combined_bitwarden_update_preserves_crlf_outside_the_edited_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bws.refs");
+        let untouched = "# operator header\r\nKEEP=name:KEEP\r\n";
+        fs::write(
+            &path,
+            format!("{untouched}GONE=name:gone\r\nONE=name:ONETWO=name:TWO\n"),
+        )
+        .unwrap();
+
+        let update = RefsSnapshot::read(&path)
+            .unwrap()
+            .update(
+                &[("GONE=name:gone".into(), RefEdit::Remove)],
+                Some(MappingWrite {
+                    mappings: &[Mapping::bitwarden(&BwSecret::new(
+                        "00000000-0000-0000-0000-000000000001",
+                        "NEW_KEY",
+                        "tools",
+                    ))],
+                    mode: WriteMode::Merge,
+                    style: RefsStyle::Bitwarden,
+                    source: "test",
+                }),
+            )
+            .unwrap();
+
+        let after = fs::read_to_string(&path).unwrap();
+        assert_eq!(update.written.recovered, 2);
+        assert_eq!(update.written.added, 1);
+        assert!(after.starts_with(untouched), "{after:?}");
     }
 
     #[test]
