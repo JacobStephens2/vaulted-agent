@@ -732,6 +732,73 @@ fn vault_backend_manifest_override_still_resolves_when_run_is_refused() {
 }
 
 #[test]
+fn bitwarden_override_does_not_echo_raw_file_values_when_run_is_refused() {
+    // A Bitwarden Harness still accepts `-m` while `run` is refused, and the
+    // named file is read as the Service user. A delegated caller can point it
+    // at a dotenv file only that account can read, including a token file.
+    // The fault names the variable and the accepted form, and does not include
+    // the value (issue #200). The value below is a harmless local fixture,
+    // not a credential. Validation of a non-ref fails before any vault CLI.
+    let seam = CliSeam::new();
+    seam.install_stub_agent("agent");
+    fs::write(
+        seam.config_dir.join("manifests/wide.env.refs"),
+        "OPENAI_API_KEY=name:wide-key\n",
+    )
+    .unwrap();
+    let outside = seam.work_dir.join("token.env");
+    fs::write(&outside, "BWS_ACCESS_TOKEN=harmless-local-secret-value\n").unwrap();
+    fs::write(
+        seam.config_dir.join("harnesses.d/claude.conf"),
+        "backend = bitwarden\nmanifest = wide.env.refs\ncommand = agent\n",
+    )
+    .unwrap();
+    fs::write(
+        seam.config_dir.join("defaults.conf"),
+        "service_user = conductor\n",
+    )
+    .unwrap();
+
+    let outside_arg = outside.display().to_string();
+    let out = seam
+        .vaulted_agent()
+        .env("VAULTED_AGENT_HANDOFF", "spawn")
+        .env("VAULTED_AGENT_NO_REEXEC", "1")
+        // A dummy manager token so resolution gets past token load and
+        // actually reads the named file. Not a real credential.
+        .env("BWS_ACCESS_TOKEN", "dummy-local-manager-token")
+        .args(["-m", &outside_arg, "claude"])
+        .output()
+        .expect("launch");
+    let err = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("launching with manifest"),
+        "override was refused rather than read: {err}"
+    );
+    assert!(!err.contains("-m is refused"), "{err}");
+    assert!(
+        err.contains(
+            "BWS_ACCESS_TOKEN bad bitwarden ref (use UUID, uuid:UUID, name:KEY, or project:PROJECT/KEY)"
+        ),
+        "{err}"
+    );
+    assert!(
+        !err.contains("harmless-local-secret-value"),
+        "caller saw file contents on stderr: {err}"
+    );
+    assert!(
+        !stdout.contains("harmless-local-secret-value"),
+        "caller saw file contents on stdout: {stdout}"
+    );
+    assert!(
+        !seam.work_dir.join("agent.record").exists(),
+        "{err}{stdout}"
+    );
+}
+
+#[test]
 fn manifest_override_accepts_the_long_and_inline_spellings() {
     for args in [
         vec!["--manifest", "narrow.env", "claude"],
