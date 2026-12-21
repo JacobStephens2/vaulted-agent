@@ -1,11 +1,10 @@
 //! Manifest validation: the Manifest check, and the placeholder and
 //! Bitwarden reference-form rules it applies.
 
-use std::path::Path;
-
 use crate::bitwarden::{reference_of, split_glued_bitwarden_line, BwRef, BwRefFault};
 use crate::config::Backend;
 use crate::error::{Error, Result};
+use crate::inventory::Binding;
 use crate::onepassword;
 
 pub fn is_uuid(s: &str) -> bool {
@@ -155,9 +154,9 @@ impl std::fmt::Display for Problem {
 }
 
 /// What the Manifest check found.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ManifestCheck {
-    /// Every Manifest entry as `(variable, reference)`, in file order, with the
+    /// Every Manifest entry as `(variable, value)`, in file order, with the
     /// Bitwarden source recording stripped when Bitwarden reads the Manifest.
     pub entries: Vec<(String, String)>,
     /// Every problem, in line order.
@@ -309,16 +308,35 @@ pub fn comment_lines_with_op_refs(text: &str) -> Vec<usize> {
     lines
 }
 
-/// The launch's pre-flight gate: read `path` and run the Manifest check for
-/// `backend`, failing on the first blocking problem.
-pub fn validate_manifest_file(path: &Path, backend: Backend) -> Result<Vec<(String, String)>> {
+/// Ordered entries accepted by the file-backed Manifest check for this Binding.
+/// Plainfile entries can contain Secret values.
+pub struct CheckedManifest<'a> {
+    binding: &'a Binding,
+    entries: Vec<(String, String)>,
+}
+
+impl<'a> CheckedManifest<'a> {
+    pub fn binding(&self) -> &'a Binding {
+        self.binding
+    }
+
+    pub fn into_entries(self) -> Vec<(String, String)> {
+        self.entries
+    }
+}
+
+/// Read the bound Manifest and check it for its Backend, failing on the first
+/// blocking problem.
+pub fn validate_manifest_file(binding: &Binding) -> Result<CheckedManifest<'_>> {
+    let path = &binding.manifest;
     let text = std::fs::read_to_string(path).map_err(|e| Error::Io {
-        path: path.to_path_buf(),
+        path: path.clone(),
         source: e,
     })?;
-    check_manifest(&text, &[backend])
+    let entries = check_manifest(&text, &[binding.backend])
         .gate()
-        .map_err(|p| Error::Message(format!("{}: {p}", path.display())))
+        .map_err(|p| Error::Message(format!("{}: {p}", path.display())))?;
+    Ok(CheckedManifest { binding, entries })
 }
 
 #[cfg(test)]
@@ -587,14 +605,21 @@ GOOD=op://Vault/item/field\n\
     #[test]
     fn the_file_gate_prefixes_the_path_to_the_lined_message() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.env.tpl");
-        std::fs::write(&path, "A=name:A\n\nX=\n").unwrap();
-        let err = validate_manifest_file(&path, Backend::Bitwarden)
-            .unwrap_err()
+        let binding = Binding {
+            backend: Backend::Bitwarden,
+            manifest: dir.path().join("m.env.tpl"),
+        };
+        std::fs::write(&binding.manifest, "A=name:A\n\nX=\n").unwrap();
+        let err = validate_manifest_file(&binding)
+            .err()
+            .expect("should reject the empty reference")
             .to_string();
         assert_eq!(
             err,
-            format!("{}: line 3: empty reference for X", path.display())
+            format!(
+                "{}: line 3: empty reference for X",
+                binding.manifest.display()
+            )
         );
     }
 

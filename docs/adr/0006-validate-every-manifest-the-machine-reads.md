@@ -71,6 +71,8 @@ vault. It is a weaker check, not a narrower one.
   harness that names it. Deduplicating by path would be a behaviour change of
   its own (a per-harness backend can differ), and validation is not on a hot
   path, so it is left alone.
+  **Update (#142).** Pre-flight now checks and resolves each distinct Backend
+  and Manifest path once and repeats the verdict for every target sharing it.
 - `doctor` stays harness-scoped. It reports launch-readiness for the account it
   runs as, which is a different question from vault consistency, and it is
   offline by design — the fault here is invisible offline.

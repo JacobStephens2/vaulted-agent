@@ -386,11 +386,15 @@ pub fn cmd_doctor(paths: &Paths) -> Result<()> {
         let be = h.backend.unwrap_or(be_default);
         let wd = h.workdir.as_deref().unwrap_or("(default)");
         println!("  backend={be} manifest={} workdir={wd}", h.manifest);
-        let man_path = h.resolve_manifest_path(paths);
+        let binding = Binding {
+            backend: be,
+            manifest: h.resolve_manifest_path(paths),
+        };
+        let man_path = &binding.manifest;
         if !man_path.is_file() {
             println!("  ERROR: cannot read {}", man_path.display());
             issues += 1;
-        } else if let Err(e) = validate_manifest_file(&man_path, be) {
+        } else if let Err(e) = validate_manifest_file(&binding) {
             println!("  ERROR: manifest: {e}");
             issues += 1;
         } else {
@@ -406,7 +410,7 @@ pub fn cmd_doctor(paths: &Paths) -> Result<()> {
                 // passes non-op:// text through. Treating "not a reference"
                 // as "malformed reference" painted healthy manifests red
                 // (issue #53).
-                let mut unparseable: Vec<String> = fs::read_to_string(&man_path)
+                let mut unparseable: Vec<String> = fs::read_to_string(man_path)
                     .ok()
                     .and_then(|t| parse_dotenv_keys(&t).ok())
                     .map(|m| {
@@ -420,7 +424,7 @@ pub fn cmd_doctor(paths: &Paths) -> Result<()> {
                 // included. The dotenv parser drops comments, so without this
                 // a file that cannot inject at all was reported healthy.
                 // Shared helper with edit-manifest so the two agree.
-                if let Ok(text) = fs::read_to_string(&man_path) {
+                if let Ok(text) = fs::read_to_string(man_path) {
                     let in_comments = crate::validate::comment_lines_with_op_refs(&text);
                     if !in_comments.is_empty() {
                         println!(
@@ -454,7 +458,7 @@ pub fn cmd_doctor(paths: &Paths) -> Result<()> {
                 // did. The point is that the next `refresh` writes a different
                 // name for the same field, and finding that out here beats
                 // finding it out when something reading the old name breaks.
-                let mut legacy: Vec<String> = fs::read_to_string(&man_path)
+                let mut legacy: Vec<String> = fs::read_to_string(man_path)
                     .ok()
                     .and_then(|t| parse_dotenv_keys(&t).ok())
                     .map(|m| {
@@ -487,7 +491,7 @@ pub fn cmd_doctor(paths: &Paths) -> Result<()> {
             // later for reasons that look nothing like a launcher problem.
             // Say it here instead — unless listed in etc/env-blind-agents,
             // where empty.env is the expected shape (inject is a no-op).
-            let defined = fs::read_to_string(&man_path)
+            let defined = fs::read_to_string(man_path)
                 .ok()
                 .and_then(|t| parse_dotenv_keys(&t).ok())
                 .map(|m| m.len())

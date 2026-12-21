@@ -16,7 +16,7 @@ use crate::error::{Error, Result};
 
 /// The Backend and resolved Manifest path a Harness launches with, or an
 /// Extra manifest is checked against.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Binding {
     /// The `backend =` (or `= <backend>`) given, else the machine default.
     pub backend: Backend,
