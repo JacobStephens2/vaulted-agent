@@ -12,11 +12,10 @@
 //! never probes.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 use crate::auth::{TokenCache, TokenSource};
 use crate::backend::{self, ResolveInput};
-use crate::config::{Backend, Paths};
+use crate::config::Paths;
 use crate::error::{Error, Result};
 use crate::inventory::{Binding, ValidateTarget};
 use crate::validate::{validate_manifest_file, CheckedManifest};
@@ -102,14 +101,14 @@ pub struct PreflightReport {
 /// Judge every target. A (Manifest path as bound, Backend) pair is judged once
 /// per run and its verdict repeated on each row that shares it.
 pub fn run(targets: &[ValidateTarget<'_>], mut mode: Mode<'_>) -> PreflightReport {
-    let mut judged: HashMap<(PathBuf, Backend), Verdict> = HashMap::new();
+    let mut judged: HashMap<&Binding, Verdict> = HashMap::new();
     let rows = targets
         .iter()
         .map(|target| {
             let verdict = match target.check {
                 Err(e) => Verdict::Fail(Failure::from_error(e)),
                 Ok(b) => judged
-                    .entry((b.manifest.clone(), b.backend))
+                    .entry(b)
                     .or_insert_with(|| judge(b, &mut mode))
                     .clone(),
             };
@@ -229,7 +228,9 @@ impl Probe for VaultProbe<'_> {
 mod tests {
     use super::*;
     use crate::backend::{ResolveCause, ResolveFailure};
+    use crate::config::Backend;
     use std::fs;
+    use std::path::PathBuf;
 
     /// In-memory probe: a fixed answer per Manifest, every call recorded.
     #[derive(Default)]

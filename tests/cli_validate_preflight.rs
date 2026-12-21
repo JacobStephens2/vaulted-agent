@@ -109,6 +109,7 @@ fn preflight_reports_bad_shape_before_token_load_and_launch_reports_bad_token_fi
                 .args(args)
                 .env("VAULTED_AGENT_NO_REEXEC", "1")
                 .env("VAULTED_AGENT_AUTH_MODE", "file")
+                .env_remove("VAULTED_AGENT_PROMPT_AUTH")
                 .output()
                 .unwrap();
             let stderr = String::from_utf8(out.stderr).unwrap();
