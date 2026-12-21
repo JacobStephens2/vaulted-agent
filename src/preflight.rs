@@ -423,13 +423,15 @@ mod tests {
             ..f.good.clone()
         };
         let mut probe = FakeProbe::default();
-        run(
+        let report = run(
             &[target("a", &f.good), target("b", &bws)],
             Mode::Live(&mut probe),
         );
         // The bitwarden shape check refuses op:// refs before any probe; what
         // matters is that the onepassword verdict was not reused for it.
         assert_eq!(probe.calls.len(), 1);
+        assert_eq!(report.rows()[0].verdict, Verdict::Resolved(2));
+        assert!(matches!(report.rows()[1].verdict, Verdict::Fail(_)));
     }
 
     #[test]
