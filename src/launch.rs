@@ -7,7 +7,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
 use crate::auth::{TokenCache, TokenSource};
-use crate::backend;
+use crate::backend::{self, ResolveInput};
 use crate::config::{Backend, Harness, Paths};
 use crate::defaults::Defaults;
 use crate::env_scrub::{parent_env_snapshot, MANAGER_TOKEN_VARS};
@@ -232,12 +232,10 @@ fn execute(
     prompt_auth: bool,
     launch: SelectedLaunch<'_>,
 ) -> Result<()> {
-    let Binding { backend, manifest } = launch.binding;
     let service_user = defaults.service_user.as_deref();
     let token_source = TokenSource::from_configured_mode(defaults.auth_mode, prompt_auth);
     let resolved = backend::resolve_with(
-        backend,
-        &manifest,
+        ResolveInput::Launch(&launch.binding),
         paths,
         &mut TokenCache::for_launch(paths, token_source, service_user),
     );
@@ -263,7 +261,7 @@ fn execute(
                 eprintln!(
                     "vaulted-agent: could not resolve {} reference(s) in {}:",
                     blamed.len(),
-                    manifest.display()
+                    launch.binding.manifest.display()
                 );
                 for b in &blamed {
                     eprintln!("    {b}");

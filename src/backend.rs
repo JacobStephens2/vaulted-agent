@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -10,9 +9,10 @@ use crate::auth::{TokenCache, TokenKind};
 use crate::bitwarden::{BwListing, BwRef, Lookup};
 use crate::config::{parse_dotenv_keys, Backend, Paths};
 use crate::error::{Error, Result};
+use crate::inventory::Binding;
 use crate::onepassword::{self, OpListing};
 use crate::secret::{ManagerToken, SecretValue};
-use crate::validate::{is_placeholder_secret_value, validate_manifest_file};
+use crate::validate::{is_placeholder_secret_value, validate_manifest_file, CheckedManifest};
 
 /// Run `program` to completion. Failing to start it is an error; a non-zero
 /// exit is the caller's to judge.
@@ -157,17 +157,13 @@ impl fmt::Display for ResolveFailure {
     }
 }
 
-pub fn resolve_plainfile(manifest: &Path) -> Result<HashMap<String, SecretValue>> {
-    let _ = validate_manifest_file(manifest, Backend::Plainfile)?;
-    let text = fs::read_to_string(manifest).map_err(|e| Error::Io {
-        path: manifest.to_path_buf(),
-        source: e,
-    })?;
-    let raw = parse_dotenv_keys(&text)?;
-    Ok(raw
+fn secret_values(
+    entries: impl IntoIterator<Item = (String, String)>,
+) -> HashMap<String, SecretValue> {
+    entries
         .into_iter()
         .map(|(k, v)| (k, SecretValue::new(v)))
-        .collect())
+        .collect()
 }
 
 fn bws_list_json(token: &ManagerToken) -> Result<String> {
@@ -270,14 +266,14 @@ pub fn bws_secret_value(token: &ManagerToken, id: &str) -> Result<String> {
     bws_get_value(token, id)
 }
 
-pub fn resolve_bitwarden(
-    manifest: &Path,
+fn resolve_bitwarden(
+    checked: CheckedManifest<'_>,
     token: &ManagerToken,
 ) -> Result<HashMap<String, SecretValue>> {
-    let pairs: Vec<(String, String)> = validate_manifest_file(manifest, Backend::Bitwarden)?;
+    let manifest = &checked.binding().manifest;
     let mut out = HashMap::new();
     let mut resolver = BwsRefResolver::new(token);
-    for (var, r) in pairs {
+    for (var, r) in checked.into_entries() {
         let Some(id) = resolver.resolve_id(&r)? else {
             return Err(Error::Resolve(ResolveFailure {
                 manifest: manifest.to_path_buf(),
@@ -290,11 +286,12 @@ pub fn resolve_bitwarden(
     Ok(out)
 }
 
-pub fn resolve_onepassword(
-    manifest: &Path,
+fn resolve_onepassword(
+    checked: CheckedManifest<'_>,
     token: &ManagerToken,
 ) -> Result<HashMap<String, SecretValue>> {
-    let entries = validate_manifest_file(manifest, Backend::OnePassword)?;
+    // `op inject` reads the whole template, including references in comments.
+    let manifest = &checked.binding().manifest;
     let out = run_vault_output(
         TokenKind::Op,
         &["inject", "-i", &manifest.to_string_lossy()],
@@ -302,7 +299,7 @@ pub fn resolve_onepassword(
     )?;
     if !out.status.success() {
         let message = String::from_utf8_lossy(&out.stderr).into_owned();
-        let implicated = onepassword::implicated_entries(&entries, &message);
+        let implicated = onepassword::implicated_entries(&checked.into_entries(), &message);
         return Err(Error::Resolve(ResolveFailure {
             manifest: manifest.to_path_buf(),
             cause: ResolveCause::Inject {
@@ -312,16 +309,12 @@ pub fn resolve_onepassword(
         }));
     }
     let raw = parse_dotenv_keys(&String::from_utf8_lossy(&out.stdout))?;
-    Ok(raw
-        .into_iter()
-        .map(|(k, v)| (k, SecretValue::new(v)))
-        .collect())
+    Ok(secret_values(raw))
 }
 
-pub fn resolve_pass(manifest: &Path) -> Result<HashMap<String, SecretValue>> {
-    let pairs: Vec<(String, String)> = validate_manifest_file(manifest, Backend::Pass)?;
+fn resolve_pass(checked: CheckedManifest<'_>) -> Result<HashMap<String, SecretValue>> {
     let mut out = HashMap::new();
-    for (var, r) in pairs {
+    for (var, r) in checked.into_entries() {
         let stdout = run_capture("pass", &["show", &r], &[])?;
         // Full multi-line password store entry (first line is conventionally the secret).
         // Keep the whole body so multi-line notes are not truncated into false env vars.
@@ -331,20 +324,21 @@ pub fn resolve_pass(manifest: &Path) -> Result<HashMap<String, SecretValue>> {
     Ok(out)
 }
 
-fn validate_decrypted_dotenv(text: &str, backend: Backend) -> Result<()> {
+fn check_decrypted_dotenv(text: &str) -> Result<HashMap<String, String>> {
+    let values = parse_dotenv_keys(text)?;
     // Fail closed on clear misconfiguration only — not on legitimate secret values
     // that happen to contain substrings like "REPLACE".
-    for (var, val) in parse_dotenv_keys(text)? {
-        if is_placeholder_secret_value(&val) {
+    for (var, val) in &values {
+        if is_placeholder_secret_value(val) {
             return Err(Error::Message(format!(
-                "{backend}: {var} looks like a placeholder value"
+                "sops: {var} looks like a placeholder value"
             )));
         }
     }
-    Ok(())
+    Ok(values)
 }
 
-pub fn resolve_sops(manifest: &Path, age_key: &Path) -> Result<HashMap<String, SecretValue>> {
+fn resolve_sops(manifest: &Path, age_key: &Path) -> Result<HashMap<String, SecretValue>> {
     if !age_key.is_file() {
         return Err(Error::Message(format!(
             "backend 'sops' needs {}",
@@ -356,8 +350,7 @@ pub fn resolve_sops(manifest: &Path, age_key: &Path) -> Result<HashMap<String, S
         &["--decrypt", &manifest.to_string_lossy()],
         &[("SOPS_AGE_KEY_FILE", &age_key.to_string_lossy())],
     )?;
-    validate_decrypted_dotenv(&stdout, Backend::Sops)?;
-    let raw = parse_dotenv_keys(&stdout)?;
+    let raw = check_decrypted_dotenv(&stdout)?;
     if raw.is_empty() && !stdout.trim().is_empty() {
         // Still allow empty after comments-only; if ciphertext decrypt produced
         // unparseable lines, surface that as fail-closed when no keys.
@@ -371,27 +364,51 @@ pub fn resolve_sops(manifest: &Path, age_key: &Path) -> Result<HashMap<String, S
             ));
         }
     }
-    Ok(raw
-        .into_iter()
-        .map(|(k, v)| (k, SecretValue::new(v)))
-        .collect())
+    Ok(secret_values(raw))
+}
+
+pub(crate) enum ResolveInput<'a> {
+    Launch(&'a Binding),
+    Checked(CheckedManifest<'a>),
+}
+
+impl<'a> ResolveInput<'a> {
+    fn binding(&self) -> &'a Binding {
+        match self {
+            Self::Launch(binding) => binding,
+            Self::Checked(checked) => checked.binding(),
+        }
+    }
+
+    fn check(self) -> Result<CheckedManifest<'a>> {
+        match self {
+            Self::Launch(binding) => validate_manifest_file(binding),
+            Self::Checked(checked) => Ok(checked),
+        }
+    }
 }
 
 /// Resolve a Manifest, taking any Manager token from `tokens`, the cache one
 /// invocation owns. Launch uses a fresh cache, while `secrets validate` shares
 /// it across the Pre-flight report's resolves.
 pub(crate) fn resolve_with(
-    backend: Backend,
-    manifest: &Path,
+    input: ResolveInput<'_>,
     paths: &Paths,
     tokens: &mut TokenCache<'_>,
 ) -> Result<HashMap<String, SecretValue>> {
-    match backend {
-        Backend::Plainfile => resolve_plainfile(manifest),
-        Backend::Bitwarden => resolve_bitwarden(manifest, tokens.get(TokenKind::Bws)?),
-        Backend::OnePassword => resolve_onepassword(manifest, tokens.get(TokenKind::Op)?),
-        Backend::Pass => resolve_pass(manifest),
-        Backend::Sops => resolve_sops(manifest, &paths.age_key_file),
+    let binding = input.binding();
+    match binding.backend {
+        Backend::Plainfile => Ok(secret_values(input.check()?.into_entries())),
+        Backend::Bitwarden => {
+            let token = tokens.get(TokenKind::Bws)?;
+            resolve_bitwarden(input.check()?, token)
+        }
+        Backend::OnePassword => {
+            let token = tokens.get(TokenKind::Op)?;
+            resolve_onepassword(input.check()?, token)
+        }
+        Backend::Pass => resolve_pass(input.check()?),
+        Backend::Sops => resolve_sops(&binding.manifest, &paths.age_key_file),
     }
 }
 
@@ -443,6 +460,31 @@ pub fn op_item_json(token: &ManagerToken, item_id: &str, vault: Option<&str>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_checked_plainfile_resolves_its_last_values_without_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_config_dir(dir.path());
+        let binding = Binding {
+            backend: Backend::Plainfile,
+            manifest: dir.path().join("values.env"),
+        };
+        fs::write(
+            &binding.manifest,
+            "KEY='earlier'\nLITERAL='a # b'\nKEY=\"first\nsecond\"\n",
+        )
+        .unwrap();
+        let checked = validate_manifest_file(&binding).unwrap();
+        fs::remove_file(&binding.manifest).unwrap();
+
+        let mut tokens =
+            TokenCache::with_loader(|kind| panic!("unexpected token request: {kind:?}"));
+        let values = resolve_with(ResolveInput::Checked(checked), &paths, &mut tokens).unwrap();
+        assert_eq!(values.len(), 2);
+        assert_eq!(values["KEY"].expose(), "first\nsecond");
+        assert_eq!(values["LITERAL"].expose(), "a # b");
+    }
 
     #[test]
     fn parse_name_ref() {
@@ -550,11 +592,11 @@ mod tests {
 
     #[test]
     fn sops_placeholder_fails() {
-        assert!(validate_decrypted_dotenv("X=REPLACE_WITH_SECRET\n", Backend::Sops).is_err());
+        assert!(check_decrypted_dotenv("X=REPLACE_WITH_SECRET\n").is_err());
     }
 
     #[test]
     fn sops_value_with_replace_substring_ok() {
-        assert!(validate_decrypted_dotenv("X=please-REPLACE-now\n", Backend::Sops).is_ok());
+        assert!(check_decrypted_dotenv("X=please-REPLACE-now\n").is_ok());
     }
 }

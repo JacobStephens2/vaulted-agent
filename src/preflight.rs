@@ -12,19 +12,19 @@
 //! never probes.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::auth::{TokenCache, TokenSource};
-use crate::backend;
+use crate::backend::{self, ResolveInput};
 use crate::config::{Backend, Paths};
 use crate::error::{Error, Result};
-use crate::inventory::ValidateTarget;
-use crate::validate::validate_manifest_file;
+use crate::inventory::{Binding, ValidateTarget};
+use crate::validate::{validate_manifest_file, CheckedManifest};
 
-/// Resolves one Manifest on one Backend and says how many variables it
+/// Resolves a checked Manifest and says how many variables it
 /// produced. The values are never kept.
 pub trait Probe {
-    fn resolve(&mut self, backend: Backend, manifest: &Path) -> Result<usize>;
+    fn resolve(&mut self, checked: CheckedManifest<'_>) -> Result<usize>;
 }
 
 /// How a run judges each Manifest: by shape alone, or by shape then a live
@@ -110,7 +110,7 @@ pub fn run(targets: &[ValidateTarget<'_>], mut mode: Mode<'_>) -> PreflightRepor
                 Err(e) => Verdict::Fail(Failure::from_error(e)),
                 Ok(b) => judged
                     .entry((b.manifest.clone(), b.backend))
-                    .or_insert_with(|| judge(b.backend, &b.manifest, &mut mode))
+                    .or_insert_with(|| judge(b, &mut mode))
                     .clone(),
             };
             Row {
@@ -122,12 +122,12 @@ pub fn run(targets: &[ValidateTarget<'_>], mut mode: Mode<'_>) -> PreflightRepor
     PreflightReport { rows }
 }
 
-fn judge(backend: Backend, manifest: &Path, mode: &mut Mode<'_>) -> Verdict {
-    let checked = validate_manifest_file(manifest, backend).and_then(|_| match mode {
+fn judge(binding: &Binding, mode: &mut Mode<'_>) -> Verdict {
+    let verdict = validate_manifest_file(binding).and_then(|checked| match mode {
         Mode::Offline => Ok(Verdict::SyntaxOk),
-        Mode::Live(probe) => probe.resolve(backend, manifest).map(Verdict::Resolved),
+        Mode::Live(probe) => probe.resolve(checked).map(Verdict::Resolved),
     });
-    checked.unwrap_or_else(|e| Verdict::Fail(Failure::from_error(&e)))
+    verdict.unwrap_or_else(|e| Verdict::Fail(Failure::from_error(&e)))
 }
 
 impl PreflightReport {
@@ -218,8 +218,9 @@ impl<'a> VaultProbe<'a> {
 }
 
 impl Probe for VaultProbe<'_> {
-    fn resolve(&mut self, backend: Backend, manifest: &Path) -> Result<usize> {
-        let resolved = backend::resolve_with(backend, manifest, self.paths, &mut self.tokens)?;
+    fn resolve(&mut self, checked: CheckedManifest<'_>) -> Result<usize> {
+        let resolved =
+            backend::resolve_with(ResolveInput::Checked(checked), self.paths, &mut self.tokens)?;
         Ok(resolved.len())
     }
 }
@@ -228,7 +229,6 @@ impl Probe for VaultProbe<'_> {
 mod tests {
     use super::*;
     use crate::backend::{ResolveCause, ResolveFailure};
-    use crate::inventory::Binding;
     use std::fs;
 
     /// In-memory probe: a fixed answer per Manifest, every call recorded.
@@ -239,11 +239,12 @@ mod tests {
     }
 
     impl Probe for FakeProbe {
-        fn resolve(&mut self, backend: Backend, manifest: &Path) -> Result<usize> {
-            self.calls.push((manifest.to_path_buf(), backend));
-            if self.inject_failure.as_deref() == Some(manifest) {
+        fn resolve(&mut self, checked: CheckedManifest<'_>) -> Result<usize> {
+            let Binding { backend, manifest } = checked.binding();
+            self.calls.push((manifest.clone(), *backend));
+            if self.inject_failure.as_ref() == Some(manifest) {
                 return Err(Error::Resolve(ResolveFailure {
-                    manifest: manifest.to_path_buf(),
+                    manifest: manifest.clone(),
                     cause: ResolveCause::Inject {
                         message: "could not find item gone".into(),
                         implicated: vec![("GHOST".into(), "op://V/gone/f".into())],
@@ -365,6 +366,30 @@ mod tests {
         let report = run(&[target("a", &f.good)], Mode::Live(&mut probe));
         assert!(matches!(report.rows()[0].verdict, Verdict::Fail(_)));
         assert!(probe.calls.is_empty());
+    }
+
+    #[test]
+    fn live_preflight_resolves_entries_after_the_source_is_removed() {
+        struct RemovingProbe<'a>(VaultProbe<'a>);
+
+        impl Probe for RemovingProbe<'_> {
+            fn resolve(&mut self, checked: CheckedManifest<'_>) -> Result<usize> {
+                fs::remove_file(&checked.binding().manifest).unwrap();
+                self.0.resolve(checked)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_config_dir(dir.path());
+        let binding = Binding {
+            backend: Backend::Plainfile,
+            manifest: dir.path().join("values.env"),
+        };
+        fs::write(&binding.manifest, "A=old\nA=\"first\nsecond\"\nB=other\n").unwrap();
+        let tokens = TokenCache::with_loader(|kind| panic!("unexpected token request: {kind:?}"));
+        let mut probe = RemovingProbe(VaultProbe::with_tokens(&paths, tokens));
+        let report = run(&[target("plain", &binding)], Mode::Live(&mut probe));
+        assert_eq!(report.rows()[0].verdict, Verdict::Resolved(2));
     }
 
     #[test]

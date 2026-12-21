@@ -287,6 +287,7 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inventory::Binding;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
@@ -485,7 +486,11 @@ mod tests {
                 0o644
             );
             // And it passes the Manifest check for its Backend.
-            crate::validate::validate_manifest_file(&path, be).unwrap();
+            crate::validate::validate_manifest_file(&Binding {
+                backend: be,
+                manifest: path,
+            })
+            .unwrap();
         }
     }
 

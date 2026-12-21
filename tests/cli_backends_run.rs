@@ -253,13 +253,19 @@ fn sops_backend_resolves_via_fake_sops() {
     let seam = CliSeam::new();
     seam.write_executable(
         "sops",
-        "#!/usr/bin/env bash\nset -euo pipefail\necho 'APP_DB_PASS=sops-value'\n",
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+config="${0%/bin/sops}/etc"
+[[ $# == 2 && $1 == --decrypt && $2 == "$config/manifests/enc.env" ]]
+[[ "$SOPS_AGE_KEY_FILE" == "$config/age.key" ]]
+printf '%s\n' 'APP_DB_PASS=REPLACE_WITH_SECRET' 'APP_DB_PASS="sops-value"'
+"#,
     );
     seam.install_stub_agent("agent");
     fs::write(seam.config_dir.join("age.key"), "AGE-SECRET-KEY-TEST\n").unwrap();
     fs::write(
         seam.config_dir.join("manifests/enc.env"),
-        "APP_DB_PASS=encrypted\n",
+        "ciphertext without dotenv shape\n",
     )
     .unwrap();
     fs::write(
