@@ -1,3 +1,14 @@
+# Migration: a Bitwarden reference with a newline is rejected (unreleased)
+
+**Behaviour change.** A Bitwarden reference containing a newline or a carriage
+return used to parse. `name:` and `project:` kept the whole tail, including
+the break, and a lookup that matched nothing printed that text.
+
+Parsing now rejects it. The fault names the accepted forms (`UUID`,
+`uuid:UUID`, `name:KEY`, `project:PROJECT/KEY`) and does not include the
+reference. The Manifest check fails before lookup. `secrets get` prints the
+same fault without a variable.
+
 # Migration: a malformed Bitwarden reference no longer echoes its text (unreleased)
 
 **Behaviour change.** A malformed Bitwarden reference used to be printed back
