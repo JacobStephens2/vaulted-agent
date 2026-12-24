@@ -535,6 +535,14 @@ mod tests {
             "{echoed}"
         );
         assert!(!echoed.contains(secret), "{echoed}");
+        // `secrets get` skips the Manifest check. A newline is still not a
+        // reference, and the fault still omits the text (issue #204).
+        let broken = err(&format!("name:openai-api-key\n{secret}"));
+        assert_eq!(
+            broken,
+            "bad bitwarden ref (a reference cannot contain a newline; use UUID, uuid:UUID, name:KEY, or project:PROJECT/KEY)"
+        );
+        assert!(!broken.contains(secret), "{broken}");
     }
 
     fn failure(cause: ResolveCause) -> ResolveFailure {

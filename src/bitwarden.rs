@@ -80,6 +80,13 @@ impl<'a> BwRef<'a> {
     /// or the fault that says why it is none. A placeholder is a fault:
     /// invariant 4 keeps those loud, and nothing should look one up.
     pub fn parse(reference: &'a str) -> std::result::Result<BwRef<'a>, BwRefFault> {
+        // No form contains a line break. Reject that before any other reading:
+        // the tail may be a secret, and a later fault (the glued `=` recovery
+        // in particular) must not repeat it (issue #204). A bare `\r` stays
+        // inside one physical line, so it is the same break as `\n`.
+        if reference.contains(['\n', '\r']) {
+            return Err(BwRefFault::ContainsNewline);
+        }
         if is_placeholder_ref(reference) {
             return Err(BwRefFault::Placeholder);
         }
@@ -138,6 +145,8 @@ pub enum BwRefFault {
     /// Contains `=`, which no form does: often a glued 0.3.0 line
     /// ([`split_glued_bitwarden_line`]).
     ContainsEquals,
+    /// Contains a newline or a carriage return, which no form does.
+    ContainsNewline,
     /// `uuid:` followed by something that is not a UUID.
     NotAUuid,
     /// `name:` with no key.
@@ -161,6 +170,10 @@ impl fmt::Display for BwRefFault {
             BwRefFault::ContainsEquals => write!(
                 f,
                 "bad bitwarden ref (a reference cannot contain '='; use {ACCEPTED_FORMS})"
+            ),
+            BwRefFault::ContainsNewline => write!(
+                f,
+                "bad bitwarden ref (a reference cannot contain a newline; use {ACCEPTED_FORMS})"
             ),
             BwRefFault::NotAUuid => f.write_str("uuid: value is not a UUID (use uuid:UUID)"),
             BwRefFault::EmptyName => f.write_str("empty name: ref (use name:KEY)"),
@@ -573,6 +586,42 @@ mod tests {
             "project:P/a/b",
         ] {
             assert!(BwRef::parse(r).is_ok(), "{r}");
+        }
+    }
+
+    #[test]
+    fn a_reference_with_a_newline_is_rejected_without_its_text() {
+        // A line break is not one of the four forms. The tail can be a secret
+        // pasted under a reference, so the fault names the forms and nothing
+        // from the reference, and lookup reports it as not a reference
+        // (issue #204).
+        let secret = "sentinel-secret-value-not-real";
+        let forms = "UUID, uuid:UUID, name:KEY, or project:PROJECT/KEY";
+        let wording =
+            format!("bad bitwarden ref (a reference cannot contain a newline; use {forms})");
+        for reference in [
+            format!("name:openai-api-key\n{secret}"),
+            format!("name:openai-api-key\r{secret}"),
+            format!("project:tools/openai-api-key\n{secret}"),
+            format!("uuid:{A}\n{secret}"),
+            format!("{A}\n{secret}"),
+        ] {
+            let fault = BwRef::parse(&reference).expect_err(&reference);
+            assert_eq!(fault, BwRefFault::ContainsNewline, "{reference:?}");
+            assert_eq!(fault.to_string(), wording, "{reference:?}");
+            assert!(
+                !fault.to_string().contains(secret),
+                "reference text leaked into the fault: {fault}"
+            );
+            assert!(
+                !format!("{fault:?}").contains(secret),
+                "reference text leaked into the fault's debug"
+            );
+            assert_eq!(
+                listing().lookup(&reference),
+                Lookup::NotARef(BwRefFault::ContainsNewline),
+                "{reference:?}"
+            );
         }
     }
 

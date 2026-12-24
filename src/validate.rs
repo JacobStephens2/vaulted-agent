@@ -596,6 +596,24 @@ GOOD=op://Vault/item/field\n\
     }
 
     #[test]
+    fn a_bitwarden_reference_with_a_newline_fails_before_lookup() {
+        // The value under the reference can be a secret. The check rejects the
+        // line break and names the accepted forms, so resolution never starts
+        // and the secret is not in the fault (issue #204).
+        let secret = "sentinel-secret-value-not-real";
+        let want = "line 1: OPENAI_API_KEY bad bitwarden ref (a reference cannot contain a newline; use UUID, uuid:UUID, name:KEY, or project:PROJECT/KEY)";
+        for text in [
+            format!("OPENAI_API_KEY=\"name:openai-api-key\n{secret}\"\n"),
+            format!("OPENAI_API_KEY=name:openai-api-key\r{secret}\n"),
+        ] {
+            let err = gate_text(&text, Backend::Bitwarden).unwrap_err();
+            assert_eq!(err, want, "{text:?}");
+            assert!(!err.contains(secret), "{err}");
+            assert!(!err.contains("openai-api-key"), "{err}");
+        }
+    }
+
+    #[test]
     fn the_gate_names_the_line_of_the_first_blocking_problem() {
         let err =
             gate_text("A=name:A\n# note\nB=name:B\nC=name:\n", Backend::Bitwarden).unwrap_err();
