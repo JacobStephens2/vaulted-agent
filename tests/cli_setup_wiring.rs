@@ -333,6 +333,28 @@ fn setup_bitwarden_reports_a_dangling_ref_keeps_it_and_still_adds_new_mappings()
 }
 
 #[test]
+fn setup_bitwarden_keeps_renames_and_multiline_entries_while_recovering_standalone_refs() {
+    let before = "ALIAS=name:OLD # uuid:00000000-0000-0000-0000-000000000001\n\
+                  A=\"start\nB=name:BC=name:C\nend\"\n";
+    let seam = configured_seam(&format!("{before}B=name:BC=name:C\n"));
+    seam.write_secrets_json("secrets.json", r#"{"B":"b","NEW":"n","C":"c"}"#);
+    let out = run_with_stdin(
+        seam.vaulted_agent()
+            .args(["setup", "bitwarden", "--set-token"]),
+        &format!("{BWS_TOKEN}\n"),
+    );
+    let text = combined(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("Renamed secrets in"), "{text}");
+    assert!(text.contains("vaulted-agent refresh --prune"), "{text}");
+    assert!(text.contains("Split 2 mapping(s)"), "{text}");
+    assert_eq!(
+        read(&seam, "manifests/openai.env.refs"),
+        format!("{before}B=name:B\nC=name:C\n")
+    );
+}
+
+#[test]
 fn setup_bitwarden_refuses_an_unwritable_refs_file_with_the_setup_remedy() {
     use std::os::unix::fs::PermissionsExt;
     const BEFORE: &str = "GONE_API_KEY=name:GONE_API_KEY\n";

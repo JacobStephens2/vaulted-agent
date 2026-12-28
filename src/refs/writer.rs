@@ -6,13 +6,12 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use super::{read_exclusions, MappingWrite, RefsSnapshot, EXCLUDE_KEYWORD};
+use super::{MappingWrite, RefsFile, RefsSnapshot, EXCLUDE_KEYWORD};
 use crate::bitwarden::{
     key_to_var, name_line, recorded_uuid, reference_of, split_glued_bitwarden_line, BwListing,
     BwRef, BwSecret,
 };
 use crate::error::Result;
-use crate::manifest_entry;
 use crate::onepassword::OpRef;
 
 /// Merge into what is there, or regenerate the file.
@@ -151,23 +150,23 @@ pub fn write_refs(
     Ok(RefsSnapshot::read(path)?.update(&[], Some(write))?.written)
 }
 
-pub(super) fn write_body(existing: String, write: MappingWrite<'_>) -> (String, RefsWrite) {
+pub(super) fn write_body(mut existing: String, write: MappingWrite<'_>) -> (String, RefsWrite) {
     let MappingWrite {
         mappings,
         mode,
         style,
         source,
     } = write;
-    let exclusions = match style {
-        RefsStyle::Bitwarden => &[][..],
-        RefsStyle::OnePassword { exclusions } => exclusions,
-    };
-    let already = read_exclusions(&existing);
-    let fresh: Vec<String> = exclusions
-        .iter()
-        .filter(|p| !already.contains(*p))
-        .cloned()
-        .collect();
+    let mut file = RefsFile::read(&existing);
+    let mut fresh = Vec::new();
+    if let RefsStyle::OnePassword { exclusions } = style {
+        let already = file.exclusions();
+        for pattern in exclusions {
+            if !already.contains(pattern) && !fresh.contains(pattern) {
+                fresh.push(pattern.clone());
+            }
+        }
+    }
 
     if mode == WriteMode::Replace || existing.trim().is_empty() {
         let (body, added) = replace_body(mappings, style, source);
@@ -185,11 +184,17 @@ pub(super) fn write_body(existing: String, write: MappingWrite<'_>) -> (String, 
         );
     }
 
-    let (existing, recovered) = match style {
-        RefsStyle::Bitwarden => split_glued_bitwarden_text(existing),
-        RefsStyle::OnePassword { .. } => (existing, 0),
-    };
-    let (new_lines, added) = new_mapping_lines(&existing, mappings);
+    let mut recovered = 0;
+    if matches!(style, RefsStyle::Bitwarden) {
+        let (body, count) = split_glued_bitwarden_text(&file);
+        if count > 0 {
+            // Membership and the last section belong to the recovered text.
+            existing = body;
+            file = RefsFile::read(&existing);
+            recovered = count;
+        }
+    }
+    let (new_lines, added) = new_mapping_lines(&file, mappings);
     if added == 0 && recovered == 0 && fresh.is_empty() {
         return (existing, RefsWrite::default());
     }
@@ -199,7 +204,7 @@ pub(super) fn write_body(existing: String, write: MappingWrite<'_>) -> (String, 
     let block = format!("{}{new_lines}", exclusion_lines(&fresh));
     let body = if block.is_empty() {
         existing
-    } else if text_ends_in_banner(&existing, source) {
+    } else if file.ends_in_section(&banner_line(source)) {
         // The file already ends in this source's banner, so the new lines
         // belong under it. A fresh banner every run left real installs with a
         // ladder of empty separators (issue #80).
@@ -271,12 +276,11 @@ fn replace_body(mappings: &[Mapping], style: RefsStyle, source: &str) -> (String
 
 /// Select the lines to append in candidate order, keeping the first eligible
 /// mapping for each new variable.
-fn new_mapping_lines(existing: &str, mappings: &[Mapping]) -> (String, usize) {
+fn new_mapping_lines(existing: &RefsFile, mappings: &[Mapping]) -> (String, usize) {
     if mappings.is_empty() {
         return (String::new(), 0);
     }
-    let parsed = manifest_entry::parse(existing);
-    let index = ExistingMappings::new(&parsed.entries);
+    let index = ExistingMappings::new(existing);
     let mut lines = String::new();
     let mut claimed = HashSet::new();
     for m in mappings {
@@ -304,9 +308,9 @@ struct ExistingMappings<'a> {
 }
 
 impl<'a> ExistingMappings<'a> {
-    fn new(entries: &'a [manifest_entry::Entry]) -> Self {
+    fn new(file: &'a RefsFile) -> Self {
         let mut index = Self::default();
-        for entry in entries {
+        for (entry, _) in file.entries() {
             index.variables.insert(entry.var.as_str());
             let value = entry.value.as_str();
             if let Ok(reference) = BwRef::parse(reference_of(value)) {
@@ -352,11 +356,11 @@ impl<'a> OpMatchKey<'a> {
 }
 
 /// Split glued mappings and keep every untouched physical line as read.
-fn split_glued_bitwarden_text(text: String) -> (String, usize) {
+fn split_glued_bitwarden_text(file: &RefsFile) -> (String, usize) {
     let mut recovered = 0usize;
-    let mut out = String::with_capacity(text.len());
-    for chunk in text.split_inclusive('\n') {
-        if let Some(parts) = split_glued_bitwarden_line(chunk) {
+    let mut out = String::new();
+    for (chunk, editable) in file.chunks() {
+        if let Some(parts) = editable.and_then(split_glued_bitwarden_line) {
             recovered += parts.len();
             let ending = if chunk.ends_with("\r\n") {
                 "\r\n"
@@ -382,30 +386,6 @@ fn banner_line(source: &str) -> String {
     format!("# --- appended by {source} ---")
 }
 
-/// True when the file's last section is already this source's banner, so new
-/// lines can extend it instead of opening another one.
-///
-/// Scans upward past mappings, blank lines and the exclusion directives merge
-/// records under a banner. Any other comment ends the section: a header an
-/// operator wrote below the last banner means the tail of the file is no
-/// longer refresh's to append into silently.
-fn text_ends_in_banner(text: &str, source: &str) -> bool {
-    let banner = banner_line(source);
-    for raw in text.lines().rev() {
-        let line = raw.trim();
-        if line.is_empty() || !read_exclusions(line).is_empty() {
-            continue;
-        }
-        if line == banner {
-            return true;
-        }
-        if line.starts_with('#') || !line.contains('=') {
-            return false;
-        }
-    }
-    false
-}
-
 /// Directive lines for every pattern.
 fn exclusion_lines(patterns: &[String]) -> String {
     patterns
@@ -417,6 +397,7 @@ fn exclusion_lines(patterns: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::refs::read_exclusions;
     use std::fs;
 
     const SRC: &str = "test";
@@ -731,15 +712,57 @@ mod tests {
         // Merge records a pattern first seen on this run even when it found no
         // new mappings, so --exclude takes effect on a run that happens to add
         // nothing.
+        let embedded = "B=\"start\n# exclude: ZOOM_*\nend\"\n";
+        let operator = format!("{}{embedded}", fs::read_to_string(&p).unwrap());
+        fs::write(&p, &operator).unwrap();
         let more = vec!["*_USERNAME".to_string(), "ZOOM_*".to_string()];
-        let out = merge(&p, &entries, op_style(&more));
+        let mut requested = more.clone();
+        requested.push("ZOOM_*".to_string());
+        let out = merge(&p, &entries, op_style(&requested));
         assert_eq!((out.added, out.recorded), (0, 1));
-        assert_eq!(read_exclusions(&fs::read_to_string(&p).unwrap()), more);
+        let before = fs::read_to_string(&p).unwrap();
+        assert_eq!(read_exclusions(&before), more);
+        assert_eq!(before.matches("# exclude: ZOOM_*").count(), 2);
 
         // Recorded once, not appended again on every subsequent run.
-        let before = fs::read_to_string(&p).unwrap();
         assert_eq!(merge(&p, &entries, op_style(&more)), RefsWrite::default());
         assert_eq!(fs::read_to_string(&p).unwrap(), before);
+    }
+
+    #[test]
+    fn merge_reuses_only_the_top_level_separator_for_this_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("op.refs");
+        let banner = "# --- appended by test ---";
+        let embedded = format!("A=\"start\n{banner}\nY=\"");
+        let mappings = op(&[("A", "op://V/a/key"), ("Y", "op://V/y/key")]);
+        for (before, separator) in [
+            (embedded.clone(), format!("\n\n{banner}")),
+            (format!("{banner}\n{embedded}"), String::new()),
+            (
+                format!("{banner}\n\n#exclude KEEP_*\n{embedded}"),
+                String::new(),
+            ),
+            (
+                format!("{banner}\n# operator\n{embedded}"),
+                format!("\n\n{banner}"),
+            ),
+            (
+                format!("{banner}\n{embedded}\nbad key=x"),
+                format!("\n\n{banner}"),
+            ),
+            (
+                format!("# --- appended by setup ---\n{embedded}"),
+                format!("\n\n{banner}"),
+            ),
+        ] {
+            fs::write(&p, &before).unwrap();
+            assert_eq!(merge(&p, &mappings, op_style(&[])).added, 1);
+            let expected = format!("{before}{separator}\nY=op://V/y/key\n");
+            assert_eq!(fs::read_to_string(&p).unwrap(), expected);
+            assert_eq!(merge(&p, &mappings, op_style(&[])), RefsWrite::default());
+            assert_eq!(fs::read_to_string(&p).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -999,6 +1022,40 @@ mod tests {
         assert!(fs::read_to_string(&p)
             .unwrap()
             .contains("SHARED=name:SHARED"));
+    }
+
+    #[test]
+    fn merge_recovers_only_standalone_glued_mappings() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("bws.refs");
+        let quoted = "A=\"start\nB=name:BC=name:C\nend\"\n";
+        fs::write(&p, quoted).unwrap();
+        assert_eq!(merge(&p, &[], RefsStyle::Bitwarden), RefsWrite::default());
+        assert_eq!(fs::read_to_string(&p).unwrap(), quoted);
+
+        let bare = "B=name:BC=name:C\r\ncontinued\r\n";
+        let tail = "BAD=\"open\nB=name:BC=name:C\n# exclude: *";
+        fs::write(
+            &p,
+            format!("{quoted}{bare}bad key=x\nD=name:DE=name:E\r\n{tail}"),
+        )
+        .unwrap();
+        let mappings = bw(&[("id-d", "D"), ("id-e", "E")]);
+        let out = merge(&p, &mappings, RefsStyle::Bitwarden);
+        assert_eq!(
+            out,
+            RefsWrite {
+                recovered: 2,
+                ..RefsWrite::default()
+            }
+        );
+        let expected = format!("{quoted}{bare}bad key=x\nD=name:D\r\nE=name:E\r\n{tail}");
+        assert_eq!(fs::read_to_string(&p).unwrap(), expected);
+        assert_eq!(
+            merge(&p, &mappings, RefsStyle::Bitwarden),
+            RefsWrite::default()
+        );
+        assert_eq!(fs::read_to_string(&p).unwrap(), expected);
     }
 
     #[test]
