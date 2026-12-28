@@ -79,7 +79,7 @@ pub fn parse(text: &str) -> Parsed {
     let mut out = Parsed::default();
     walk(text, |span| match span.kind {
         Kind::Mapping(entry) => out.entries.push(entry),
-        Kind::Fault(fault) => out.faults.push(fault),
+        Kind::Fault(fault) | Kind::UnclosedQuote(fault) => out.faults.push(fault),
         Kind::Blank | Kind::Comment => {}
     });
     out
@@ -97,6 +97,8 @@ pub(crate) enum Kind {
     Blank,
     Comment,
     Fault(Fault),
+    /// Appending at EOF would extend the faulty value.
+    UnclosedQuote(Fault),
 }
 
 /// Emit complete spans in file order. Readers that only need entries and
@@ -181,7 +183,7 @@ pub(crate) fn walk<'a>(text: &'a str, mut emit: impl FnMut(Span<'a>)) {
                 // there is nothing left to parse.
                 emit(Span {
                     text: &text[start..offset],
-                    kind: Kind::Fault(Fault {
+                    kind: Kind::UnclosedQuote(Fault {
                         line: lineno,
                         message: format!("line {lineno}: unclosed double-quoted value for {key}"),
                     }),

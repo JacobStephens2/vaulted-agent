@@ -35,13 +35,15 @@ impl<'a> RefsFile<'a> {
         })
     }
 
+    fn editable_line(entry: &Entry, text: &'a str) -> Option<&'a str> {
+        (!entry.is_multiline()).then(|| text.trim_end_matches(['\r', '\n']))
+    }
+
     /// Supply every original chunk for copying and a line only for editable entries.
     fn chunks(&self) -> impl Iterator<Item = (&'a str, Option<&'a str>)> + '_ {
         self.spans.iter().map(|span| {
             let line = match &span.kind {
-                Kind::Mapping(entry) if !entry.is_multiline() => {
-                    Some(span.text.trim_end_matches(['\r', '\n']))
-                }
+                Kind::Mapping(entry) => Self::editable_line(entry, span.text),
                 _ => None,
             };
             (span.text, line)
@@ -79,10 +81,20 @@ impl<'a> RefsFile<'a> {
                 Kind::Blank | Kind::Mapping(_) => continue,
                 Kind::Comment if Self::exclusion(span).is_some() => continue,
                 Kind::Comment => return span.text.trim() == banner,
-                Kind::Fault(_) => return false,
+                Kind::Fault(_) | Kind::UnclosedQuote(_) => return false,
             }
         }
         false
+    }
+
+    /// A new block belongs after all complete spans. Anything written after
+    /// an unclosed quote would be swallowed on the next read.
+    fn append_offset(&self) -> usize {
+        self.spans
+            .iter()
+            .take_while(|span| !matches!(span.kind, Kind::UnclosedQuote(_)))
+            .map(|span| span.text.len())
+            .sum()
     }
 }
 
@@ -208,18 +220,16 @@ fn scan_refs(text: &str, classify: impl Fn(&str) -> Verdict) -> Vec<ScannedRef> 
     RefsFile::read(text)
         .entries()
         .map(|(e, raw)| {
-            // Any entry spanning several physical lines must not be pruned:
-            // removing its first line would leave the rest behind.
-            let verdict = if e.is_multiline() {
-                Verdict::of(RefFate::Unjudged)
-            } else {
-                classify(&e.value)
+            let (line, verdict) = match RefsFile::editable_line(e, raw) {
+                Some(line) => (line, classify(&e.value)),
+                None => (
+                    raw.lines()
+                        .next()
+                        .unwrap_or_default()
+                        .trim_end_matches('\r'),
+                    Verdict::of(RefFate::Unjudged),
+                ),
             };
-            let line = raw
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .trim_end_matches('\r');
             ScannedRef {
                 var: e.var.clone(),
                 reference: e.value.clone(),

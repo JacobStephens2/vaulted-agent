@@ -158,15 +158,24 @@ pub(super) fn write_body(mut existing: String, write: MappingWrite<'_>) -> (Stri
         source,
     } = write;
     let mut file = RefsFile::read(&existing);
-    let mut fresh = Vec::new();
-    if let RefsStyle::OnePassword { exclusions } = style {
-        let already = file.exclusions();
-        for pattern in exclusions {
-            if !already.contains(pattern) && !fresh.contains(pattern) {
-                fresh.push(pattern.clone());
+    let mut patterns = Vec::new();
+    let mut recorded_before = 0;
+    let style = match style {
+        RefsStyle::Bitwarden => RefsStyle::Bitwarden,
+        RefsStyle::OnePassword { exclusions } => {
+            patterns = file.exclusions();
+            recorded_before = patterns.len();
+            for pattern in exclusions {
+                if !patterns.contains(pattern) {
+                    patterns.push(pattern.clone());
+                }
+            }
+            RefsStyle::OnePassword {
+                exclusions: &patterns,
             }
         }
-    }
+    };
+    let fresh = &patterns[recorded_before..];
 
     if mode == WriteMode::Replace || existing.trim().is_empty() {
         let (body, added) = replace_body(mappings, style, source);
@@ -201,7 +210,7 @@ pub(super) fn write_body(mut existing: String, write: MappingWrite<'_>) -> (Stri
     // Patterns given on this run and not yet written down are recorded even
     // when nothing was added, so `--exclude` takes effect on the next refresh
     // rather than only on one that happened to find new fields.
-    let block = format!("{}{new_lines}", exclusion_lines(&fresh));
+    let block = format!("{}{new_lines}", exclusion_lines(fresh));
     let body = if block.is_empty() {
         existing
     } else if file.ends_in_section(&banner_line(source)) {
@@ -215,7 +224,11 @@ pub(super) fn write_body(mut existing: String, write: MappingWrite<'_>) -> (Stri
         b.push_str(&block);
         b
     } else {
-        format!("{existing}\n\n{}\n{block}", banner_line(source))
+        existing.insert_str(
+            file.append_offset(),
+            &format!("\n\n{}\n{block}", banner_line(source)),
+        );
+        existing
     };
     (
         body,
@@ -695,6 +708,44 @@ mod tests {
              VAULT_CASE=op://v/host/mysql/password\n\
              RAW_CASE=op://V/HOST\n"
         );
+    }
+
+    #[test]
+    fn merge_after_an_unclosed_quote_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("op.refs");
+        fs::write(&p, "A=\"start\n# exclude: BLOCK_*\n").unwrap();
+        let mappings = op(&[("Y", "op://V/item/key")]);
+        let exclusions = vec!["BLOCK_*".to_string()];
+        let first = merge(&p, &mappings, op_style(&exclusions));
+        let before = fs::read_to_string(&p).unwrap();
+        let second = merge(&p, &mappings, op_style(&exclusions));
+        assert_eq!((second.added, second.recorded), (0, 0));
+        assert_eq!(fs::read_to_string(&p).unwrap(), before);
+        assert_eq!((first.added, first.recorded), (1, 1));
+        assert_eq!(read_exclusions(&before), exclusions);
+        assert_eq!(
+            before,
+            "\n\n# --- appended by test ---\n# exclude: BLOCK_*\nY=op://V/item/key\n\
+             A=\"start\n# exclude: BLOCK_*\n"
+        );
+    }
+
+    #[test]
+    fn replacement_and_empty_merge_write_a_requested_pattern_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("op.refs");
+        let ex = vec!["BLOCK_*".to_string(), "BLOCK_*".to_string()];
+        for (mode, before) in [
+            (WriteMode::Replace, "A=\"start\n# exclude: BLOCK_*\nend\"\n"),
+            (WriteMode::Merge, ""),
+        ] {
+            fs::write(&p, before).unwrap();
+            let out = write_refs(&p, &[], mode, op_style(&ex), "test").unwrap();
+            assert_eq!(out.recorded, 1);
+            let body = fs::read_to_string(&p).unwrap();
+            assert_eq!(body.matches("# exclude: BLOCK_*").count(), 1);
+        }
     }
 
     #[test]
