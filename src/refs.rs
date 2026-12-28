@@ -1,7 +1,7 @@
 //! Refs files: generating, judging and editing the lines `refresh` and `setup`
 //! manage, for Bitwarden and 1Password.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,10 +9,94 @@ use std::path::{Path, PathBuf};
 use crate::bitwarden::{name_line, recorded_uuid, reference_of, BwListing, BwSecret, Lookup};
 use crate::error::{Error, Result};
 use crate::file_replace::{self, Perms};
+use crate::manifest_entry::{self, Entry, Kind, Span};
 use crate::onepassword::{Lookup as OpLookup, OpListing};
 
 mod writer;
 pub use writer::{write_refs, Mapping, RefsStyle, RefsWrite, WriteMode};
+
+/// Keep the parser's boundaries and the original bytes together. Whole
+/// entries reserve variables, but only standalone mappings can be rewritten.
+struct RefsFile<'a> {
+    spans: Vec<Span<'a>>,
+}
+
+impl<'a> RefsFile<'a> {
+    fn read(text: &'a str) -> Self {
+        let mut spans = Vec::new();
+        manifest_entry::walk(text, |span| spans.push(span));
+        Self { spans }
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (&Entry, &'a str)> {
+        self.spans.iter().filter_map(|span| match &span.kind {
+            Kind::Mapping(entry) => Some((entry, span.text)),
+            _ => None,
+        })
+    }
+
+    fn editable_line(entry: &Entry, text: &'a str) -> Option<&'a str> {
+        (!entry.is_multiline()).then(|| text.trim_end_matches(['\r', '\n']))
+    }
+
+    /// Supply every original chunk for copying and a line only for editable entries.
+    fn chunks(&self) -> impl Iterator<Item = (&'a str, Option<&'a str>)> + '_ {
+        self.spans.iter().map(|span| {
+            let line = match &span.kind {
+                Kind::Mapping(entry) => Self::editable_line(entry, span.text),
+                _ => None,
+            };
+            (span.text, line)
+        })
+    }
+
+    fn exclusions(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for pattern in self.spans.iter().filter_map(Self::exclusion) {
+            if !out.iter().any(|p: &String| p == pattern) {
+                out.push(pattern.to_owned());
+            }
+        }
+        out
+    }
+
+    fn exclusion(span: &Span<'a>) -> Option<&'a str> {
+        if !matches!(span.kind, Kind::Comment) {
+            return None;
+        }
+        // Operators hand-edit these directives, with or without a space after '#'.
+        let body = span.text.trim_start().strip_prefix('#')?.trim_start();
+        let pattern = body
+            .strip_prefix(EXCLUDE_KEYWORD)
+            .or_else(|| body.strip_prefix("exclude "))?
+            .trim();
+        (!pattern.is_empty()).then_some(pattern)
+    }
+
+    /// A mapping occupies one place in the section, however many lines it spans.
+    /// An operator heading or a parse fault ends the section.
+    fn ends_in_section(&self, banner: &str) -> bool {
+        for span in self.spans.iter().rev() {
+            match span.kind {
+                Kind::Blank | Kind::Mapping(_) => continue,
+                Kind::Comment if Self::exclusion(span).is_some() => continue,
+                Kind::Comment => return span.text.trim() == banner,
+                Kind::Fault(_) | Kind::UnclosedQuote(_) => return false,
+            }
+        }
+        false
+    }
+
+    /// A new block belongs after all complete spans. Anything written after
+    /// an unclosed quote would be swallowed on the next read.
+    fn append_offset(&self) -> usize {
+        self.spans
+            .iter()
+            .take_while(|span| !matches!(span.kind, Kind::UnclosedQuote(_)))
+            .map(|span| span.text.len())
+            .sum()
+    }
+}
 
 /// How one refs-file line stands against the secret listing `refresh` fetched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,24 +217,22 @@ impl Verdict {
 /// uses, so a line inside another entry's multi-line value is never mistaken
 /// for a mapping of its own.
 fn scan_refs(text: &str, classify: impl Fn(&str) -> Verdict) -> Vec<ScannedRef> {
-    let lines: Vec<&str> = text.lines().collect();
-    crate::manifest_entry::parse(text)
-        .entries
-        .into_iter()
-        .map(|e| {
-            // Any entry spanning several physical lines must not be pruned:
-            // removing its first line would leave the rest behind.
-            let verdict = if e.is_multiline() {
-                Verdict::of(RefFate::Unjudged)
-            } else {
-                classify(&e.value)
+    RefsFile::read(text)
+        .entries()
+        .map(|(e, raw)| {
+            let (line, verdict) = match RefsFile::editable_line(e, raw) {
+                Some(line) => (line, classify(&e.value)),
+                None => (
+                    raw.lines()
+                        .next()
+                        .unwrap_or_default()
+                        .trim_end_matches('\r'),
+                    Verdict::of(RefFate::Unjudged),
+                ),
             };
-            let line = lines
-                .get(e.first_line - 1)
-                .map_or("", |l| l.trim_end_matches('\r'));
             ScannedRef {
-                var: e.var,
-                reference: e.value,
+                var: e.var.clone(),
+                reference: e.value.clone(),
                 line: line.to_string(),
                 fate: verdict.fate,
                 renamed_to: verdict.renamed_to,
@@ -340,26 +422,13 @@ fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
 
 fn edit_body(text: &str, edits: &[(String, RefEdit)]) -> (String, Vec<(String, RefEdit)>) {
     let planned: HashMap<&str, &RefEdit> = edits.iter().map(|(l, e)| (l.as_str(), e)).collect();
-    // Only a line that is a whole entry by itself may be edited. A line inside
-    // another entry's multi-line value can read exactly like a mapping, and
-    // dropping it would cut that value apart.
-    let editable: HashSet<usize> = crate::manifest_entry::parse(text)
-        .entries
-        .iter()
-        .filter(|e| !e.is_multiline())
-        .map(|e| e.first_line)
-        .collect();
     let mut body = String::with_capacity(text.len());
     // What actually changed, in file order — a line the operator wrote twice is
     // edited twice, and the report has to say so.
     let mut applied: Vec<(String, RefEdit)> = Vec::new();
-    for (n, chunk) in text.split_inclusive('\n').enumerate() {
+    for (chunk, editable) in RefsFile::read(text).chunks() {
         let line = chunk.strip_suffix('\n').unwrap_or(chunk);
-        let edit = if editable.contains(&(n + 1)) {
-            planned.get(line.trim_end_matches('\r'))
-        } else {
-            None
-        };
+        let edit = editable.and_then(|key| planned.get(key));
         match edit {
             Some(RefEdit::Remove) => {
                 applied.push((line.to_string(), RefEdit::Remove));
@@ -426,28 +495,7 @@ const EXCLUDE_KEYWORD: &str = "exclude:";
 /// next run is the whole problem: an exclusion the operator has to remember to
 /// retype is one refresh away from being undone.
 pub fn read_exclusions(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw in text.lines() {
-        // Lenient about the space after '#': this is a file people hand-edit,
-        // and a directive that silently does nothing because of one missing
-        // character is worse than accepting both spellings.
-        let line = raw.trim();
-        let Some(body) = line.strip_prefix('#') else {
-            continue;
-        };
-        let Some(rest) = body
-            .trim_start()
-            .strip_prefix(EXCLUDE_KEYWORD)
-            .or_else(|| body.trim_start().strip_prefix("exclude "))
-        else {
-            continue;
-        };
-        let pat = rest.trim();
-        if !pat.is_empty() && !out.iter().any(|p: &String| p == pat) {
-            out.push(pat.to_string());
-        }
-    }
-    out
+    RefsFile::read(text).exclusions()
 }
 
 /// True when `name` matches any pattern. `*` matches any run of characters and
@@ -538,11 +586,16 @@ mod tests {
     fn refs_update_submits_one_body_with_repairs_removals_and_new_mappings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bws.refs");
-        let before = "# operator header \r\n\
+        let protected = "A=\"start\r\nREUSED=name:gone\r\nB=name:BC=name:C\r\nend\"\r\n";
+        let before = format!(
+            "# operator header \r\n\
+                      {protected}\
                       REUSED=name:gone\r\n\
                       KEEP=name:old # uuid:00000000-0000-0000-0000-000000000001\n\
+                      B=name:BC=name:C\r\n\
                       REUSED=name:gone\r\n\
-                      AWS_REGION=us-east-1";
+                      AWS_REGION=us-east-1"
+        );
         fs::write(&path, before).unwrap();
         let repair = RefEdit::Rewrite(
             "KEEP=name:renamed # uuid:00000000-0000-0000-0000-000000000001".into(),
@@ -555,6 +608,7 @@ mod tests {
             ("REUSED=name:gone".into(), RefEdit::Remove),
         ];
         let mappings = [
+            Mapping::bitwarden(&BwSecret::new("id-c", "C", "tools")),
             Mapping::bitwarden(&BwSecret::new(
                 "00000000-0000-0000-0000-000000000001",
                 "renamed",
@@ -586,12 +640,16 @@ mod tests {
             )
             .unwrap();
 
-        let expected = "# operator header \r\n\
+        let expected = format!(
+            "# operator header \r\n\
+                        {protected}\
                         KEEP=name:renamed # uuid:00000000-0000-0000-0000-000000000001\n\
+                        B=name:B\r\nC=name:C\r\n\
                         AWS_REGION=us-east-1\n\n\
                         # --- appended by test ---\n\
-                        REUSED=name:reused # uuid:00000000-0000-0000-0000-000000000002\n";
-        assert_eq!(submitted, [expected]);
+                        REUSED=name:reused # uuid:00000000-0000-0000-0000-000000000002\n"
+        );
+        assert_eq!(submitted, [expected.as_str()]);
         assert_eq!(fs::read_to_string(path).unwrap(), expected);
         assert_eq!(
             update.applied,
@@ -605,6 +663,7 @@ mod tests {
             update.written,
             RefsWrite {
                 added: 1,
+                recovered: 2,
                 ..RefsWrite::default()
             }
         );
@@ -827,6 +886,18 @@ mod tests {
         assert!(parse_index_list("1-2-3", 10).is_err()); // not a range
         assert!(parse_index_list("x", 10).is_err());
         assert!(parse_index_list("1-x", 10).is_err());
+    }
+
+    #[test]
+    fn exclusions_resume_after_a_bad_line_and_stop_at_an_unclosed_quote() {
+        let text = "# exclude: A*\n\
+                    BAD-KEY=value\n\
+                    #exclude B?\n\
+                    # exclude: A*\n\
+                    A=\"start\n# exclude: *\nend\"\n\
+                    #exclude:C*\n\
+                    B=\"open\r\n# exclude: *\r\n# exclude TAIL";
+        assert_eq!(read_exclusions(text), ["A*", "B?", "C*"]);
     }
 
     #[test]

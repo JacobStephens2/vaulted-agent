@@ -106,6 +106,40 @@ fn a_rename_is_reported_as_a_rename_and_not_as_a_loss_plus_a_gain() {
 }
 
 #[test]
+fn prune_merge_repairs_only_whole_mappings_and_reuses_the_freed_variable() {
+    let old = format!("ASSEMBLY_API_KEY=name:OLD # uuid:{RENAMED_UUID}");
+    let repaired = format!("ASSEMBLY_API_KEY=name:ASSEMBLY_AI_API_KEY # uuid:{RENAMED_UUID}");
+    let removed = "OPENAI_API_KEY=name:GONE";
+    let quoted = format!("A=\"start\r\n{removed}\r\n{old}\r\nB=name:BC=name:C\r\nend\"\r\n");
+    let continued = "B=name:BC=name:C\ncontinuation\n";
+    let seam = seam_with_manifest(&format!("{quoted}{continued}{removed}\n{old}\n"));
+    let args = ["refresh", "--all", "--prune"];
+    let (ok, out) = va(&seam, &args);
+    assert!(ok, "{out}");
+    assert!(out.contains("Refs refresh cannot judge (2 "), "{out}");
+    assert!(
+        out.contains("Remove 1 dangling and repair 1 renamed mapping(s)"),
+        "{out}"
+    );
+    assert!(out.contains(&format!("  - {removed}\n")), "{out}");
+    assert!(
+        out.contains(&format!("  - {old}\n  + {repaired}\n")),
+        "{out}"
+    );
+    assert!(!out.contains("glued onto one line"), "{out}");
+    assert!(out.contains("Updated refs file (+1 mapping(s))"), "{out}");
+    let expected = format!(
+        "{quoted}{continued}{repaired}\n\n\n\
+         # --- appended by vaulted-agent refresh ---\nOPENAI_API_KEY=name:OPENAI_API_KEY\n"
+    );
+    assert_eq!(fs::read_to_string(refs_path(&seam)).unwrap(), expected);
+    let (ok, out) = va(&seam, &args);
+    assert!(ok && out.contains("No new mappings"), "{out}");
+    assert!(!out.contains("glued onto one line"), "{out}");
+    assert_eq!(fs::read_to_string(refs_path(&seam)).unwrap(), expected);
+}
+
+#[test]
 fn prune_repairs_the_line_in_place_and_keeps_the_variable_name() {
     let seam = seam_with_manifest(&manifest_with_rename());
     let (ok, out) = va(&seam, &["refresh", "--all", "--prune"]);

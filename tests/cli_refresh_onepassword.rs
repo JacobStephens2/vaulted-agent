@@ -233,7 +233,9 @@ fn a_second_merge_that_adds_a_field_reuses_the_separator() {
     seam.install_fake_op();
     let path = refs_path(&seam, "onepassword.refs");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, "PINNED=op://Orchestrator/pinned/field\n").unwrap();
+    let banner = "# --- appended by vaulted-agent refresh ---";
+    let embedded = format!("A=\"start\n{banner}\nY=\"");
+    fs::write(&path, &embedded).unwrap();
 
     let run = || {
         seam.vaulted_agent()
@@ -251,9 +253,15 @@ fn a_second_merge_that_adds_a_field_reuses_the_separator() {
 
     // Take one generated mapping back out, so the next merge has a field to add.
     let first = fs::read_to_string(&path).unwrap();
+    assert!(
+        first.starts_with(&format!("{embedded}\n\n{banner}\n")),
+        "{first}"
+    );
     let dropped = "ANTHROPIC_CONDUCTOR_API_KEY=op://Orchestrator/anthropic/conductor-api-key\n";
     assert!(first.contains(dropped), "{first}");
-    fs::write(&path, first.replace(dropped, "")).unwrap();
+    let tail = "B=\"start\n# operator heading\nend\"\n";
+    let before = format!("{}{tail}", first.replace(dropped, ""));
+    fs::write(&path, &before).unwrap();
 
     let out = run();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -268,11 +276,5 @@ fn a_second_merge_that_adds_a_field_reuses_the_separator() {
     );
 
     let body = fs::read_to_string(&path).unwrap();
-    assert!(body.contains(dropped), "{body}");
-    assert_eq!(
-        body.matches("# --- appended by vaulted-agent refresh ---")
-            .count(),
-        1,
-        "{body}"
-    );
+    assert_eq!(body, format!("{before}{dropped}"));
 }

@@ -178,6 +178,47 @@ GONE_KEY=op://Orchestrator/vanished/api-key
 }
 
 #[test]
+fn embedded_exclusions_do_not_filter_the_listing_or_the_report() {
+    let body = "A=\"start\r\n# exclude: *\r\n# exclude: NEW_*\r\nend\"\r\n\
+                ANTHROPIC_CONDUCTOR_API_KEY=op://Orchestrator/anthropic/conductor-api-key\r\n\
+                #exclude: *_MYSQL_PASSWORD\r\n";
+    let seam = seam_with_manifest(body);
+    let args = [
+        "--all",
+        "--prune",
+        "--exclude",
+        "NEW_*",
+        "--exclude",
+        "NEW_*",
+    ];
+    let (ok, out) = refresh(&seam, &args);
+    assert!(ok, "{out}");
+    assert!(!out.contains("Mapped but excluded in"), "{out}");
+    assert!(out.contains("Refs refresh cannot judge (1 "), "{out}");
+    let merged = fs::read_to_string(refs_path(&seam)).unwrap();
+    assert!(merged.starts_with(body), "{merged}");
+    assert!(merged.contains("DB_EXAMPLE_COM_PASSWORD="), "{merged}");
+    assert!(
+        !merged.contains("DB_EXAMPLE_COM_MYSQL_PASSWORD="),
+        "{merged}"
+    );
+    assert_eq!(merged[body.len()..].matches("# exclude: NEW_*").count(), 1);
+    let (ok, out) = refresh(&seam, &args);
+    assert!(ok && out.contains("No new mappings"), "{out}");
+    assert_eq!(fs::read_to_string(refs_path(&seam)).unwrap(), merged);
+
+    let (ok, out) = refresh(&seam, &["--all", "--replace"]);
+    assert!(ok, "{out}");
+    let replaced = fs::read_to_string(refs_path(&seam)).unwrap();
+    assert!(
+        replaced.contains("# exclude: *_MYSQL_PASSWORD\n# exclude: NEW_*\n"),
+        "{replaced}"
+    );
+    assert!(!replaced.contains("# exclude: *\n"), "{replaced}");
+    assert!(replaced.contains("DB_EXAMPLE_COM_PASSWORD="), "{replaced}");
+}
+
+#[test]
 fn generation_refusal_still_applies_approved_prune_edits() {
     let prefix = "# operator header\r\n# exclude: *\r\n";
     let dangling = "GONE_KEY=op://Orchestrator/vanished/api-key";

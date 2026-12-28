@@ -77,20 +77,44 @@ pub struct Parsed {
 /// Parse Manifest text into entries and faults.
 pub fn parse(text: &str) -> Parsed {
     let mut out = Parsed::default();
-    let mut lines = text.lines();
+    walk(text, |span| match span.kind {
+        Kind::Mapping(entry) => out.entries.push(entry),
+        Kind::Fault(fault) | Kind::UnclosedQuote(fault) => out.faults.push(fault),
+        Kind::Blank | Kind::Comment => {}
+    });
+    out
+}
+
+/// One unit of the parse walk, including every byte consumed to read it.
+/// A fault can own more than the line on which it was diagnosed.
+pub(crate) struct Span<'a> {
+    pub text: &'a str,
+    pub kind: Kind,
+}
+
+pub(crate) enum Kind {
+    Mapping(Entry),
+    Blank,
+    Comment,
+    Fault(Fault),
+    /// Appending at EOF would extend the faulty value.
+    UnclosedQuote(Fault),
+}
+
+/// Emit complete spans in file order. Readers that only need entries and
+/// diagnostics can discard comments and blanks as they go.
+pub(crate) fn walk<'a>(text: &'a str, mut emit: impl FnMut(Span<'a>)) {
+    let mut lines = text.split_inclusive('\n');
+    let mut offset = 0;
     let mut lineno = 0usize;
-    // Whether the entry pushed most recently may still take continuation lines.
-    // A blank line, a comment or a fault closes it, so a stray line further
-    // down the file cannot silently graft itself onto an earlier secret.
-    let mut open = false;
-    while let Some(raw) = lines.next() {
+    // A bare entry can still take continuation lines. Hold it with its
+    // starting byte until the next assignment, comment, blank or EOF.
+    let mut open: Option<(usize, Entry)> = None;
+    while let Some(chunk) = lines.next() {
+        let start = offset;
+        offset += chunk.len();
         lineno += 1;
-        let line = raw.trim_end_matches('\r');
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            open = false;
-            continue;
-        }
+        let trimmed = chunk.trim();
         // A line only starts a new entry when the text before its first '=' is
         // a legal variable name. That keeps a continuation line that happens to
         // contain '=' -- a JSON field, base64 padding -- attached to the value
@@ -98,29 +122,44 @@ pub fn parse(text: &str) -> Parsed {
         let assignment = trimmed
             .split_once('=')
             .filter(|(k, _)| validate_var_name(k.trim()));
-        let Some((k, v)) = assignment else {
-            if open {
-                // `open` is only set just after a push, so there is always a
-                // previous entry here.
-                if let Some(last) = out.entries.last_mut() {
-                    last.value.push('\n');
-                    last.value.push_str(line);
-                    last.raw.push('\n');
-                    last.raw.push_str(line);
-                    last.last_line = lineno;
-                    continue;
-                }
+        let blank = trimmed.is_empty();
+        let comment = trimmed.starts_with('#');
+        if let Some((first, mut last)) = open.take() {
+            if !blank && !comment && assignment.is_none() {
+                let line = line_content(chunk);
+                last.value.push('\n');
+                last.value.push_str(line);
+                last.raw.push('\n');
+                last.raw.push_str(line);
+                last.last_line = lineno;
+                open = Some((first, last));
+                continue;
             }
+            emit(Span {
+                text: &text[first..start],
+                kind: Kind::Mapping(last),
+            });
+        }
+        if blank || comment {
+            emit(Span {
+                text: chunk,
+                kind: if blank { Kind::Blank } else { Kind::Comment },
+            });
+            continue;
+        }
+        let Some((k, v)) = assignment else {
             // Nothing to continue, so report how this line actually fails.
             let message = match trimmed.split_once('=') {
                 Some((k, _)) => format!("line {lineno}: bad variable name {}", k.trim()),
                 None => format!("line {lineno}: expected KEY=value"),
             };
-            out.faults.push(Fault {
-                line: lineno,
-                message,
+            emit(Span {
+                text: chunk,
+                kind: Kind::Fault(Fault {
+                    line: lineno,
+                    message,
+                }),
             });
-            open = false;
             continue;
         };
         let key = k.trim();
@@ -130,9 +169,10 @@ pub fn parse(text: &str) -> Parsed {
         if val.starts_with('"') && !double_quoted_closed(&val) {
             let mut closed = false;
             for cont in lines.by_ref() {
+                offset += cont.len();
                 lineno += 1;
                 val.push('\n');
-                val.push_str(cont.trim_end_matches('\r'));
+                val.push_str(line_content(cont));
                 if double_quoted_closed(&val) {
                     closed = true;
                     break;
@@ -141,21 +181,34 @@ pub fn parse(text: &str) -> Parsed {
             if !closed {
                 // The rest of the file was swallowed looking for the close, so
                 // there is nothing left to parse.
-                out.faults.push(Fault {
-                    line: lineno,
-                    message: format!("line {lineno}: unclosed double-quoted value for {key}"),
+                emit(Span {
+                    text: &text[start..offset],
+                    kind: Kind::UnclosedQuote(Fault {
+                        line: lineno,
+                        message: format!("line {lineno}: unclosed double-quoted value for {key}"),
+                    }),
                 });
-                break;
+                return;
             }
             // The closing quote ended the value; later lines are not part of it.
-            out.entries.push(entry(key, val, first_line, lineno));
-            open = false;
-            continue;
+            emit(Span {
+                text: &text[start..offset],
+                kind: Kind::Mapping(entry(key, val, first_line, lineno)),
+            });
+        } else {
+            open = Some((start, entry(key, val, first_line, lineno)));
         }
-        out.entries.push(entry(key, val, first_line, lineno));
-        open = true;
     }
-    out
+    if let Some((first, last)) = open {
+        emit(Span {
+            text: &text[first..],
+            kind: Kind::Mapping(last),
+        });
+    }
+}
+
+fn line_content(chunk: &str) -> &str {
+    chunk.trim_end_matches(['\n', '\r'])
 }
 
 fn entry(var: &str, raw: String, first_line: usize, last_line: usize) -> Entry {
