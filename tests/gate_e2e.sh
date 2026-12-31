@@ -17,13 +17,14 @@ VA=/usr/local/bin/vaulted-agent
 LINK=/usr/local/bin/e2e-conductor
 RULE=/etc/sudoers.d/vaulted-agent-gate
 EXTRA=/etc/sudoers.d/vaulted-agent-e2e
+PASS=/usr/local/bin/pass
 TOKEN="ops_e2e-manager-token-$RANDOM$RANDOM"
 KEY="sk-proj-E2Ekey$RANDOM$RANDOM$RANDOM"
 
 die() { printf 'FAILED: %s\n' "$*" >&2; exit 1; }
 ok() { printf 'ok: %s\n' "$*"; }
 [[ $(id -u) == 0 ]] || die "run as root"
-for p in "$ETC" "$VA" "$RULE" "$LINK"; do
+for p in "$ETC" "$VA" "$RULE" "$LINK" "$PASS"; do
   [[ ! -e $p ]] || die "$p exists; this test needs a machine without vaulted-agent"
 done
 for u in "$AGENT" "$GATE" "$CALLER"; do
@@ -38,7 +39,7 @@ cleanup() {
     pkill -9 -u "$u" 2>/dev/null || true
   done
   sleep 0.3
-  rm -rf "$ETC" "$VA" "$LINK" "$RULE" "$EXTRA" "$WORK"
+  rm -rf "$ETC" "$VA" "$LINK" "$RULE" "$EXTRA" "$WORK" "$PASS"
   find /tmp -maxdepth 1 -name 'va-gate-*' -nouser -o -maxdepth 1 -name 'va-gate-*' -user "$GATE" 2>/dev/null \
     | xargs -r rm -rf || true
   for u in "$AGENT" "$GATE" "$CALLER"; do userdel -r "$u" >/dev/null 2>&1 || true; done
@@ -73,6 +74,11 @@ printf 'OPENAI_API_KEY=%s\nMYSTERY=other-%s\n' "$KEY" "$KEY" > "$ETC/manifests/k
 chown "root:$AGENT" "$ETC/manifests/keys.env"; chmod 640 "$ETC/manifests/keys.env"
 printf 'A=op://Vault/item/field\n' > "$ETC/manifests/refs.env"
 printf 'manifest = keys.env\ncommand = bash\n' > "$ETC/harnesses.d/e2e.conf"
+# References that are closed to others, as some installs keep them.
+printf '#!/bin/sh\nprintf "%%s\\n" "%s"\n' "$KEY" > "$PASS"; chmod 755 "$PASS"
+printf 'OPENAI_API_KEY=store/openai\n' > "$ETC/manifests/closed.env"; chmod 600 "$ETC/manifests/closed.env"
+printf 'backend = pass\nmanifest = closed.env\ncommand = bash\n' > "$ETC/harnesses.d/closed.conf"
+chown "root:$AGENT" "$ETC/manifests"; chmod 750 "$ETC/manifests"
 chmod 644 "$ETC"/defaults.conf "$ETC"/harnesses.d/* "$ETC/manifests/refs.env"
 
 [[ $(as "$AGENT" "$VA" e2e -c 'echo $OPENAI_API_KEY') == "$KEY" ]] || die "no launch without a gate"
@@ -100,6 +106,8 @@ for f in op.env manifests/keys.env; do
   [[ $(stat -c '%U %a' "$ETC/$f") == "$GATE 600" ]] || die "$f is $(stat -c '%U %a' "$ETC/$f")"
 done
 [[ $(stat -c '%U %a' "$ETC/manifests/refs.env") == "root 644" ]] || die "refs.env was changed"
+[[ $(stat -c '%U:%G %a' "$ETC/manifests/closed.env") == "root:$GATE 640" ]] || die "closed.env"
+[[ $(stat -c '%U:%G %a' "$ETC/manifests") == "root:$AGENT 751" ]] || die "the manifest directory"
 [[ ! -e $ETC/harnesses.d/gate-self-test.conf ]] || die "the self-test was left behind"
 visudo -c >/dev/null || die "sudoers"
 ok "setup gate, twice"
@@ -137,6 +145,18 @@ refused as "$AGENT" bash -c 'echo "{\"pid\":1}" | sudo -n -u "$0" "$1" gate serv
 refused as "$AGENT" sudo -n -u "$GATE" LD_PRELOAD=/tmp/x.so "$VA" gate serve e2e >/dev/null
 ok "the agent has no way to a key"
 
+# A Harness's own Manifest may be closed. One the agent picks may not.
+out=$(as "$AGENT" "$VA" closed -c 'echo $OPENAI_API_KEY' 2>&1) || die "a closed refs file: $out"
+[[ $out == sk-proj-* && $out != *"$KEY"* ]] || die "a closed refs file: $out"
+as "$AGENT" "$VA" -m closed.env closed -c true 2>/dev/null || die "-m with the harness's own file"
+[[ $(refused serve --backend pass -m closed.env) == *"chosen with -m"* ]] || die "-m closed.env"
+refused as "$AGENT" cat "$ETC/manifests/closed.env" >/dev/null
+chmod 600 "$ETC/manifests/closed.env"
+[[ $(refused as "$AGENT" "$VA" closed -c true) == *"sudo vaulted-agent setup gate"* ]] || die "unreadable refs"
+[[ $(refused as "$AGENT" "$VA" doctor) == *"$GATE cannot read $ETC/manifests/closed.env"* ]] || die "doctor on unreadable refs"
+chmod 640 "$ETC/manifests/closed.env"
+ok "a closed refs file"
+
 # --- launches that must not happen -------------------------------------------
 refused "$VA" e2e -c true >/dev/null
 chmod 644 "$ETC/op.env"; refused as "$AGENT" "$VA" e2e -c true >/dev/null; chmod 600 "$ETC/op.env"
@@ -144,7 +164,7 @@ chmod 664 "$ETC/harnesses.d/e2e.conf"; refused as "$AGENT" "$VA" e2e -c true >/d
 chown "$AGENT" "$ETC/manifests"; refused as "$AGENT" "$VA" e2e -c true >/dev/null; chown root "$ETC/manifests"
 if command -v setfacl >/dev/null; then
   setfacl -m "u:$AGENT:rwx" "$ETC/manifests"; refused as "$AGENT" "$VA" e2e -c true >/dev/null
-  setfacl -b "$ETC/manifests"; chmod 755 "$ETC/manifests"
+  setfacl -b "$ETC/manifests"; chmod 751 "$ETC/manifests"
 fi
 printf '%s ALL=(root) NOPASSWD: /bin/bash\n' "$AGENT" > "$EXTRA"; chmod 440 "$EXTRA"
 [[ $(refused as "$AGENT" "$VA" e2e -c true) == *"/bin/bash as root"* ]] || die "a root shell"
@@ -241,6 +261,8 @@ ok "a service user, reached through a conductor link"
 [[ ! -e $RULE ]] || die "the sudo rule stayed"
 [[ $(stat -c '%U:%G %a' "$ETC/op.env") == "root:$AGENT 640" ]] || die "op.env: $(stat -c '%U:%G %a' "$ETC/op.env")"
 [[ $(stat -c '%U:%G %a' "$ETC/manifests/keys.env") == "root:$AGENT 640" ]] || die "keys.env"
+[[ $(stat -c '%U:%G %a' "$ETC/manifests/closed.env") == "root:root 600" ]] || die "closed.env is not given back"
+[[ $(stat -c '%a' "$ETC/manifests") == 750 ]] || die "the manifest directory is not given back"
 ! grep -q 'gate_user\|service_user' "$ETC/defaults.conf" || die "defaults.conf keeps the gate"
 [[ $(as "$AGENT" "$VA" e2e -c 'echo $OPENAI_API_KEY') == "$KEY" ]] || die "no launch after --off"
 ok "setup gate --off"

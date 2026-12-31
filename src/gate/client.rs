@@ -37,12 +37,12 @@ impl Want<'_> {
 }
 
 /// Start a gate session that lives as long as this process (which `exec` turns
-/// into the agent). Returns the child environment: stand-ins, never keys.
+/// into the agent), and return its answer for [`accept`].
 pub fn open(
     gate_user: &str,
     want: &Want<'_>,
     manager_token: Option<(&str, &str)>,
-) -> Result<HashMap<String, SecretValue>> {
+) -> Result<serde_json::Value> {
     let launcher = super::account::launcher();
     // A group of its own, so Ctrl-C meant for the agent never reaches it.
     let mut child = {
@@ -73,15 +73,18 @@ pub fn open(
     let status = child
         .wait()
         .map_err(|e| Error::Message(format!("gate: {e}")))?;
-    let answer: serde_json::Value = match serde_json::from_str(&line) {
-        Ok(v) if status.success() => v,
-        _ => {
-            return Err(Error::Message(format!(
-                "the gate did not start as {gate_user}, so nothing was launched. \
-                 If the line above mentions sudo, run: sudo vaulted-agent setup gate"
-            )))
-        }
-    };
+    match serde_json::from_str(&line) {
+        Ok(v) if status.success() => Ok(v),
+        _ => Err(Error::Message(format!(
+            "the gate did not start as {gate_user}, so nothing was launched. \
+             If the line above mentions sudo, run: sudo vaulted-agent setup gate"
+        ))),
+    }
+}
+
+/// Act on the gate's answer. Returns the child environment: stand-ins, never
+/// keys.
+pub fn accept(answer: serde_json::Value) -> Result<HashMap<String, SecretValue>> {
     for n in answer["notes"].as_array().into_iter().flatten() {
         if let Some(n) = n.as_str() {
             eprintln!("vaulted-agent: gate: {n}");

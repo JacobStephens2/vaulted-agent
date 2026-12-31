@@ -968,8 +968,15 @@ bind = DB_PASSWORD = postgres://app@db.internal:5432/app?sslmode=verify-full
 open = AWS_REGION
 ```
 
-`va doctor` lists each variable and where its key may go. A key with no known
+`va doctor` lists each variable and where its key may go, Harness by Harness:
+the answer to "what can this agent reach?". For Manifests your account cannot
+read, `sudo vaulted-agent secrets which` gives the same. A key with no known
 service gets a stand-in that works nowhere, and the launch says so.
+
+A Refs file may stay closed to other accounts, and `setup gate` lets the gate's
+group read it. An agent cannot choose a closed file with `-m`, because it may
+hold keys. A plain value in a closed file counts as a possible secret unless
+`open =` names it.
 
 **Which account agents run as.** It must not be able to become root without a
 password, so passwordless `sudo` and the `docker`, `lxd`, `libvirt` and `disk`

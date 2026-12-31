@@ -310,7 +310,6 @@ fn through_gate(
     source: TokenSource,
     launch: &SelectedLaunch<'_>,
 ) -> Result<HashMap<String, SecretValue>> {
-    account::check_agent_account(gate_user)?;
     let kind = match launch.binding.backend {
         Backend::Bitwarden => Some(TokenKind::Bws),
         Backend::OnePassword => Some(TokenKind::Op),
@@ -331,17 +330,27 @@ fn through_gate(
             if source.route(env::var(k.env_var()).is_ok_and(|v| !v.is_empty()))
                 != TokenRoute::File =>
         {
+            // Not typed for an account that is refused anyway.
+            account::check_agent_account(gate_user)?;
             let mut tokens =
                 TokenCache::for_launch(paths, source, defaults.service_user.as_deref());
             Some((k.env_var(), tokens.get(k)?.clone()))
         }
         _ => None,
     };
-    client::open(
-        gate_user,
-        &launch.want,
-        typed.as_ref().map(|(var, t)| (*var, t.expose())),
-    )
+    // sudo is most of the time a launch takes, so the check runs beside the
+    // gate's start. What the gate answers is of use only if both succeed.
+    std::thread::scope(|s| {
+        let fit = s.spawn(|| account::check_agent_account(gate_user));
+        let answer = client::open(
+            gate_user,
+            &launch.want,
+            typed.as_ref().map(|(var, t)| (*var, t.expose())),
+        );
+        fit.join()
+            .map_err(|_| Error::Message("cannot check the agent's account".into()))??;
+        client::accept(answer?)
+    })
 }
 
 /// Workdir, plan, and the handoff to the agent.
