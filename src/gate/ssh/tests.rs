@@ -192,6 +192,10 @@ fn session_for(uid: u32, conf: &str, keys: &[(&str, &str, &str)]) -> Session {
         patterns: ring.scrubber(),
         ring,
         net: Net::new(GateConf::parse(conf).unwrap()).unwrap(),
+        local_tls: crate::gate::http::Ca::new()
+            .unwrap()
+            .local_config()
+            .unwrap(),
         agent_uid: uid,
     });
     let dir = tempfile::tempdir().unwrap();

@@ -143,7 +143,7 @@ impl Net {
             match TcpStream::connect_timeout(&a, CONNECT) {
                 Ok(s) => {
                     let _ = s.set_nodelay(true);
-                    keep_alive(&s);
+                    keepalive(&s);
                     return Ok(s);
                 }
                 Err(e) => last = e,
@@ -550,7 +550,7 @@ impl UpWrite {
 fn via_proxy(proxy: &str, host: &str, port: u16) -> io::Result<TcpStream> {
     let mut s = TcpStream::connect(proxy)?;
     let _ = s.set_nodelay(true);
-    keep_alive(&s);
+    keepalive(&s);
     s.set_read_timeout(Some(CONNECT))?;
     let h = if host.contains(':') {
         format!("[{host}]")
@@ -577,7 +577,7 @@ fn via_proxy(proxy: &str, host: &str, port: u16) -> io::Result<TcpStream> {
 
 /// Notice a dead service also when nothing is sent for long, as in event
 /// streams and websockets.
-fn keep_alive(s: &TcpStream) {
+fn keepalive(s: &TcpStream) {
     #[cfg(target_os = "linux")]
     let idle = libc::TCP_KEEPIDLE;
     #[cfg(target_os = "macos")]

@@ -110,6 +110,7 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
         patterns: p.ring.scrubber(),
         ring: std::mem::take(&mut p.ring),
         net,
+        local_tls: ca.local_config()?,
         agent_uid,
     });
 

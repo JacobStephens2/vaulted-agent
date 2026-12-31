@@ -1122,6 +1122,10 @@ mod tests {
             patterns: ring.scrubber(),
             ring,
             net: Net::new(conf).unwrap(),
+            local_tls: crate::gate::http::Ca::new()
+                .unwrap()
+                .local_config()
+                .unwrap(),
             agent_uid,
         });
         let local = plan::Local {
