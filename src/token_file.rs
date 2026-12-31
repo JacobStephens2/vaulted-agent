@@ -124,7 +124,7 @@ pub(crate) struct Reader {
 impl Reader {
     pub(crate) fn for_service_user(service_user: Option<&str>) -> Self {
         Self {
-            user: privilege::current_user(),
+            user: privilege::current_user_by_id(),
             service_user: Ok(service_user.map(str::to_owned)),
             gate_user: None,
         }
@@ -133,7 +133,7 @@ impl Reader {
     pub(crate) fn from_runtime(paths: &Paths) -> Self {
         let defaults = Defaults::load(paths);
         Self {
-            user: privilege::current_user(),
+            user: privilege::current_user_by_id(),
             gate_user: defaults.as_ref().ok().and_then(|d| d.gate_user.clone()),
             service_user: defaults.map(|d| d.service_user).map_err(|e| e.to_string()),
         }

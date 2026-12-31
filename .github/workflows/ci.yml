@@ -36,6 +36,9 @@ jobs:
         run: cargo build --locked
       - name: ACL tools
         run: sudo apt-get install -y acl
+      # Everyone may write there on these runners, and setup refuses that.
+      - name: Close /usr/local/bin to other accounts
+        run: sudo chown root /usr/local /usr/local/bin && sudo chmod go-w /usr/local /usr/local/bin
       - name: Gate end to end
         run: sudo tests/gate_e2e.sh target/debug/vaulted-agent
 

@@ -34,12 +34,18 @@ pub struct ReexecFacts {
     pub orig_argv: Vec<String>,
 }
 
-/// The account this process is running as, empty if `id -un` cannot say.
+/// The account this process is running as, empty if nothing can say.
 pub fn current_user() -> String {
     // SAFETY: no arguments, cannot fail.
-    if let Some(a) = account(Who::Uid(unsafe { libc::geteuid() })) {
-        return a.name;
+    match account(Who::Uid(unsafe { libc::geteuid() })) {
+        Some(a) => a.name,
+        None => current_user_by_id(),
     }
+}
+
+/// The same from `id -un`, the answer an operator would get. Slower, so for
+/// messages about a launch that failed and not for the launch itself.
+pub fn current_user_by_id() -> String {
     Command::new("id")
         .arg("-un")
         .output()
