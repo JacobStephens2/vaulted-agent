@@ -11,7 +11,7 @@
 //! The protocol has no room for a reason, only "failure". `ssh` does print the
 //! comment of the key it could not use, so the comment says the rule.
 
-mod key;
+pub mod key;
 
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;

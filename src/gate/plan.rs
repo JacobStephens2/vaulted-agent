@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 use super::aws;
 use super::conf::{split_url, Bind, GateConf};
 use super::core::{Keyring, Scheme, Slot};
-use super::url;
+use super::known;
+use super::{jwt, url};
 use crate::error::{Error, Result};
 use crate::secret::SecretValue;
 
@@ -57,6 +58,14 @@ pub fn plan(
             continue;
         }
         let own_bind = conf.binds.get(var);
+        if let Some((hidden, binds)) = signing_key(var, value, conf, random)? {
+            let dests = binds.into_iter().map(|b| b.dest).collect();
+            let key = hidden.key.into_bytes();
+            p.ring
+                .add(var, hidden.stand_in, key, dests, vec![Slot::Login]);
+            p.env.insert(var.clone(), hidden.text);
+            continue;
+        }
         let marked: Vec<Slot> = own_bind
             .into_iter()
             .flatten()
@@ -127,6 +136,13 @@ pub fn plan(
                 unbound.push(var.clone());
             }
         }
+        let google = binds.iter().any(|b| b.dest.host == "*.googleapis.com");
+        if google && value.trim_start().starts_with('{') {
+            p.notes.push(format!(
+                "{var} holds a Google login the gate cannot use, so it works nowhere. It takes \
+                 the key file of a service account"
+            ));
+        }
         let mut slots: Vec<Slot> = Vec::new();
         for b in &binds {
             aws::rds::check(var, b).map_err(|e| Error::Message(format!("gate.conf: {e}")))?;
@@ -195,6 +211,31 @@ pub fn plan(
         }
     }
     Ok(p)
+}
+
+/// A private key that signs web tokens, and where those go.
+fn signing_key(
+    var: &str,
+    value: &str,
+    conf: &GateConf,
+    random: &mut dyn FnMut(usize) -> String,
+) -> Result<Option<(jwt::Hidden, Vec<Bind>)>> {
+    let own = conf.binds.get(var).cloned();
+    if let Some(hidden) = jwt::service_account(value, random) {
+        let binds = own.unwrap_or_else(|| known::binds("GOOGLE_APPLICATION_CREDENTIALS"));
+        if !binds.iter().all(|b| b.dest.host == "*.googleapis.com") {
+            return Err(Error::Message(format!(
+                "gate.conf: {var} holds a Google service account, whose key goes to \
+                 https://*.googleapis.com. Remove its bind line"
+            )));
+        }
+        return Ok(Some((hidden, binds)));
+    }
+    let binds = own.unwrap_or_else(|| known::binds(var));
+    if binds.is_empty() || binds.iter().any(|b| b.dest.scheme != Scheme::Https) {
+        return Ok(None);
+    }
+    Ok(jwt::private_key(value, random).map(|h| (h, binds)))
 }
 
 /// Names of settings that say where and as whom to log in. They are not keys,
@@ -423,7 +464,7 @@ pub(super) const PREFIXES: &[(&str, usize)] = &[
 
 /// A random stand-in. Its length depends on the kind of key alone, so it says
 /// nothing about this one.
-fn stand_in(value: &str, random: &mut dyn FnMut(usize) -> String) -> String {
+pub(super) fn stand_in(value: &str, random: &mut dyn FnMut(usize) -> String) -> String {
     for (prefix, tail) in PREFIXES {
         if value.starts_with(prefix) {
             return format!("{prefix}{}", random((*tail).max(32)));
@@ -660,6 +701,46 @@ mod tests {
         // Bound elsewhere, so the whole of it is the key there.
         assert!(!p.env["MOVED"].contains("example.com"));
         assert!(p.env["SLACK_WEBHOOK_URL"].starts_with("https://hooks.slack.com/services/T0/B0/va"));
+    }
+
+    #[test]
+    fn a_key_that_signs_web_tokens_stays_here() {
+        let key = include_str!("ssh/testdata/rsa-pkcs1");
+        let account = serde_json::json!({
+            "type": "service_account", "private_key": key, "client_email": "a@p.example",
+            "token_uri": "https://oauth2.googleapis.com/token",
+        })
+        .to_string();
+        let pairs = [
+            ("ANY_NAME", account.as_str()),
+            ("GITHUB_APP_PRIVATE_KEY", key),
+            ("OWN_APP", key),
+            ("GOOGLE_CREDENTIALS", r#"{"type":"authorized_user"}"#),
+        ];
+        let conf = "bind = OWN_APP = https://ghe.corp.example";
+        let p = run(&pairs, conf, &[]);
+        assert!(p.notes.len() == 1 && p.ssh.is_empty(), "{:?}", p.notes);
+        assert!(p.notes[0].starts_with("GOOGLE_CREDENTIALS "));
+        let secret = key.lines().nth(3).unwrap();
+        let signs = |v: &&str| *v != "GOOGLE_CREDENTIALS";
+        for var in p.env.keys().map(String::as_str).filter(signs) {
+            let v = &p.env[var];
+            assert!(
+                v.contains("PRIVATE KEY-----") && !v.contains(secret),
+                "{var}"
+            );
+        }
+        for (var, host) in [
+            ("ANY_NAME", "oauth2.googleapis.com"),
+            ("GITHUB_APP_PRIVATE_KEY", "api.github.com"),
+            ("OWN_APP", "ghe.corp.example"),
+        ] {
+            let to = crate::gate::jwt::tests::at(host);
+            assert!(p.ring.unlock_var(&to, var).is_some(), "{var}");
+        }
+        let conf = GateConf::parse("bind = ANY_NAME = https://other.example").unwrap();
+        let mut random = crate::gate::serve::hex;
+        assert!(plan(&secrets(&pairs), &[], &[], &conf, &mut random).is_err());
     }
 
     #[test]

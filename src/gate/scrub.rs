@@ -217,12 +217,13 @@ impl Patterns {
         t
     }
 
-    /// These patterns and one more text to mask as it is written, whole or in
-    /// pieces. For what a login step makes out of a key.
-    pub fn with(self, text: &[u8]) -> Self {
-        let old = self.starts.windows(2).map(|w| &self.bytes[w[0]..w[1]]);
-        let new = text.windows(B64.min(text.len()).max(1));
-        Self::table(old.chain(new).map(<[_]>::to_vec).collect())
+    /// These patterns and the `other` ones.
+    pub fn and(self, other: &Self) -> Self {
+        let all = [&self, other].into_iter().flat_map(|p| {
+            let ends = p.starts.windows(2);
+            ends.map(|w| p.bytes[w[0]..w[1]].to_vec())
+        });
+        Self::table(all.collect())
     }
 
     /// Mask everything in a buffer that is complete (a header block, a frame).

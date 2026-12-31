@@ -62,6 +62,7 @@ pub enum Slot {
 }
 
 /// One key, its stand-in and where it may go.
+#[derive(Clone)]
 struct Entry {
     var: String,
     stand_in: Vec<u8>,
@@ -71,7 +72,7 @@ struct Entry {
 }
 
 /// Every key one gate session holds.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Keyring {
     entries: Vec<Entry>,
 }

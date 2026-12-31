@@ -29,8 +29,18 @@
 //!
 //! Not stopped here: an agent with the rights for it can set another password
 //! (`ALTER ROLE ... PASSWORD`). That uses the key and does not reveal it, and
-//! SQL can hide it from any filter. The stored form of the key (`pg_authid`,
-//! superusers only) is masked, since an md5 one is as good as the password.
+//! SQL can hide it from any filter.
+//!
+//! The server keeps a stored form of each password (`pg_authid`). A short password
+//! can be guessed from it, and an md5 one is as good as the password. So the gate
+//! asks the server, before the client gets to, whether this login can read it.
+//!
+//! - If so, the stored forms of all passwords the gate holds for PostgreSQL are
+//!   masked, however short the password. SQL can still get them past the mask, one
+//!   character per row or reversed, so the launch warns of such logins ([`warn`]).
+//! - If not, that of a short password is left alone. The session can compute what
+//!   is stored for a guess (`md5('guess' || 'role')`; the salt of a SCRAM one is
+//!   told to anyone who starts a login), and a mask would say when it is right.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -44,7 +54,7 @@ use ring::{digest, hmac, pbkdf2};
 use super::aws::rds;
 use super::net::{self, Proof, ReadHalf, WriteHalf};
 use super::plan::Local;
-use super::scrub::{b64, unb64, Patterns, Scrubber};
+use super::scrub::{self, b64, unb64, Patterns, Scrubber};
 use super::Shared;
 
 /// Longest wait for the next step of a login, on either side.
@@ -56,12 +66,26 @@ const SSL_REQUEST: u32 = 80_877_103;
 const GSS_REQUEST: u32 = 80_877_104;
 const CANCEL_REQUEST: u32 = 80_877_102;
 /// What RFC 7677 asks for. Fewer rounds make a weak password easy to guess.
+/// Asked only of a server that may be the wrong one: the right one has the stored
+/// form anyway, and chose the rounds itself.
 const ROUNDS: u32 = 4096;
 const MAX_ROUNDS: u32 = 5_000_000;
 
-/// Serve one binding on its loopback port until the process ends.
-pub fn serve(ctx: Shared, listener: TcpListener, local: Local) {
-    let door = Arc::new(Door::new(ctx, local));
+/// Sent ahead of the gate's own questions, in one transaction with them, so that
+/// no setting the client logged in with changes what they mean.
+const AS_LOGGED_IN: &str =
+    "SET LOCAL statement_timeout = 0; SET LOCAL search_path = pg_catalog; SET LOCAL SESSION AUTHORIZATION DEFAULT; ";
+/// Can this login read the stored passwords: at once, or in a roundabout way (as
+/// another role, from the server's files, or in a copy of the whole server)?
+const CAN_READ: &str = "SELECT has_any_column_privilege('pg_authid', 'SELECT'), \
+     has_any_column_privilege('pg_shadow', 'SELECT') OR EXISTS (SELECT FROM pg_roles \
+     WHERE rolreplication AND rolname = session_user OR (rolsuper OR rolname IN ('pg_read_all_data', 'pg_read_server_files', \
+     'pg_execute_server_program')) AND pg_has_role(session_user, oid, 'MEMBER'))";
+
+/// Serve one binding on its loopback port until the process ends. `all` are the
+/// PostgreSQL bindings of this launch.
+pub fn serve(ctx: Shared, listener: TcpListener, local: Local, all: Vec<Local>) {
+    let door = Arc::new(Door::new(ctx, local, all));
     loop {
         match listener.accept() {
             Ok((agent, _)) if !net::is_from(&agent, door.ctx.agent_uid) => {}
@@ -78,9 +102,40 @@ pub fn serve(ctx: Shared, listener: TcpListener, local: Local) {
     }
 }
 
+/// Log in once, to tell the operator if the agent could get at the password. Only
+/// a short one can be guessed, so for others the server is not asked. `None` also
+/// when the server cannot be reached.
+pub fn warn(ctx: Shared, local: Local) -> Option<String> {
+    let key = ctx
+        .ring
+        .unlock(&local.bind.dest, local.stand_in.as_bytes())?;
+    if key.len() >= SHORT || rds::is_for(&local.bind) {
+        return None;
+    }
+    let door = Door::new(ctx.clone(), local, Vec::new());
+    let session = door.log_in(&mut io::sink(), Params::new()).ok()?;
+    session.reads.then(|| {
+        let Local { var, bind, .. } = &door.local;
+        format!(
+            "{var} logs in to {} as {}, which can read stored passwords (a superuser, or close \
+             to one), and has fewer than {SHORT} characters. An agent can get the stored form \
+             out in pieces and guess the password from it. Give it a long random password, or \
+             bind an ordinary user",
+            bind.dest.host,
+            bind.user
+                .as_deref()
+                .unwrap_or("a user of the agent's choice"),
+        )
+    })
+}
+
+/// Passwords of fewer characters can be guessed from their stored form.
+pub const SHORT: usize = scrub::BYTES;
+
 struct Door {
     ctx: Shared,
     local: Local,
+    all: Vec<Local>,
     /// What to mask in everything the server says.
     patterns: Patterns,
     salt: [u8; 16],
@@ -90,6 +145,8 @@ struct Door {
     tied: Option<Vec<u8>>,
     /// The last login, kept because deriving it takes thousands of rounds.
     login: Mutex<Option<Arc<Login>>>,
+    /// The masks of the last session, and what they were made from.
+    masks: Mutex<Option<(Forms, Arc<Patterns>)>>,
     /// Cancel keys of the sessions now open.
     live: Mutex<HashSet<[u8; 8]>>,
 }
@@ -97,10 +154,26 @@ struct Door {
 /// What the key turns into for one role at one server.
 struct Login {
     id: Vec<u8>,
-    salted: [u8; 32],
-    /// The session's patterns, and the stored form of the key.
-    patterns: Patterns,
+    /// Of a SCRAM login.
+    salted: Option<[u8; 32]>,
+    key: Vec<u8>,
 }
+
+/// A session with the server that is ready for the client's first query.
+struct Session {
+    up: Upstream,
+    /// What the server said since the login. The client has yet to hear it.
+    hello: Vec<u8>,
+    cancel: Option<[u8; 8]>,
+    patterns: Arc<Patterns>,
+    /// Whether it can read stored passwords.
+    reads: bool,
+    /// What the server stores for the key, as far as the login told.
+    forms: Forms,
+}
+
+/// The server's answer to a question of the gate's: rows, or SQLSTATE.
+type Answer = Result<Vec<Vec<Vec<u8>>>, String>;
 
 /// Why there is no session. Neither kind ever holds a key.
 enum Fail {
@@ -141,6 +214,8 @@ enum Channel {
     Tied(Vec<u8>),
 }
 
+/// Stored passwords, in the pieces that would help to guess one.
+type Forms = Vec<Vec<u8>>;
 type Params = Vec<(Vec<u8>, Vec<u8>)>;
 
 enum Opening {
@@ -149,7 +224,7 @@ enum Opening {
 }
 
 impl Door {
-    fn new(ctx: Shared, local: Local) -> Self {
+    fn new(ctx: Shared, local: Local, all: Vec<Local>) -> Self {
         let salt = random::<16>();
         let mut tls = (*ctx.local_tls).clone();
         // What clients that start with TLS at once (version 17) insist on.
@@ -164,7 +239,9 @@ impl Door {
             salt,
             ctx,
             local,
+            all,
             login: Mutex::default(),
+            masks: Mutex::default(),
             live: Mutex::default(),
         }
     }
@@ -192,8 +269,8 @@ impl Door {
             );
             return refuse(agent, &error_response("28P01", &text, &hint));
         }
-        let (up, login) = match self.log_in(&mut agent, params) {
-            Ok(up) => up,
+        let session = match self.log_in(&mut agent.w, params) {
+            Ok(s) => s,
             Err(Fail::Server(body)) => return refuse(agent, &message(b'E', &body)),
             Err(Fail::Gate(code, text)) => {
                 return refuse(
@@ -202,8 +279,7 @@ impl Door {
                 )
             }
         };
-        let patterns = login.as_ref().map_or(&self.patterns, |l| &l.patterns);
-        self.relay(agent, up, patterns)
+        self.relay(agent, session)
     }
 
     /// Answer the client up to its startup packet, with TLS if it wants that.
@@ -367,17 +443,14 @@ impl Door {
         })
     }
 
-    /// Connect and log in with the key. Returns when the server has said yes.
-    fn log_in(
-        &self,
-        agent: &mut Agent,
-        params: Params,
-    ) -> Result<(Upstream, Option<Arc<Login>>), Fail> {
+    /// Connect and log in with the key. Returns when the server is ready.
+    fn log_in(&self, agent: &mut dyn Write, params: Params) -> Result<Session, Fail> {
         let own = get(&params, b"user").unwrap_or_default().to_vec();
         let role = match &self.local.bind.user {
             Some(u) => u.clone().into_bytes(),
             None => own,
         };
+        let physical = get(&params, b"replication").is_some_and(|v| v != b"database");
         let mut up = self.connect()?;
         up.w.write_all(&startup(&self.for_server(params, &role)))?;
         let mut login = None;
@@ -388,8 +461,7 @@ impl Door {
                     if login.is_none() && self.local.bind.option("require_auth").is_some() {
                         self.need("none", &up, false)?;
                     }
-                    agent.w.write_all(&auth(0, b""))?;
-                    return Ok((up, login));
+                    return self.settle(up, &role, login, physical);
                 }
                 (3, None) => {
                     self.need("password", &up, true)?;
@@ -426,7 +498,7 @@ impl Door {
     fn scram(
         &self,
         up: &mut Upstream,
-        agent: &mut Agent,
+        agent: &mut dyn Write,
         role: &[u8],
         offered: &[u8],
     ) -> Result<Arc<Login>, Fail> {
@@ -469,7 +541,7 @@ impl Door {
             return Err(Fail::Gate("28000", text));
         }
         let login = self.login("scram", role, &salt, rounds, &self.key(role)?);
-        let keys = Keys::new(&login.salted);
+        let keys = Keys::new(&login.salted.unwrap_or_default());
         let tied = b64(&[flag.as_bytes(), &binding].concat());
         let last = format!("c={},r={nonce}", String::from_utf8_lossy(&tied));
         let all = format!("{bare},{ask},{last}");
@@ -489,7 +561,7 @@ impl Door {
     }
 
     /// The next login request from the server: its code and data.
-    fn next_step(&self, up: &mut Upstream, agent: &mut Agent) -> Result<(u32, Vec<u8>), Fail> {
+    fn next_step(&self, up: &mut Upstream, agent: &mut dyn Write) -> Result<(u32, Vec<u8>), Fail> {
         loop {
             let (kind, mut body) = read_message(&mut up.r)?;
             match kind {
@@ -501,11 +573,179 @@ impl Door {
                 b'E' => return Err(Fail::Server(self.explain(body))),
                 b'N' => {
                     self.patterns.mask_all(&mut body);
-                    agent.w.write_all(&message(b'N', &body))?;
+                    agent.write_all(&message(b'N', &body))?;
                 }
                 _ => return Err(protocol("it sent an unexpected message during the login")),
             }
         }
+    }
+
+    /// The login is done. Wait until the server is ready, and find out what to
+    /// mask in this session before the client can ask for anything.
+    fn settle(
+        &self,
+        mut up: Upstream,
+        role: &[u8],
+        login: Option<Arc<Login>>,
+        physical: bool,
+    ) -> Result<Session, Fail> {
+        let mut said = Vec::new();
+        let mut cancel = None;
+        let mut superuser = false;
+        loop {
+            let (kind, body) = read_message(&mut up.r)?;
+            match kind {
+                b'E' => return Err(Fail::Server(self.explain(body))),
+                b'K' => cancel = body.as_slice().try_into().ok(),
+                b'S' if body.starts_with(b"is_superuser\0") => {
+                    superuser = body.ends_with(b"\0on\0");
+                }
+                _ => {}
+            }
+            said.push((kind, body));
+            if kind == b'Z' {
+                break;
+            }
+            if said.len() > 1000 {
+                return Err(protocol("it does not get ready"));
+            }
+        }
+        let (reads, stored) = self.stored(&mut up, physical || superuser)?;
+        let (long, forms) = self.forms(role, login);
+        let mut mask = stored;
+        if reads && mask.is_empty() {
+            mask = self.others();
+        }
+        if reads || long {
+            mask.extend(forms.iter().cloned());
+        }
+        let patterns = self.masks(mask);
+        let mut hello = auth(0, b"");
+        for (kind, mut body) in said {
+            if !matches!(kind, b'K' | b'Z') {
+                patterns.mask_all(&mut body);
+            }
+            hello.extend(message(kind, &body));
+        }
+        Ok(Session {
+            up,
+            hello,
+            cancel,
+            patterns,
+            reads,
+            forms,
+        })
+    }
+
+    /// Whether this session can read stored passwords, and if it can do so at once,
+    /// those of the roles the gate has a password for. `likely` is for servers that do not understand the
+    /// question: poolers' consoles, other databases that speak this protocol, and
+    /// connections that copy the whole server and take no SQL.
+    fn stored(&self, up: &mut Upstream, likely: bool) -> Result<(bool, Forms), Fail> {
+        // Not for the client to bring about: it would get other masks.
+        let silent = |code: &str| {
+            let text = format!("the server did not say what this user may read ({code})");
+            Fail::Gate("08006", text)
+        };
+        let row = match self.ask(up, CAN_READ)? {
+            Ok(rows) => rows.into_iter().next().unwrap_or_default(),
+            Err(code) if code.starts_with("42") || code == "0A000" || code == "08P01" => {
+                return Ok((likely, Vec::new()));
+            }
+            Err(code) => return Err(silent(&code)),
+        };
+        let yes = |i: usize| row.get(i).is_some_and(|v| v == b"t");
+        if !yes(0) {
+            return Ok((yes(1), Vec::new()));
+        }
+        let mut names = String::from("session_user::text");
+        for r in self.all.iter().filter_map(|l| l.bind.user.as_ref()) {
+            let hex: String = r.bytes().map(|b| format!("{b:02x}")).collect();
+            names += &format!(", convert_from(decode('{hex}', 'hex'), 'UTF8')");
+        }
+        let sql = format!(
+            "SELECT rolpassword FROM pg_authid WHERE rolpassword <> '' \
+             AND rolname::text IN ({names})"
+        );
+        let rows = match self.ask(up, &sql)? {
+            Ok(rows) => rows,
+            // Some hosting services withhold it even so.
+            Err(code) if code == "42501" => Vec::new(),
+            Err(code) => return Err(silent(&code)),
+        };
+        Ok((true, rows.iter().flatten().flat_map(|s| parts(s)).collect()))
+    }
+
+    /// Ask the server something on the gate's own behalf.
+    fn ask(&self, up: &mut Upstream, sql: &str) -> Result<Answer, Fail> {
+        let text = [AS_LOGGED_IN, sql, "\0"].concat();
+        up.w.write_all(&message(b'Q', text.as_bytes()))?;
+        let mut answer = Ok(Vec::new());
+        for _ in 0..1000 {
+            let (kind, body) = read_message(&mut up.r)?;
+            match (kind, &mut answer) {
+                (b'D', Ok(rows)) => rows.push(row(&body).ok_or_else(broken)?),
+                (b'E', _) => {
+                    let code = body.split(|&c| c == 0).find_map(|f| f.strip_prefix(b"C"));
+                    answer = Err(String::from_utf8_lossy(code.unwrap_or_default()).into_owned());
+                }
+                (b'Z', _) => return Ok(answer),
+                _ => {}
+            }
+        }
+        Err(protocol("it does not stop answering"))
+    }
+
+    /// What the server may have stored for the key, and whether the key is long
+    /// enough that this helps nobody to guess it.
+    fn forms(&self, role: &[u8], login: Option<Arc<Login>>) -> (bool, Forms) {
+        // Without a login step the server let us in unasked.
+        let (key, salted) = match &login {
+            Some(l) => (l.key.clone(), l.salted),
+            None => (self.key(role).unwrap_or_default().into_owned(), None),
+        };
+        if rds::is_for(&self.local.bind) {
+            return (true, vec![key]);
+        }
+        let mut forms = vec![md5_hex(&[&key, role])];
+        if let Some(salted) = salted {
+            let keys = Keys::new(&salted);
+            forms.extend([b64(&keys.stored), b64(&keys.server)]);
+        }
+        (key.len() >= SHORT, forms)
+    }
+
+    /// The same for the other logins that the gate has for this server.
+    fn others(&self) -> Forms {
+        let mut forms = Vec::new();
+        for l in &self.all {
+            if l.var != self.local.var && l.bind.dest == self.local.bind.dest {
+                let door = Door::new(self.ctx.clone(), l.clone(), Vec::new());
+                if let Ok(s) = door.log_in(&mut io::sink(), Params::new()) {
+                    forms.extend(s.forms);
+                }
+            }
+        }
+        forms
+    }
+
+    /// The masks for a session: the key and these.
+    fn masks(&self, mut forms: Forms) -> Arc<Patterns> {
+        if let Some((_, p)) = lock(&self.masks).as_ref().filter(|(f, _)| *f == forms) {
+            return p.clone();
+        }
+        let id = forms.clone();
+        // SQL can turn the text into the bytes it stands for.
+        let bytes = |f: &Vec<u8>| match f.len() {
+            32 => unhex(f),
+            44 => unb64(f),
+            _ => None,
+        };
+        forms.extend(forms.iter().filter_map(bytes).collect::<Vec<_>>());
+        let forms = Patterns::new(forms.iter().map(Vec::as_slice));
+        let new = Arc::new(self.patterns.clone().and(&forms));
+        *lock(&self.masks) = Some((id, new.clone()));
+        new
     }
 
     /// The server's refusal. Without a word on it, "password authentication
@@ -600,28 +840,10 @@ impl Door {
         if let Some(l) = lock(&self.login).as_ref().filter(|l| l.id == id) {
             return l.clone();
         }
-        let mut patterns = self.patterns.clone();
-        // A mask confirms a guess, so the stored form of a weak password is
-        // better left alone: any user can compute one, few can read it.
-        let strong = key.len() >= 16;
-        if strong {
-            patterns = patterns.with(&md5_hex(&[key, role]));
-        }
-        if rds::is_for(&self.local.bind) {
-            patterns = patterns.with(key);
-        }
-        let mut salted_key = [0; 32];
-        if how == "scram" {
-            salted_key = salted(key, salt, rounds);
-            let keys = Keys::new(&salted_key);
-            if strong {
-                patterns = patterns.with(&b64(&keys.stored)).with(&b64(&keys.server));
-            }
-        }
         let new = Arc::new(Login {
             id,
-            salted: salted_key,
-            patterns,
+            salted: (how == "scram").then(|| salted(key, salt, rounds)),
+            key: key.to_vec(),
         });
         *lock(&self.login) = Some(new.clone());
         new
@@ -647,9 +869,11 @@ impl Door {
     }
 
     /// Pass everything on until either side ends.
-    fn relay(&self, agent: Agent, up: Upstream, patterns: &Patterns) -> io::Result<()> {
+    fn relay(&self, agent: Agent, session: Session) -> io::Result<()> {
         let (mut from, mut to) = (agent.r, agent.w);
-        let Upstream { r, mut w, .. } = up;
+        let Upstream { r, mut w, .. } = session.up;
+        let _live = Live::new(self, session.cancel);
+        to.write_all(&session.hello)?;
         for s in [to.socket(), w.socket()] {
             s.set_read_timeout(None)?;
             s.set_write_timeout(None)?;
@@ -671,11 +895,7 @@ impl Door {
                 }
             }
         })?;
-        let mut live = Live {
-            door: self,
-            key: None,
-        };
-        if to_agent(r, &mut to, patterns, &mut live).is_err() {
+        if to_agent(r, &mut to, &session.patterns).is_err() {
             let _ = server.shutdown(Shutdown::Both);
         }
         to.close();
@@ -703,12 +923,10 @@ struct Live<'a> {
     key: Option<[u8; 8]>,
 }
 
-impl Live<'_> {
-    fn learn(&mut self, body: &[u8]) {
-        if let (None, Ok(key)) = (self.key, body.try_into()) {
-            self.key = Some(key);
-            lock(&self.door.live).insert(key);
-        }
+impl<'a> Live<'a> {
+    fn new(door: &'a Door, key: Option<[u8; 8]>) -> Self {
+        lock(&door.live).extend(key);
+        Self { door, key }
     }
 }
 
@@ -722,12 +940,7 @@ impl Drop for Live<'_> {
 
 /// Pass on what the server sends, with keys masked inside each message, never
 /// across the border of one: the framing must stay whole.
-fn to_agent(
-    mut from: ReadHalf,
-    agent: &mut WriteHalf,
-    patterns: &Patterns,
-    live: &mut Live,
-) -> io::Result<()> {
+fn to_agent(mut from: ReadHalf, agent: &mut WriteHalf, patterns: &Patterns) -> io::Result<()> {
     /// Longer messages are passed on in pieces, shorter ones are kept whole.
     const WHOLE: usize = 1 << 16;
     let mut buf = vec![0; 2 * WHOLE];
@@ -770,10 +983,8 @@ fn to_agent(
                 at = body;
                 long = Some((len - 4, Scrubber::whole(patterns)));
             } else if end <= have {
-                match kind {
-                    b'K' => live.learn(&buf[body..end]),
-                    b'Z' => {}
-                    _ => patterns.mask_all(&mut buf[body..end]),
+                if kind != b'Z' {
+                    patterns.mask_all(&mut buf[body..end]);
                 }
                 at = end;
             } else {
@@ -892,6 +1103,29 @@ fn read_message(r: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
     let mut body = vec![0; len - 4];
     r.read_exact(&mut body)?;
     Ok((head[0], body))
+}
+
+/// What there is to hide in a `rolpassword`: `md5...` or
+/// `SCRAM-SHA-256$rounds:salt$StoredKey:ServerKey`.
+fn parts(stored: &[u8]) -> Forms {
+    let keys = match stored.strip_prefix(b"md5") {
+        Some(hash) => hash,
+        None => stored.rsplit(|&c| c == b'$').next().unwrap_or(stored),
+    };
+    keys.split(|&c| c == b':').map(<[u8]>::to_vec).collect()
+}
+
+/// The fields of a row, NULL as nothing.
+fn row(mut body: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let (_, rest) = body.split_first_chunk::<2>()?;
+    body = rest;
+    let mut fields = Vec::new();
+    while let Some((len, rest)) = body.split_first_chunk::<4>() {
+        let len = usize::try_from(i32::from_be_bytes(*len)).unwrap_or(0);
+        fields.push(rest.get(..len)?.to_vec());
+        body = &rest[len..];
+    }
+    Some(fields)
 }
 
 fn password_message(agent: &mut ReadHalf) -> io::Result<Vec<u8>> {
@@ -1028,6 +1262,11 @@ fn random<const N: usize>() -> [u8; N] {
     b
 }
 
+fn unhex(s: &[u8]) -> Option<Vec<u8>> {
+    let two = |c: &[u8]| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok();
+    s.chunks(2).map(two).collect()
+}
+
 fn nonce() -> String {
     String::from_utf8_lossy(&b64(&random::<18>())).into_owned()
 }
@@ -1100,46 +1339,68 @@ mod tests {
         Md5,
         Clear,
         Iam,
+        /// Lets everyone in unasked.
+        Trust,
+    }
+
+    /// A fake server: how it has clients log in, and its answers to the gate.
+    #[derive(Clone)]
+    struct Fake {
+        how: How,
+        tls: Option<Arc<rustls::ServerConfig>>,
+        key: &'static str,
+        /// Whether the login can read `stored` at once, or could somehow; or an
+        /// SQLSTATE.
+        can: &'static str,
+        superuser: &'static str,
+        stored: Vec<String>,
     }
 
     /// A PostgreSQL server as far as these tests need one. Reports everything
     /// it is told, and answers a query with its own text.
     fn fake(how: How, tls: Option<Arc<rustls::ServerConfig>>) -> (u16, Receiver<Vec<u8>>) {
+        start(Fake {
+            how,
+            tls,
+            key: KEY,
+            can: "ff",
+            superuser: "off",
+            stored: vec![],
+        })
+    }
+
+    fn start(server: Fake) -> (u16, Receiver<Vec<u8>>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let (tell, told) = channel();
         std::thread::spawn(move || {
             for s in l.incoming() {
-                let (tell, tls) = (tell.clone(), tls.clone());
-                std::thread::spawn(move || talk(s.unwrap(), how, tls, &tell));
+                let (tell, server) = (tell.clone(), server.clone());
+                std::thread::spawn(move || talk(s.unwrap(), server, &tell));
             }
         });
         (port, told)
     }
 
-    fn talk(
-        mut s: TcpStream,
-        how: How,
-        tls: Option<Arc<rustls::ServerConfig>>,
-        tell: &Sender<Vec<u8>>,
-    ) -> Option<()> {
+    fn talk(mut s: TcpStream, server: Fake, tell: &Sender<Vec<u8>>) -> Option<()> {
         let mut first = [0; 8];
         s.read_exact(&mut first).ok()?;
         assert_eq!(first[4..], SSL_REQUEST.to_be_bytes());
-        match tls {
+        match server.tls.clone() {
             Some(c) => {
                 s.write_all(b"S").ok()?;
                 let c = rustls::ServerConnection::new(c).unwrap();
-                serve_one(rustls::StreamOwned::new(c, s), how, tell)
+                serve_one(rustls::StreamOwned::new(c, s), server, tell)
             }
             None => {
                 s.write_all(b"N").ok()?;
-                serve_one(s, how, tell)
+                serve_one(s, server, tell)
             }
         }
     }
 
-    fn serve_one(mut s: impl Read + Write, how: How, tell: &Sender<Vec<u8>>) -> Option<()> {
+    fn serve_one(mut s: impl Read + Write, server: Fake, tell: &Sender<Vec<u8>>) -> Option<()> {
+        let Fake { how, key, .. } = server;
         let mut len = [0; 4];
         s.read_exact(&mut len).ok()?;
         let mut start = vec![0; u32::from_be_bytes(len) as usize - 4];
@@ -1156,13 +1417,14 @@ mod tests {
         match how {
             How::Md5 => {
                 s.write_all(&auth(5, b"salt")).ok()?;
-                let want = md5_hex(&[&md5_hex(&[KEY.as_bytes(), b"app"]), b"salt"]);
+                let want = md5_hex(&[&md5_hex(&[key.as_bytes(), b"app"]), b"salt"]);
                 assert_eq!(hear(&mut s)?, [b"md5", &want[..], b"\0"].concat());
             }
             How::Clear => {
                 s.write_all(&auth(3, b"")).ok()?;
-                assert_eq!(hear(&mut s)?, format!("{KEY}\0").as_bytes());
+                assert_eq!(hear(&mut s)?, format!("{key}\0").as_bytes());
             }
+            How::Trust => {}
             How::Iam => {
                 s.write_all(&auth(3, b"")).ok()?;
                 let token = String::from_utf8(hear(&mut s)?).unwrap();
@@ -1171,7 +1433,7 @@ mod tests {
             }
             How::Scram(_) | How::Impostor => {
                 let rounds = if let How::Scram(n) = how { n } else { ROUNDS };
-                let keys = Keys::new(&salted(KEY.as_bytes(), b"salt", rounds));
+                let keys = Keys::new(&salted(key.as_bytes(), b"salt", rounds));
                 s.write_all(&auth(10, b"SCRAM-SHA-256\0\0")).ok()?;
                 let first = sasl_first(&hear(&mut s)?, None).unwrap();
                 let ask = format!("r={}more,s=c2FsdA==,i={rounds}", first.nonce);
@@ -1186,10 +1448,44 @@ mod tests {
             }
         }
         s.write_all(&auth(0, b"")).ok()?;
+        let status = format!("is_superuser\0{}\0", server.superuser);
+        s.write_all(&message(b'S', status.as_bytes())).ok()?;
         s.write_all(&message(b'K', b"pid!key!")).ok()?;
         s.write_all(&message(b'Z', b"I")).ok()?;
         loop {
             let (_, body) = read_message(&mut s).ok()?;
+            if body.starts_with(AS_LOGGED_IN.as_bytes()) {
+                let field = |f: &str| packet_of(f.as_bytes());
+                let mut rows = vec![];
+                if body.ends_with(&[CAN_READ.as_bytes(), b"\0"].concat()) {
+                    match server.can.split_at(1) {
+                        (a @ ("t" | "f"), b) => rows.push([field(a), field(b)].concat()),
+                        _ => {
+                            let e = format!("SERROR\0C{}\0MNo\0\0", server.can);
+                            s.write_all(&message(b'E', e.as_bytes())).ok()?;
+                        }
+                    }
+                } else {
+                    // The names of the other roles arrive as hex.
+                    let sql = String::from_utf8_lossy(&body);
+                    assert!(["'6f74686572'", "(session_user::text)"]
+                        .iter()
+                        .any(|x| sql.contains(x)));
+                    match server.stored.first().and_then(|x| x.strip_prefix("!")) {
+                        Some(code) => {
+                            let e = format!("SERROR\0C{code}\0MNo\0\0");
+                            s.write_all(&message(b'E', e.as_bytes())).ok()?;
+                        }
+                        None => rows.extend(server.stored.iter().map(|x| field(x))),
+                    }
+                }
+                for r in rows {
+                    let row = [&[0, 1 + (r.len() == 10) as u8], &r[..]].concat();
+                    s.write_all(&message(b'D', &row)).ok()?;
+                }
+                s.write_all(&message(b'Z', b"I")).ok()?;
+                continue;
+            }
             let body = match body.strip_prefix(b"long ") {
                 Some(b) => [&vec![b'a'; 99_990][..], b, &[b'z'; 100_000]].concat(),
                 None => body,
@@ -1198,18 +1494,33 @@ mod tests {
         }
     }
 
+    fn packet_of(field: &[u8]) -> Vec<u8> {
+        [&(field.len() as u32).to_be_bytes(), field].concat()
+    }
+
     /// The gate in front of a server on `port`. Returns its own port and the
     /// stand-in.
     fn gate(url: &str, port: u16, ca: &str, agent_uid: u32) -> (u16, String) {
-        let (ctx, local) = parts(url, port, ca, agent_uid);
+        open(setting(url, port, ca, agent_uid))
+    }
+
+    fn open((ctx, local): (Shared, Local)) -> (u16, String) {
         let stand_in = local.stand_in.clone();
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        std::thread::spawn(move || serve(ctx, l, local));
+        // Another binding for the same server, with the same password.
+        let mut other = local.clone();
+        other.var = "OTHER".into();
+        other.bind.user = Some("other".into());
+        std::thread::spawn(move || serve(ctx, l, local, vec![other]));
         (port, stand_in)
     }
 
-    fn parts(url: &str, port: u16, ca: &str, agent_uid: u32) -> (Shared, Local) {
+    fn setting(url: &str, port: u16, ca: &str, agent_uid: u32) -> (Shared, Local) {
+        setting_for(KEY, url, port, ca, agent_uid)
+    }
+
+    fn setting_for(key: &str, url: &str, port: u16, ca: &str, agent_uid: u32) -> (Shared, Local) {
         let conf = format!("resolve = db.internal = 127.0.0.1\n{ca}");
         let conf = conf::GateConf::parse(&conf).unwrap();
         let bind = conf::parse_bind(&url.replace("PORT", &port.to_string())).unwrap();
@@ -1225,7 +1536,7 @@ mod tests {
         ring.add(
             var,
             stand_in.clone().into_bytes(),
-            KEY.into(),
+            key.into(),
             vec![bind.dest.clone()],
             vec![core::Slot::Login],
         );
@@ -1280,6 +1591,7 @@ mod tests {
         let signed = unb64(&next(&mut s)?[6..]).unwrap();
         assert_eq!(signed, keys.server_signature(&all));
         assert_eq!(next(&mut s)?, [0; 4]);
+        assert!(next(&mut s)?.starts_with(b"is_superuser\0"));
         assert_eq!(next(&mut s)?, b"pid!key!");
         assert_eq!(next(&mut s)?, b"I");
         Ok(s)
@@ -1337,6 +1649,107 @@ mod tests {
     }
 
     /// A server that then says nothing must not hold a thread for good.
+    /// Whatever its length, the password must not be there to guess offline. And a
+    /// mask must not say which guess is right to someone who cannot read it.
+    #[test]
+    fn what_the_server_stores_for_a_short_password_is_masked_for_who_can_read_it() {
+        let weak = "tiger7";
+        let url = "postgres://app@db.internal:PORT/shop";
+        let scram = |password: &str, salt: &[u8]| {
+            let keys = Keys::new(&salted(password.as_bytes(), salt, 4096));
+            [keys.stored, keys.server].map(|k| String::from_utf8(b64(&k)).unwrap())
+        };
+        let text = |[a, b]: &[String; 2]| format!("SCRAM-SHA-256$4096:c2FsdA==${a}:{b}");
+        let own = scram(weak, b"salt");
+        let elsewhere = scram(weak, b"another salt");
+        let other = scram("lion8", b"salt");
+        let md5 = String::from_utf8(md5_hex(&[weak.as_bytes(), b"app"])).unwrap();
+        let others = String::from_utf8(md5_hex(&[weak.as_bytes(), b"other"])).unwrap();
+        let session = |how, can, superuser, stored: Vec<String>| {
+            let (port, told) = start(Fake {
+                how,
+                tls: None,
+                key: weak,
+                can,
+                superuser,
+                stored,
+            });
+            let (port, stand_in) = open(setting_for(weak, url, port, "", me()));
+            (client(port, &stand_in), told)
+        };
+        let shown =
+            |s: &mut TcpStream, text: &str| String::from_utf8(ask(s, text)).unwrap() == text;
+
+        let stored = vec![text(&elsewhere), text(&other), format!("md5{md5}")];
+        for how in [How::Scram(4096), How::Trust] {
+            let mut s = session(how, "tt", "on", stored.clone()).0.unwrap();
+            for keys in [&elsewhere, &other] {
+                let whole = String::from_utf8(ask(&mut s, &text(keys))).unwrap();
+                let stars = "*".repeat(44);
+                assert_eq!(
+                    whole,
+                    format!("SCRAM-SHA-256$4096:c2FsdA==${stars}:{stars}")
+                );
+                for k in keys {
+                    let raw = unb64(k.as_bytes()).unwrap();
+                    let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+                    assert_eq!(ask(&mut s, &hex), [b'*'; 64]);
+                    assert_eq!(ask(&mut s, &k[9..25]), [b'*'; 16]);
+                    let wrapped = b64(format!("ab{k}").as_bytes());
+                    assert!(ask(&mut s, std::str::from_utf8(&wrapped).unwrap())
+                        .windows(56)
+                        .any(|w| w == [b'*'; 56]));
+                }
+            }
+            assert_eq!(ask(&mut s, &md5), [b'*'; 32]);
+        }
+        // Not to be read at once, but by going through another role; or a server
+        // that does not know the question and says that this is a superuser.
+        for (can, superuser) in [("ft", "off"), ("42883", "on")] {
+            let mut s = session(How::Scram(4096), can, superuser, vec![]).0.unwrap();
+            for k in own.iter().chain([&md5, &others]) {
+                assert!(!shown(&mut s, k), "{can}");
+            }
+        }
+        // An ordinary user gets no answer to a guess.
+        for can in ["ff", "42883"] {
+            let mut s = session(How::Scram(4096), can, "off", vec![]).0.unwrap();
+            for k in own.iter().chain([&md5, &others]) {
+                assert!(shown(&mut s, k), "{can}");
+            }
+        }
+        // And cannot become one by keeping the server from answering.
+        // Nor does a superuser get to see more that way.
+        for (can, stored) in [("57014", vec![]), ("tt", vec!["!57014".to_string()])] {
+            let e = session(How::Scram(4096), can, "off", stored).0.unwrap_err();
+            assert!(e.contains("57014"), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_operator_hears_of_a_login_that_gives_its_password_away() {
+        for (key, can, want) in [
+            ("tiger7", "tt", true),
+            ("tiger7", "ft", true),
+            ("tiger7", "ff", false),
+            (KEY, "tt", false),
+        ] {
+            let (port, _told) = start(Fake {
+                how: How::Scram(4096),
+                tls: None,
+                key,
+                can,
+                superuser: "off",
+                stored: vec![],
+            });
+            let url = "postgres://app@db.internal:PORT/shop";
+            let (ctx, local) = setting_for(key, url, port, "", me());
+            let said = warn(ctx, local);
+            assert_eq!(said.is_some(), want, "{said:?}");
+            assert!(said.is_none_or(|s| s.starts_with("PGPASSWORD") && !s.contains(key)));
+        }
+    }
+
     #[test]
     fn a_login_has_a_time_limit_with_and_without_tls() {
         let tls = crate::gate::http::Ca::new()
@@ -1346,8 +1759,8 @@ mod tests {
         for tls in [None, Some(tls)] {
             let is_tls = tls.is_some();
             let (port, _told) = fake(How::Md5, tls);
-            let (ctx, local) = parts("postgres://app@db.internal:PORT/shop", port, "", me());
-            let Ok(up) = Door::new(ctx, local).connect() else {
+            let (ctx, local) = setting("postgres://app@db.internal:PORT/shop", port, "", me());
+            let Ok(up) = Door::new(ctx, local, vec![]).connect() else {
                 panic!("no connection")
             };
             assert_eq!(matches!(up.channel, Channel::Plain), !is_tls);
@@ -1432,6 +1845,8 @@ mod tests {
         let full = "postgres://app@db.internal:PORT/shop?sslmode=verify-full";
         for (how, extra) in [
             (How::Scram(4096), ""),
+            // The right server has the stored form, so its rounds hide nothing.
+            (How::Scram(1), ""),
             (How::Md5, ""),
             (How::Clear, "&require_auth=password"),
             (How::Iam, "&iam=eu-west-1"),
@@ -1505,7 +1920,7 @@ mod tests {
             let proof = b64(&keys.proof(&format!("n=,r=mine,{ask},{bare}")));
             s.write_all(&message(b'p', &[bare.as_bytes(), b",p=", &proof].concat()))
                 .unwrap();
-            for _ in 0..4 {
+            for _ in 0..5 {
                 assert_ne!(read_message(&mut s).unwrap().0, b'E');
             }
             s.write_all(&message(b'Q', b"select 1")).unwrap();

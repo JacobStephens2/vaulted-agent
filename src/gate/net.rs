@@ -652,6 +652,16 @@ fn keepalive(s: &TcpStream) {
     }
 }
 
+/// Give the large tables of old keys back to the system. Each of many threads
+/// would otherwise keep some for itself in glibc, which releases do not use.
+pub fn keep_little_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: only sets a limit.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+    }
+}
+
 /// Every connection takes two files, and the usual limit is low.
 pub fn allow_many_files() {
     let mut l = libc::rlimit {

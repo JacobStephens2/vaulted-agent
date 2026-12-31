@@ -31,7 +31,7 @@ use rustls::{NamedGroup, ServerConfig, ServerConnection};
 
 use super::conf::{is_loopback, normal_host, GateConf};
 use super::core::{Dest, Scheme};
-use super::scrub::Patterns;
+use super::jwt::Tokens;
 use super::{aws, net, Shared};
 use crate::error::{Error, Result};
 pub use request::authority;
@@ -148,7 +148,7 @@ fn random() -> u128 {
 struct Web {
     ctx: Shared,
     ca: Ca,
-    patterns: Patterns,
+    tokens: Tokens,
 }
 
 /// Hosts that clients should not ask the proxy for. Nothing on loopback needs
@@ -171,8 +171,9 @@ pub fn no_proxy(conf: &GateConf) -> String {
 /// Serve the web proxy until the process ends.
 pub fn serve(ctx: Shared, listener: TcpListener, ca: Ca) {
     net::allow_many_files();
+    net::keep_little_memory();
     let web = Arc::new(Web {
-        patterns: ctx.ring.web_scrubber(),
+        tokens: Tokens::new(&ctx.ring),
         ctx,
         ca,
     });
@@ -289,7 +290,7 @@ impl Web {
             host,
             port,
         };
-        if self.ctx.ring.guards(&to) || aws::handles(&self.ctx, &to) {
+        if self.tokens.live().ring.guards(&to) || aws::handles(&self.ctx, &to) {
             return self.intercept(s, &to, &early);
         }
         match self.ctx.net.tcp(&to.host, to.port) {

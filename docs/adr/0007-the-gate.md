@@ -45,6 +45,23 @@ the last step, towards the service it is bound to, and ends with the agent.
   than that alone: a query can repeat a word list, and the mask would show which
   word is the password, while a database does not repeat the password it was
   given.
+- **PostgreSQL's stored passwords are masked for logins that can read them.** A
+  short password can be guessed offline from its stored form (`pg_authid`), and an
+  md5 form is as good as the password. The stored form is long, but masking it
+  still answers a guess: SQL computes `md5('guess' || 'role')`, and the server tells
+  the salt of a SCRAM one to anyone who starts a login. So the gate asks the server
+  at each login whether this user can read stored passwords (superusers,
+  `pg_read_all_data`, replication, members of such roles). If so, there is nothing
+  to be won by guessing, and the stored forms of the session's passwords are masked
+  whatever their length. If not, the form of a short password is left alone.
+- **The other databases' stored passwords are masked by shape.** MySQL's and
+  MariaDB's forms (`*HEX`, `$A$005$`, `$5$` with 20 characters of salt, `P0:`),
+  also in hex, become `*` in every reply, whoever they belong to: a mask for the bound password alone would answer guesses. The
+  price is that an application's own table in one of these forms (the old
+  `PASSWORD()` function) reads as stars, and that a dump of the `mysql` schema
+  made through the gate cannot be restored. MariaDB's `ed25519` looks like any
+  token of 43 characters, so it is masked only on a connection that has asked
+  for stored passwords, and so is Redis' SHA-256.
 
 ## Invariants (additions to CONTEXT.md)
 
@@ -55,9 +72,11 @@ the last step, towards the service it is bound to, and ends with the agent.
    Harness, the Manifest, the `ca =` files) must be unwritable by the agent
    account. The gate checks this itself, each launch.
 3. The gate sends a key only to a host that TLS has verified, or over loopback to
-   a listener it knows not to be the agent's. Over a link that is not verified it
-   will at most prove knowledge of a password (Postgres SCRAM, 4096 rounds or
-   more, server signature checked), which does not hand it over.
+   a listener it knows not to be the agent's. Over any other link it will at most
+   prove knowledge of a password (Postgres SCRAM, server signature checked), which
+   does not hand it over. There it insists on 4096 rounds or more, because an
+   impostor could ask for one and guess quickly. The right server may ask for fewer:
+   it has the stored form already.
 4. An account that can become root or the gate account is refused as an agent.
 
 ## What this does not do
@@ -87,6 +106,34 @@ Of a key that is broken into pieces of fewer than 16 characters, these stay open
   of a live log. It cannot happen in a header, in a reply with a Content-Length,
   within one chunk or one message, or on a line that is nothing but the key: there
   the gate waits.
+
+**The account is the boundary, not the Harness.** Two sessions of one account can
+use each other's stand-ins and ssh socket: the system shows each process the
+environment of the others, and `/proc/net/unix` lists every socket. A random socket
+name, or a check that the caller descends from the agent, would look like a wall
+and not be one, and the second would break jobs that detach. With a stored
+Manager token this gives nothing new, as the account can start any Harness itself.
+With `auth_mode = prompt` it does: while a session runs, other processes of the
+account can use its keys, though not read them.
+
+**A PostgreSQL superuser can get at the stored form of its password.** The masks
+stop queries, dumps, `COPY`, logs and file reads that show it as text, hex or
+base64, but not SQL that computes on it: `reverse()`, `md5()`, one character per
+row, pieces of fewer than 16 characters, base64 broken into lines, a compressed
+base backup. A plain base backup also shows the SCRAM form of a password whose own
+login runs in clear or without a password. The same goes for every login that can read stored passwords. With a
+long random password and SCRAM the form is of no use. With a short password it can
+be guessed, and an md5 form logs in as it is. The launch asks the server and warns
+of such a login with fewer than 16 characters, if the server answers within two
+seconds. `va doctor` stays offline, so it can only point out bindings for the user
+`postgres`. Bind an ordinary user where you can.
+
+**So can a MySQL or MariaDB login that may read `mysql.user`**, with
+`REVERSE(authentication_string)`, `TO_BASE64()`, another character set or a
+comparison with a guess. MariaDB's `ed25519` also gets out if the login hides from the gate that it
+asks for it, or joins it to other text. The launch asks and warns here too, and
+`va doctor` points out bindings for the user `root`. Redis does not compute on its
+stored passwords.
 
 ## Rejected
 

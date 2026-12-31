@@ -12,6 +12,7 @@
 //! - `net`: the gate's own outgoing connections, always verified.
 //! - `http`, `aws`, `postgres`, `mysql`, `redis`, `ssh`: one per protocol.
 //! - `relay`: what the MySQL and Redis listeners share.
+//! - `stored`: the forms in which database servers keep passwords.
 //! - `url`: secrets inside web addresses.
 //! - `plan`: secrets in, keyring and child environment out.
 //! - `serve`: the process under the gate account.
@@ -26,6 +27,7 @@ mod conf;
 mod core;
 pub mod doctor;
 mod http;
+mod jwt;
 mod known;
 mod mysql;
 mod net;
@@ -39,6 +41,7 @@ mod scrub;
 pub mod serve;
 pub mod setup;
 mod ssh;
+mod stored;
 mod url;
 mod wrap;
 

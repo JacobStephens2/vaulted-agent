@@ -993,6 +993,17 @@ The same line without `path:` says that you have looked. An address with
 nothing secret-looking in it is given to the agent as it is, and the launch says
 so.
 
+**Private keys that sign web tokens.** The key file of a Google service account
+(its JSON in any variable, or the file's path in
+`GOOGLE_APPLICATION_CREDENTIALS`) and a GitHub App's key
+(`GITHUB_APP_PRIVATE_KEY`, or any variable with
+`bind = NAME = https://api.github.com`) stay with the gate too. The agent gets a
+private key of its own, in the same form. The gate signs again what a program
+signs with it, and the access token that Google or GitHub answers with becomes a
+stand-in as well. A key file named by its path must be readable by the gate's
+account only. Not possible: Google's ID tokens, and Google libraries that use
+gRPC, because the gate does not speak HTTP/2 (many have a REST option).
+
 `va doctor` lists each variable and where its key may go, Harness by Harness:
 the answer to "what can this agent reach?". For Manifests your account cannot
 read, `sudo vaulted-agent secrets which` gives the same. A key with no known
@@ -1046,9 +1057,17 @@ home.
 creating a token or reading stored variables, also through GraphQL.
 `allow_key_making = HOST` lets them through.
 
+**Database superusers.** A database login that can read stored passwords (a
+superuser, for one) can get the stored form of its own out with a little SQL, and a
+short password can be guessed from that. The launch warns of such logins. Bind an
+ordinary user, or use a long random password (in PostgreSQL with
+`scram-sha-256`).
+
 **What it does not do.** It stops theft, not misuse: while it runs, an agent can
 ask a service for anything its key allows. Every process of the agent's account
-can start a session for any Harness on the machine. A job that outlives its
+can start a session for any Harness on the machine, and can use the stand-ins and
+the ssh socket of any session that is running. So a Harness with fewer keys does
+not hold back an agent while another one runs under the same account. A job that outlives its
 agent (`nohup`) loses its keys when the agent ends. With `auth_mode = prompt`
 the token passes through a process of the agent's account, before the agent
 starts. A key exported in your shell's start-up files is outside all of this.

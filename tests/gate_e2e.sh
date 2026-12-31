@@ -24,6 +24,16 @@ KEY="sk-proj-E2Ekey$RANDOM$RANDOM$RANDOM"
 die() { printf 'FAILED: %s\n' "$*" >&2; exit 1; }
 ok() { printf 'ok: %s\n' "$*"; }
 [[ $(id -u) == 0 ]] || die "run as root"
+# With no network but loopback, so that nothing here can reach a real service.
+if [[ -z ${VA_E2E_ALONE:-} ]]; then
+  VA_E2E_ALONE=1 exec unshare -n "$0" "$@"
+fi
+python3 - <<'PY'
+import fcntl, socket, struct
+SIOCSIFFLAGS, UP_AND_RUNNING = 0x8914, 0x41
+fcntl.ioctl(socket.socket(), SIOCSIFFLAGS, struct.pack("16sH14x", b"lo", UP_AND_RUNNING))
+PY
+[[ -z $(ls /sys/class/net 2>/dev/null | grep -vx lo) || $(wc -l < /proc/net/route) -le 1 ]] || die "there is a network"
 for p in "$ETC" "$VA" "$RULE" "$LINK" "$PASS"; do
   [[ ! -e $p ]] || die "$p exists; this test needs a machine without vaulted-agent"
 done
@@ -34,7 +44,9 @@ done
 WORK=$(mktemp -d)
 chmod 755 "$WORK"
 made_group=
+google=
 cleanup() {
+  [[ -z $google ]] || kill "$google" 2>/dev/null || true
   for u in "$AGENT" "$GATE" "$CALLER"; do
     pkill -9 -u "$u" 2>/dev/null || true
   done
@@ -156,6 +168,107 @@ chmod 600 "$ETC/manifests/closed.env"
 [[ $(refused as "$AGENT" "$VA" doctor) == *"$GATE cannot read $ETC/manifests/closed.env"* ]] || die "doctor on unreadable refs"
 chmod 640 "$ETC/manifests/closed.env"
 ok "a closed refs file"
+
+# --- a Google service account, named by its key file ---------------------------
+openssl genrsa -out "$WORK/real.pem" 2048 2>/dev/null
+openssl rsa -in "$WORK/real.pem" -pubout -out "$WORK/real.pub" 2>/dev/null
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=e2e-ca \
+  -keyout "$WORK/ca.key" -out "$ETC/e2e-ca.pem" 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -subj /CN=google -keyout "$WORK/tls.key" -out "$WORK/tls.csr" 2>/dev/null
+openssl x509 -req -in "$WORK/tls.csr" -CA "$ETC/e2e-ca.pem" -CAkey "$WORK/ca.key" -CAcreateserial \
+  -days 2 -extfile <(echo 'subjectAltName=DNS:*.googleapis.com') -out "$WORK/tls.pem" 2>/dev/null
+chmod 600 "$WORK"/*.key "$WORK/real.pem"; chmod 644 "$ETC/e2e-ca.pem"
+cat > "$WORK/google.py" <<'PY'
+"""Google's token service and storage (serve), and a program with a key file (use)."""
+import base64, http.server, json, os, ssl, subprocess, sys, tempfile, urllib.parse, urllib.request
+
+ASK = "https://oauth2.googleapis.com/token"
+GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+work = os.path.dirname(os.path.realpath(__file__))
+
+def b64(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+def openssl(text, *args):
+    return subprocess.run(["openssl", "dgst", "-sha256", *args], input=text.encode(), capture_output=True)
+
+class Google(http.server.BaseHTTPRequestHandler):
+    token = "ya29.E2E" + os.urandom(20).hex()
+
+    def log_message(self, *args):
+        pass
+
+    def answer(self, status, body):
+        self.send_response(status)
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        text, signature = urllib.parse.parse_qs(body)["assertion"][0].rsplit(".", 1)
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(base64.urlsafe_b64decode(signature + "=="))
+            f.flush()
+            good = openssl(text, "-verify", work + "/real.pub", "-signature", f.name).returncode == 0
+        self.answer(200 if good else 400, {"access_token": self.token} if good else {"error": "invalid_grant"})
+
+    def do_GET(self):
+        sent = self.headers.get("Authorization", "")
+        self.answer(200 if sent == "Bearer " + self.token else 401, {"you": sent})
+
+def serve():
+    s = http.server.ThreadingHTTPServer(("127.0.0.2", 443), Google)
+    c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    c.load_cert_chain(work + "/tls.pem", work + "/tls.key")
+    s.socket = c.wrap_socket(s.socket, server_side=True)
+    s.serve_forever()
+
+def use():
+    path = os.environ["GOOGLE_APPLICATION_CREDENTIALS"]
+    account = json.load(open(path))
+    head, claims = {"alg": "RS256"}, {"iss": account["client_email"], "aud": ASK}
+    text = ".".join(b64(json.dumps(part).encode()) for part in (head, claims))
+    with tempfile.NamedTemporaryFile("w") as f:
+        f.write(account["private_key"])
+        f.flush()
+        jwt = text + "." + b64(openssl(text, "-sign", f.name).stdout)
+    form = urllib.parse.urlencode({"grant_type": GRANT, "assertion": jwt}).encode()
+    token = json.load(urllib.request.urlopen(ASK, form))["access_token"]
+    ask = urllib.request.Request("https://storage.googleapis.com/b", headers={"Authorization": "Bearer " + token})
+    answer = urllib.request.urlopen(ask)
+    print(path, token, answer.status, answer.read().decode(), open(path).read())
+
+{"serve": serve, "use": use}[sys.argv[1]]()
+PY
+python3 - "$WORK/real.pem" > "$ETC/google.json" <<'PY'
+import json, sys
+print(json.dumps({"type": "service_account", "client_email": "e2e@p.example",
+    "private_key": open(sys.argv[1]).read(), "token_uri": "https://oauth2.googleapis.com/token"}))
+PY
+printf 'GOOGLE_APPLICATION_CREDENTIALS=%s\n' "$ETC/google.json" > "$ETC/manifests/google.env"
+printf 'manifest = google.env\ncommand = python3\n' > "$ETC/harnesses.d/google.conf"
+chown "$GATE" "$ETC/google.json" "$ETC/manifests/google.env"
+chmod 600 "$ETC/google.json" "$ETC/manifests/google.env"; chmod 644 "$ETC/harnesses.d/google.conf"
+cp -p "$ETC/gate.conf" "$WORK/gate.conf"
+printf 'ca = %s for *\nresolve = %s = 127.0.0.2\nresolve = %s = 127.0.0.2\n' "$ETC/e2e-ca.pem" \
+  oauth2.googleapis.com storage.googleapis.com >> "$ETC/gate.conf"
+python3 "$WORK/google.py" serve & google=$!
+soon bash -c 'exec 3<>/dev/tcp/127.0.0.2/443' 2>/dev/null || die "the test's own service"
+out=$(as "$AGENT" "$VA" google "$WORK/google.py" use 2>&1) || die "a key file: $out"
+[[ $out == /tmp/va-gate-*/google.json\ va*\ 200\ *'"you": "Bearer ****'* ]] || die "a key file: $out"
+[[ $out != *ya29.E2E* && $out != *"$(sed -n 5p "$WORK/real.pem")"* ]] || die "a key reached the agent"
+refused as "$AGENT" cat "$ETC/google.json" >/dev/null
+chmod 644 "$ETC/google.json"
+[[ $(refused as "$AGENT" "$VA" google -c 1) == *"google.json, which is not closed"* ]] || die "an open key file"
+chmod 600 "$ETC/google.json"
+# gcloud prefers these to HTTPS_PROXY.
+printf 'manifest = keys.env\ncommand = bash\nkeep = CLOUDSDK_PROXY_PORT\n' > "$ETC/harnesses.d/google.conf"
+out=$(as "$AGENT" env CLOUDSDK_PROXY_PORT=1 "$VA" google -c 'echo $HTTPS_PROXY $CLOUDSDK_PROXY_ADDRESS:$CLOUDSDK_PROXY_PORT' 2>/dev/null)
+[[ $out == "http://${out#* } ${out#* }" ]] || die "gcloud would not use the gate: $out"
+kill "$google"; google=
+cp -p "$WORK/gate.conf" "$ETC/gate.conf"
+rm "$ETC/google.json" "$ETC/e2e-ca.pem" "$ETC/manifests/google.env" "$ETC/harnesses.d/google.conf"
+ok "a Google service account, named by its key file"
 
 # --- launches that must not happen -------------------------------------------
 refused "$VA" e2e -c true >/dev/null
