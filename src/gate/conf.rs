@@ -143,7 +143,7 @@ pub fn parse_bind(target: &str) -> std::result::Result<Bind, String> {
             Some(("query", q)) if !q.is_empty() => Slot::Query(q.to_string()),
             _ => return Err(format!("'{extra}' is not header:NAME or query:NAME")),
         };
-        if !matches!(bind.dest.scheme, Scheme::Https | Scheme::HttpLoopback) {
+        if bind.dest.scheme != Scheme::Https {
             return Err("header: and query: are for https:// only".into());
         }
         bind.slots.push(slot);
@@ -159,7 +159,8 @@ pub fn split_url(url: &str) -> std::result::Result<(Bind, Option<String>), Strin
         .ok_or_else(|| "expected scheme://host".to_string())?;
     let (scheme, port) = match scheme.to_ascii_lowercase().as_str() {
         "https" => (Scheme::Https, 443),
-        "http" => (Scheme::HttpLoopback, 80),
+        // On loopback too: any local program could be the one listening there.
+        "http" => return Err("http:// would send the key unencrypted; use https://".into()),
         "aws" => (Scheme::Aws, 443),
         "postgres" | "postgresql" => (Scheme::Postgres, 5432),
         "mysql" | "mariadb" => (Scheme::Mysql, 3306),
@@ -206,13 +207,8 @@ pub fn split_url(url: &str) -> std::result::Result<(Bind, Option<String>), Strin
     {
         return Err(format!("'{host}' is not a host this can bind to"));
     }
-    if scheme == Scheme::HttpLoopback && !is_loopback(&host) {
-        return Err(format!(
-            "http://{host} would send the key unencrypted; use https://"
-        ));
-    }
     let slots = match scheme {
-        Scheme::Https | Scheme::HttpLoopback => known::default_slots(),
+        Scheme::Https => known::default_slots(),
         _ => vec![Slot::Login],
     };
     Ok((
@@ -283,7 +279,8 @@ mod tests {
     #[test]
     fn unsafe_or_unknown_lines_are_refused_with_their_number() {
         for (line, want) in [
-            ("bind = K = http://api.example.com", "unencrypted"),
+            ("bind = K = http://api.example.com", "use https://"),
+            ("bind = K = http://localhost:8080", "use https://"),
             ("bind = K = https://*.com", "not a host"),
             ("bind = K = https://a*b.example.com", "not a host"),
             (

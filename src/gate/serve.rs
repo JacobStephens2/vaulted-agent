@@ -144,7 +144,8 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
         let ctx = ctx.clone();
         std::thread::spawn(move || http::serve(ctx, listener, ca));
     }
-    web_env(&mut p.env, port, &own, &bundle);
+    let direct = http::no_proxy(ctx.net.conf());
+    web_env(&mut p.env, port, &direct, &own, &bundle);
 
     let answer = serde_json::json!({ "env": p.env, "notes": p.notes, "known_hosts": known_hosts });
     let mut out = std::io::stdout().lock();
@@ -256,6 +257,7 @@ fn listen() -> Result<(TcpListener, u16)> {
 fn web_env(
     env: &mut std::collections::BTreeMap<String, String>,
     port: u16,
+    direct: &str,
     own: &Path,
     bundle: &Path,
 ) {
@@ -264,7 +266,7 @@ fn web_env(
         env.insert(k.into(), proxy.clone());
     }
     for k in ["NO_PROXY", "no_proxy"] {
-        env.insert(k.into(), "localhost,127.0.0.1,::1".into());
+        env.insert(k.into(), direct.into());
     }
     let bundle = bundle.display().to_string();
     for k in [
