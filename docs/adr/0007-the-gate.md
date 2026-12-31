@@ -80,9 +80,9 @@ the last step, towards the service it is bound to, and ends with the agent.
   also in hex, become `*` in every reply, whoever they belong to: a mask for the
   bound password alone would answer guesses. The price is that an application's
   own table in one of these forms (the old `PASSWORD()` function) reads as stars,
-  and that a dump of the `mysql` schema made through the gate cannot be restored. MariaDB's `ed25519` looks like any
-  token of 43 characters, so it is masked only on a connection that has asked
-  for stored passwords, and so is Redis' SHA-256.
+  and that a dump of the `mysql` schema made through the gate cannot be restored.
+  MariaDB's `ed25519` looks like any token of 43 characters, so it is masked only on
+  a connection that has asked for stored passwords, and so is Redis' SHA-256.
 
 - **Private keys that sign logins (Google service accounts, GitHub Apps).** The
   agent gets a private key of its own. The gate signs what that key signed again
@@ -210,22 +210,25 @@ A login with a long password and SCRAM still gets at the stored form, past the m
 two seconds for the servers, so if one takes longer, only its short passwords are
 reported. `va doctor` stays offline and sees only what a plainfile Manifest shows.
 
-**A MySQL or MariaDB login with a short password gets no connection if it could
-read `mysql.user`.** No mask holds against `REVERSE(authentication_string)`,
-`TO_BASE64()` or a comparison with a guess, so for a password of fewer than 16
-characters the gate asks the server at each login (`SHOW GRANTS`, roles included,
-and a query of the table) and refuses any answer it cannot read as harmless. The
-launch says the same in advance. `va doctor`, being offline, points out bindings
-for the user `root`. With 16 random characters or more the stored form is of no
-use, and the masks are a second layer.
+**Every MySQL and MariaDB password of fewer than 16 characters is refused**, at launch
+and when a client connects, before the server gets anything. SQL can reach the form in
+which the server stores it by paths the gate cannot see: a view on a view, an audit
+table copied from `mysql.user`, a routine with its owner's rights. On the way it can be
+turned around (`REVERSE()`, `TO_BASE64()`), past every mask, and a short password can
+then be guessed. The gate first looked at what each login may read, and an attacker
+came in through an ordinary one. The length it knows for sure. No form that the gate
+can log in with is of use as it is stored, so nothing else is asked. A password that
+is long but not random is not noticed. The way out is `open = NAME`. `va doctor` sees
+only the length of passwords in a plainfile Manifest.
 
-MariaDB shows every user its own hash in `SHOW GRANTS` and `SHOW CREATE USER`
-(MySQL writes `<secret>`). There the mask is enough: these statements cannot be a
-subquery, a cursor or the source of a table or variable, so SQL cannot go on with
-the hash. All a client can change is the character set, and the mask knows those.
-MariaDB's `ed25519` can still get out, but the gate cannot log in with it. The same
-holds for Redis: scripts and functions may not call `ACL` or `CONFIG` (checked
-with 6.2 and 7.0).
+With 16 random characters or more the stored form is of no use, and the masks are a
+second layer. MariaDB shows every user its own hash in `SHOW GRANTS`, in whatever
+character set the client asks for, and the masks know those. MariaDB's `ed25519` can
+still get out, but the gate cannot log in with it.
+
+**Short Redis passwords are not refused.** Redis shows one, or its SHA-256, in
+replies to `CONFIG` and `ACL` only. Those are masked, and scripts and functions may not
+call them (checked with 6.2 and 7.0).
 
 ## Rejected
 

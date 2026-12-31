@@ -363,6 +363,18 @@ pub fn refusal(var: &str, reader: &str, flaw: &str, better: &str) -> String {
     )
 }
 
+/// Why a database login is refused for its password alone, and the ways out. For
+/// the agent's client and for the operator at launch alike. MySQL clients cut a
+/// message at 512 bytes.
+pub fn weak(var: &str, flaw: &str, better: &str) -> String {
+    format!(
+        "refused, because the database password {var} {flaw}. An agent could work it out from \
+         the form the server stores, which SQL reaches in ways that the gate cannot see. Use \
+         {better}. If it is no secret (a local test database), add to \
+         /etc/vaulted-agent/gate.conf: open = {var} -- Then start the agent again"
+    )
+}
+
 /// Fill in what needed a port: the address of each database listener. Then
 /// apply aliases, which copy the finished value (never a key).
 pub fn finish(p: &mut Plan, ports: &[u16], aliases: &[(String, String)]) {

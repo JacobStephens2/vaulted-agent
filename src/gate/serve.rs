@@ -218,7 +218,7 @@ fn risky(ctx: &Shared, logins: &[plan::Local]) -> Vec<String> {
         std::thread::spawn(move || {
             let warning = match l.bind.dest.scheme {
                 Scheme::Postgres => postgres::warn(ctx, l, all),
-                Scheme::Mysql => mysql::warn(&ctx, &l),
+                Scheme::Mysql => mysql::short(&ctx, &l),
                 _ => None,
             };
             if let Some(w) = warning {

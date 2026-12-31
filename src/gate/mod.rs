@@ -12,7 +12,6 @@
 //! - `net`: the gate's own outgoing connections, always verified.
 //! - `http`, `aws`, `postgres`, `mysql`, `redis`, `ssh`: one per protocol.
 //! - `relay`: what the MySQL and Redis listeners share.
-//! - `grants`: may a MySQL login read stored passwords?
 //! - `stored`: the forms in which database servers keep passwords.
 //! - `url`: secrets inside web addresses.
 //! - `plan`: secrets in, keyring and child environment out.
@@ -27,7 +26,6 @@ pub mod client;
 mod conf;
 mod core;
 pub mod doctor;
-mod grants;
 mod http;
 mod jwt;
 mod known;

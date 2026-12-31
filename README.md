@@ -1073,9 +1073,9 @@ At GitHub, GitLab, Slack, Stripe and others whose keys begin in a known way (`gh
 **Database passwords must be long and random, or `open`.** Databases keep a form of
 each password from which a short one can be guessed, and SQL can reach that form by
 paths the gate cannot see: a view, a function, a grant made later. In PostgreSQL a
-form stored as md5 even logs in as it is. So for any PostgreSQL login an agent uses:
+form stored as md5 even logs in as it is. So for any database login an agent uses:
 
-- Give it a random password of 16 characters or more, with
+- Give it a random password of 16 characters or more, in PostgreSQL with
   `password_encryption = 'scram-sha-256'`.
 - Or, if the password is no secret, as with `postgres/postgres` on your own machine,
   add `open = PGPASSWORD` to `gate.conf`. The agent then gets it as it is and connects
@@ -1091,8 +1091,8 @@ A PostgreSQL **replication** connection (`pg_basebackup`, a replica, change data
 capture) is refused whatever the password, because it can copy the whole server.
 Run those without the gate.
 
-A MySQL or MariaDB login with a password of fewer than 16 characters is refused in
-the same way, unless `SHOW GRANTS` lists nothing that could lead to `mysql.user`.
+The gate refuses every MySQL or MariaDB password of fewer than 16 characters that it
+holds, whatever the login may read, and says so at launch.
 
 **What it does not do.** It stops theft, not misuse: while it runs, an agent can
 ask a service for anything its key allows. Every process of the agent's account

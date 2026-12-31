@@ -167,7 +167,7 @@ fn doctor_says_what_is_wrong_with_the_gate() {
     fs::write(
         s.config_dir.join("gate.conf"),
         "bind = A_PASSWORD = mysql://app@db.internal/app\n\
-         bind = B_PASSWORD = mysql://root@db.internal/app\n",
+         bind = B_PASSWORD = postgres://app@db.internal/app\n",
     )
     .unwrap();
     let o = s.vaulted_agent().arg("doctor").output().unwrap();
@@ -179,6 +179,11 @@ fn doctor_says_what_is_wrong_with_the_gate() {
         t.contains("OPENAI_API_KEY -> https://api.openai.com"),
         "{t}"
     );
-    assert!(t.contains("WARN: B_PASSWORD is a short password"), "{t}");
+    for var in ["A_PASSWORD", "B_PASSWORD"] {
+        assert!(
+            t.contains(&format!("WARN: {var} is a short password")),
+            "{t}"
+        );
+    }
     assert!(!t.contains(KEY));
 }

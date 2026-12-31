@@ -262,27 +262,22 @@ impl Gate {
     }
 }
 
-const READER: &str = "If this database user can read stored passwords (postgres and root can on \
-     most servers), agents could work out a password of fewer than 16 characters, so the gate \
-     refuses the login. PostgreSQL has ways to them that the gate cannot see: use a long random \
-     password there for any user. If the password is no secret: open = NAME in gate.conf";
+const READER: &str = "The gate refuses a database password of fewer than 16 characters, because \
+     agents could work it out from the form the server stores, which SQL reaches in ways that the \
+     gate cannot see. Use a long random password. If it is no secret: open = NAME in gate.conf";
 
-/// Is this a database password that agents might get at: a short one (`true`), or
-/// that of the usual superuser in a length that only the vault knows (`false`)?
+/// Is this a database password, and short (`true`) or of a length that only the
+/// vault knows (`false`)?
 fn short_login(conf: &GateConf, var: &str, value: Option<&str>) -> Option<bool> {
     let (binds, password) = match value.map(split_url) {
         Some(Ok((bind, Some(password)))) => (vec![bind], Some(password)),
         _ => (conf.binds_for(var), value.map(str::to_string)),
     };
     let short = password.map(|p| secret_part(p.as_bytes()).len() < SHORT);
-    let counts = |b: &Bind| {
-        let user = b.user.as_deref();
-        match b.dest.scheme {
-            Scheme::Postgres if b.option("iam").is_some() => false,
-            Scheme::Postgres => short == Some(true) || user == Some("postgres"),
-            Scheme::Mysql => user == Some("root"),
-            _ => false,
-        }
+    let counts = |b: &Bind| match b.dest.scheme {
+        Scheme::Postgres => b.option("iam").is_none(),
+        Scheme::Mysql => true,
+        _ => false,
     };
     match short {
         _ if !binds.iter().any(counts) => None,
@@ -335,7 +330,7 @@ mod tests {
     #[test]
     fn a_short_database_password_is_pointed_out() {
         let conf = GateConf::parse(
-            "bind = ROOT_PW = postgres://postgres@db/d\nbind = MY_PW = mysql://root@db/d\nbind = APP_PW = postgres://app@db/d",
+            "bind = ROOT_PW = postgres://postgres@db/d\nbind = MY_PW = mysql://app@db/d\nbind = WEB_PW = https://db\nbind = APP_PW = postgres://app@db/d",
         )
         .unwrap();
         let long = "k".repeat(SHORT);
@@ -346,7 +341,9 @@ mod tests {
             ("ROOT_PW", Some(&*long), None),
             ("MY_PW", None, Some(false)),
             ("MY_PW", Some("tiger7"), Some(true)),
-            ("APP_PW", None, None),
+            ("MY_PW", Some(&*long), None),
+            ("WEB_PW", Some("tiger7"), None),
+            ("APP_PW", None, Some(false)),
             ("APP_PW", Some("tiger7"), Some(true)),
             ("APP_PW", Some(&*long), None),
             ("DATABASE_URL", None, None),
