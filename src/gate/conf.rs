@@ -199,7 +199,7 @@ pub fn is_loopback(host: &str) -> bool {
     host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// `scheme://[user@]host[:port][/path][?query] [header:NAME] [query:NAME]`
+/// `scheme://[user@]host[:port][/path][?query] [header:NAME] [query:NAME] [path:/TEXT]`
 pub fn parse_bind(target: &str) -> std::result::Result<Bind, String> {
     let mut parts = target.split_whitespace();
     let url = parts.next().unwrap_or_default();
@@ -212,10 +212,15 @@ pub fn parse_bind(target: &str) -> std::result::Result<Bind, String> {
         let slot = match extra.split_once(':') {
             Some(("header", h)) if !h.is_empty() => Slot::Header(h.to_ascii_lowercase()),
             Some(("query", q)) if !q.is_empty() => Slot::Query(q.to_string()),
-            _ => return Err(format!("'{extra}' is not header:NAME or query:NAME")),
+            Some(("path", p)) if p.starts_with('/') => Slot::Path(p.to_string()),
+            _ => {
+                return Err(format!(
+                    "'{extra}' is not header:NAME, query:NAME or path:/TEXT-BEFORE-THE-KEY"
+                ))
+            }
         };
         if bind.dest.scheme != Scheme::Https {
-            return Err("header: and query: are for https:// only".into());
+            return Err("header:, query: and path: are for https:// only".into());
         }
         bind.slots.push(slot);
     }

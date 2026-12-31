@@ -227,7 +227,7 @@ impl Gate {
         if !unknown.is_empty() {
             println!(
                 "  WARN: no known service for {}. Such a key works nowhere, unless it is a URL \
-                 that carries its own password. Say where it belongs in gate.conf \
+                 that carries its own secret. Say where it belongs in gate.conf \
                  (bind = NAME = https://host)",
                 unknown.join(", ")
             );

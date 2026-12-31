@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use super::aws;
 use super::conf::{split_url, Bind, GateConf};
 use super::core::{Keyring, Scheme, Slot};
+use super::url;
 use crate::error::{Error, Result};
 use crate::secret::SecretValue;
 
@@ -41,6 +42,7 @@ pub fn plan(
 ) -> Result<Plan> {
     let mut p = Plan::default();
     let mut unbound = Vec::new();
+    let mut plain_urls = Vec::new();
     let mut names: Vec<_> = secrets.keys().collect();
     names.sort();
     for var in names {
@@ -54,54 +56,45 @@ pub fn plan(
             p.env.insert(var.clone(), value.to_string());
             continue;
         }
+        let own_bind = conf.binds.get(var);
+        if let Some(safe) = url::hide(value, &mut |key| stand_in(key, random)) {
+            // A line in `gate.conf` for another host means something else by it.
+            let agrees = |f: &url::Found| {
+                own_bind.is_none_or(|bs| bs.iter().any(|b| b.dest.covers(&f.dests[0])))
+            };
+            // And whoever binds it says that there is a secret in it.
+            let overlooked = safe.found.is_empty() && own_bind.is_some();
+            if safe.found.iter().all(agrees) && !overlooked {
+                if safe.found.is_empty() {
+                    plain_urls.push(var.clone());
+                }
+                for f in safe.found {
+                    let (stand_in, key) = (f.stand_in.into_bytes(), f.key.into_bytes());
+                    p.ring.add(var, stand_in, key, f.dests, f.slots);
+                }
+                p.env.insert(var.clone(), safe.text);
+                continue;
+            }
+        }
         let stand_in = stand_in(value, random);
         // A URL that carries its own password says where it belongs.
         if let Some((scheme, _)) = value.split_once("://") {
             if let Ok((bind, Some(password))) = split_url(value) {
-                match bind.dest.scheme {
-                    Scheme::Postgres | Scheme::Mysql | Scheme::Redis => {
-                        p.ring.add(
-                            var,
-                            stand_in.clone().into_bytes(),
-                            password.into_bytes(),
-                            vec![bind.dest.clone()],
-                            vec![Slot::Login],
-                        );
-                        p.locals.push(Local {
-                            var: var.clone(),
-                            bind,
-                            stand_in,
-                            was_url: Some(scheme.to_string()),
-                        });
-                        continue;
-                    }
-                    Scheme::Https => {
-                        let user = bind.user.clone().unwrap_or_default();
-                        p.env.insert(
-                            var.clone(),
-                            value.replacen(
-                                // Up to the last `@`, as `split_url` reads it:
-                                // a password may have one of its own.
-                                value
-                                    .split_once("://")
-                                    .and_then(|(_, r)| r.split(['/', '?']).next())
-                                    .and_then(|authority| authority.rsplit_once('@'))
-                                    .map(|(a, _)| a)
-                                    .unwrap_or_default(),
-                                &format!("{user}:{stand_in}"),
-                                1,
-                            ),
-                        );
-                        p.ring.add(
-                            var,
-                            stand_in.into_bytes(),
-                            password.into_bytes(),
-                            vec![bind.dest],
-                            bind.slots,
-                        );
-                        continue;
-                    }
-                    _ => {}
+                if let Scheme::Postgres | Scheme::Mysql | Scheme::Redis = bind.dest.scheme {
+                    p.ring.add(
+                        var,
+                        stand_in.clone().into_bytes(),
+                        password.into_bytes(),
+                        vec![bind.dest.clone()],
+                        vec![Slot::Login],
+                    );
+                    p.locals.push(Local {
+                        var: var.clone(),
+                        bind,
+                        stand_in,
+                        was_url: Some(scheme.to_string()),
+                    });
+                    continue;
                 }
             }
         }
@@ -165,6 +158,13 @@ pub fn plan(
             }
         }
         p.env.insert(var.clone(), stand_in);
+    }
+    if !plain_urls.is_empty() {
+        p.notes.push(format!(
+            "{}: a web address in which nothing looks like a secret, so the agent gets it as it is. \
+             If that is right, list it under open = in gate.conf.",
+            plain_urls.join(", ")
+        ));
     }
     if !unbound.is_empty() {
         p.notes.push(format!(
@@ -403,15 +403,30 @@ pub(super) const PREFIXES: &[(&str, usize)] = &[
     ("AKIA", 16),
 ];
 
-/// A random stand-in. Its length depends on the public prefix alone, so it says
-/// nothing about the key.
+/// A random stand-in. Its length depends on the kind of key alone, so it says
+/// nothing about this one.
 fn stand_in(value: &str, random: &mut dyn FnMut(usize) -> String) -> String {
     for (prefix, tail) in PREFIXES {
         if value.starts_with(prefix) {
             return format!("{prefix}{}", random((*tail).max(32)));
         }
     }
+    // Programs check that a Discord webhook ends in 68 characters, and that a
+    // Telegram token begins with the number of its bot, which is public.
+    if value.len() == 68 && value.bytes().all(is_word) {
+        return random(68);
+    }
+    if let Some((bot, rest)) = value.split_once(':') {
+        let number = (6..=12).contains(&bot.len()) && bot.bytes().all(|b| b.is_ascii_digit());
+        if number && rest.len() == 35 && rest.bytes().all(is_word) {
+            return format!("{bot}:{}", random(35));
+        }
+    }
     format!("va{}", random(40))
+}
+
+fn is_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
 }
 
 #[cfg(test)]
@@ -561,6 +576,57 @@ mod tests {
             pair("verify-full", "")
         );
         assert_eq!(local_query(Scheme::Postgres, "x=1"), "?x=1");
+    }
+
+    #[test]
+    fn a_web_address_keeps_its_form_and_loses_its_secret() {
+        let secret = "R3alR3alR3alR3alR3alR3al";
+        let discord = "R3al".repeat(17);
+        let p = run(
+            &[
+                ("API_URL", "https://api.example.com/v1"),
+                ("BOT_TOKEN", &format!("123456789:{}", "R3al-".repeat(7))),
+                (
+                    "DISCORD_WEBHOOK_URL",
+                    &format!("https://discord.com/api/webhooks/42/{discord}"),
+                ),
+                ("ODD", "https://odd.example.com/letmein"),
+                ("MOVED", &format!("https://old.example.com/in/{secret}")),
+                (
+                    "SLACK_WEBHOOK_URL",
+                    &format!("https://hooks.slack.com/services/T0/B0/{secret}"),
+                ),
+            ],
+            "bind = MOVED = https://new.example.com\nbind = ODD = https://odd.example.com",
+            &[],
+        );
+        for v in p.env.values() {
+            assert!(!v.contains("R3al"), "{v}");
+        }
+        assert_eq!(p.env["API_URL"], "https://api.example.com/v1");
+        assert!(p.notes[0].starts_with("API_URL: "), "{:?}", p.notes);
+        let (id, token) = p.env["BOT_TOKEN"].split_once(':').unwrap();
+        assert_eq!((id, token.len()), ("123456789", 35));
+        let to = |host: &str| crate::gate::core::Dest {
+            scheme: Scheme::Https,
+            host: host.into(),
+            port: 443,
+        };
+        let (place, token) = p.env["DISCORD_WEBHOOK_URL"]
+            .strip_prefix("https://discord.com")
+            .unwrap()
+            .split_at("/api/webhooks/42/".len());
+        assert_eq!(token.len(), 68);
+        let fill = |host: &str| {
+            let slot = Slot::Path(place.into());
+            p.ring.fill(&to(host), &slot, token.as_bytes())
+        };
+        assert_eq!(fill("discord.com"), discord.as_bytes());
+        assert_eq!(fill("evil.example"), token.as_bytes());
+        assert!(p.env["ODD"].starts_with("va"));
+        // Bound elsewhere, so the whole of it is the key there.
+        assert!(!p.env["MOVED"].contains("example.com"));
+        assert!(p.env["SLACK_WEBHOOK_URL"].starts_with("https://hooks.slack.com/services/T0/B0/va"));
     }
 
     #[test]

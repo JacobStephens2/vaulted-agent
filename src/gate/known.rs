@@ -142,6 +142,8 @@ const TABLE: &[(&[&str], &[&str])] = &[
      &["https://api.stripe.com", "https://files.stripe.com", "https://mcp.stripe.com"]),
     (&["SLACK_BOT_TOKEN", "SLACK_TOKEN", "SLACK_USER_TOKEN", "SLACK_APP_TOKEN", "SLACK_API_TOKEN"],
      &["https://slack.com", "https://files.slack.com"]),
+    (&["TELEGRAM_BOT_TOKEN", "TELEGRAM_TOKEN", "TELEGRAM_API_TOKEN"],
+     &["https://api.telegram.org path:/bot path:/file/bot"]),
     (&["DISCORD_TOKEN", "DISCORD_BOT_TOKEN"], &["https://discord.com"]),
     (&["SENDGRID_API_KEY"], &["https://api.sendgrid.com", "https://api.eu.sendgrid.com"]),
     (&["RESEND_API_KEY"], &["https://api.resend.com"]),
@@ -205,7 +207,8 @@ pub fn binds(var: &str) -> Vec<Bind> {
 /// agent made itself: `(host, method, path)`. AWS has its own list in `aws`.
 ///
 /// Host `*` is any bound host: those paths are unmistakable, and the software
-/// is often self-hosted. Method `W` is everything but reads and `DELETE`. In a path,
+/// is often self-hosted. Method `W` is everything but reads and `DELETE`, `R` is
+/// reads: writing a secret is no way to learn one. In a path,
 /// `*` is one segment and a last `**` is anything or nothing below. Lower case.
 #[rustfmt::skip]
 const KEY_MAKING: &[(&str, &str, &str)] = &[
@@ -299,7 +302,30 @@ const KEY_MAKING: &[(&str, &str, &str)] = &[
     ("api.digitalocean.com", "*", "/v2/registry/docker-credentials"),
     ("api.heroku.com", "W", "/oauth/**"),
     ("api.heroku.com", "*", "/apps/*/config-vars"),
+    // Vercel, Netlify and Render from memory of their documentation.
     ("api.vercel.com", "W", "/*/user/tokens/**"),
+    ("api.vercel.com", "R", "/*/projects/*/env/**"),
+    ("api.vercel.com", "R", "/*/env/**"),
+    ("api.vercel.com", "W", "/*/projects/*/token"),
+    ("api.vercel.com", "W", "/*/projects/*/protection-bypass"),
+    ("api.vercel.com", "R", "/*/edge-config/*/tokens"),
+    ("api.vercel.com", "R", "/*/edge-config/*/token/**"),
+    ("api.vercel.com", "W", "/*/edge-config/*/token"),
+    ("api.vercel.com", "R", "/*/storage/stores/*/secrets"),
+    ("api.vercel.com", "W", "/*/webhooks"),
+    ("api.netlify.com", "R", "/api/v1/accounts/*/env/**"),
+    ("api.netlify.com", "R", "/api/v1/sites/*/env/**"),
+    ("api.netlify.com", "*", "/api/v1/sites/*/build_hooks/**"),
+    ("api.netlify.com", "W", "/api/v1/oauth/**"),
+    ("api.render.com", "R", "/v1/services/*/env-vars/**"),
+    ("api.render.com", "R", "/v1/services/*/secret-files/**"),
+    ("api.render.com", "R", "/v1/env-groups/*/**"),
+    ("api.render.com", "R", "/v1/postgres/*/connection-info"),
+    ("api.render.com", "*", "/v1/postgres/*/credentials/**"),
+    ("api.render.com", "R", "/v1/redis/*/connection-info"),
+    ("api.render.com", "R", "/v1/key-value/*/connection-info"),
+    ("api.render.com", "R", "/v1/webhooks/**"),
+    ("api.render.com", "W", "/v1/webhooks"),
     ("api.supabase.com", "*", "/v1/projects/*/api-keys/**"),
     ("api.supabase.com", "*", "/v1/projects/*/secrets"),
     ("console.neon.tech", "W", "/api/v2/api_keys"),
@@ -314,6 +340,14 @@ const KEY_MAKING: &[(&str, &str, &str)] = &[
     ("*.stripe.com", "*", "/v2/iam/api_keys/**"),
     ("*.stripe.com", "*", "/v2/core/api_keys/**"),
     ("*.stripe.com", "*", "/v1/apps/secrets/find"),
+    // A webhook is shown with its token, which works without any login.
+    ("discord.com", "R", "/api/*/channels/*/webhooks"),
+    ("discord.com", "R", "/api/*/guilds/*/webhooks"),
+    ("discord.com", "R", "/api/*/webhooks/*"),
+    ("discord.com", "W", "/api/*/webhooks/*"),
+    ("discord.com", "W", "/api/*/channels/*/webhooks"),
+    ("discord.com", "*", "/api/channels/*/webhooks"),
+    ("discord.com", "R", "/api/guilds/*/webhooks"),
     ("slack.com", "*", "/api/oauth.v2.access"),
     ("slack.com", "*", "/api/oauth.v2.exchange"),
     ("slack.com", "*", "/api/oauth.access"),
@@ -338,20 +372,64 @@ const KEY_MAKING: &[(&str, &str, &str)] = &[
     ("*", "*", "/api/v2/current_user/application_keys/**"),
 ];
 
+/// Where services take GraphQL, by the same rules as above. A call there is
+/// checked by the fields it asks for, not by its path.
+const GRAPHQL: &[(&str, &str)] = &[
+    ("api.github.com", "/graphql"),
+    ("api.linear.app", "/graphql"),
+    ("backboard.railway.com", "/graphql/**"),
+    ("backboard.railway.app", "/graphql/**"),
+    ("api.fly.io", "/graphql"),
+    ("graphql.buildkite.com", "/**"),
+    (".myshopify.com", "/admin/api/*/graphql"),
+    // GitLab, and GitHub on a company's own server.
+    ("*", "/api/graphql"),
+];
+
+/// Fields that hold credentials although their names do not say so: lower case,
+/// without `_`. From memory of each service's schema.
+#[rustfmt::skip]
+pub const GRAPHQL_KEYS: &[(&str, &[&str])] = &[
+    ("*", &["civariables", "inheritedcivariables", "cijobtokens"]),
+    ("backboard.railway.com", RAILWAY_KEYS),
+    ("backboard.railway.app", RAILWAY_KEYS),
+    ("api.fly.io", &["attachpostgrescluster", "environmentvariablevalue", "publicurl", "privateurl",
+      "issuesshcertificate", "issuecertificate", "establishsshkey", "addwireguardpeer"]),
+];
+
+const RAILWAY_KEYS: &[&str] = &[
+    "variables",
+    "variablesforservicedeployment",
+    "renderedvariables",
+    "config",
+    "serializedconfig",
+    "registrycredentials",
+];
+
+/// Is this the GraphQL address of a service?
+pub fn graphql(host: &str, target: &str) -> bool {
+    let paths = readings(target);
+    GRAPHQL.iter().any(|(h, p)| {
+        let host_ok = *h == "*" || *h == host || h.starts_with('.') && host.ends_with(h);
+        host_ok && paths.iter().any(|path| matches(p, path))
+    })
+}
+
 /// Does this request make or reveal a key? `method` is what the service will
 /// act on, so callers also ask for any `X-HTTP-Method-Override`.
 pub fn makes_a_key(host: &str, method: &str, target: &str) -> bool {
-    let write = !matches!(
-        method.to_ascii_uppercase().as_str(),
-        "GET" | "HEAD" | "OPTIONS" | "DELETE"
-    );
+    let kind = match method.to_ascii_uppercase().as_str() {
+        "GET" | "HEAD" => "R",
+        "OPTIONS" | "DELETE" => "",
+        _ => "W",
+    };
     let paths = readings(target);
     KEY_MAKING.iter().any(|(h, m, p)| {
         let host_ok = match h.strip_prefix('*') {
             Some(suffix) => host.ends_with(suffix),
             None => *h == host,
         };
-        host_ok && (write || *m == "*") && paths.iter().any(|path| matches(p, path))
+        host_ok && (*m == "*" || *m == kind) && paths.iter().any(|path| matches(p, path))
     })
 }
 
@@ -449,8 +527,11 @@ mod tests {
                 assert!(seen.insert(v), "{v} is listed twice");
             }
         }
+        for (_, names) in GRAPHQL_KEYS {
+            assert!(names.iter().all(|n| *n == n.to_ascii_lowercase()));
+        }
         for (_, m, p) in KEY_MAKING {
-            assert!(matches!(*m, "W" | "*") && p.starts_with('/'));
+            assert!(matches!(*m, "W" | "R" | "*") && p.starts_with('/'));
             assert_eq!(*p, p.to_ascii_lowercase());
         }
     }
@@ -522,6 +603,12 @@ mod tests {
             ),
             ("registry.npmjs.org", "PUT", "/-/user/org.couchdb.user:me"),
             ("api.stripe.com", "POST", "/v1/ephemeral_keys"),
+            ("api.vercel.com", "GET", "/v3/env/pull/prj_1/preview"),
+            ("api.vercel.com", "GET", "/v9/projects/p/env?decrypt=true"),
+            ("api.netlify.com", "GET", "/api/v1/accounts/a/env/KEY"),
+            ("api.render.com", "GET", "/v1/services/srv-1/env-vars"),
+            ("api.render.com", "GET", "/v1/env-groups/evg-1"),
+            ("discord.com", "GET", "/api/v10/channels/1/webhooks"),
             ("api.twilio.com", "GET", "/2010-04-01/Accounts.json"),
             ("api.twilio.com", "GET", "/2010-04-01/Accounts/AC1.json"),
         ] {
@@ -544,6 +631,13 @@ mod tests {
             ("gitlab.com", "GET", "/api/v4/projects/7/access_tokens"),
             ("registry.npmjs.org", "PUT", "/my-package"),
             ("slack.com", "POST", "/api/chat.postMessage"),
+            ("api.vercel.com", "POST", "/v10/projects/p/env"),
+            ("api.vercel.com", "DELETE", "/v9/projects/p/env/e"),
+            ("api.vercel.com", "GET", "/v9/projects"),
+            ("api.render.com", "PUT", "/v1/services/srv-1/env-vars/KEY"),
+            ("api.render.com", "GET", "/v1/env-groups"),
+            ("discord.com", "POST", "/api/v10/webhooks/1/token"),
+            ("discord.com", "POST", "/api/webhooks/1/token"),
             (
                 "api.twilio.com",
                 "POST",

@@ -965,8 +965,19 @@ Name the rest in `/etc/vaulted-agent/gate.conf`:
 ```ini
 bind = CORP_API_KEY = https://api.example.com
 bind = DB_PASSWORD = postgres://app@db.internal:5432/app?sslmode=verify-full
+bind = CHAT_TOKEN = https://api.chat.example path:/bot
 open = AWS_REGION
 ```
+
+A key goes into the usual login headers. `header:NAME`, `query:NAME` and
+`path:/TEXT` after the address name another place: a header, a parameter, or the
+path right after that text.
+
+A web address with a secret inside needs no line either: a Slack, Discord or
+Teams webhook, a Sentry DSN, `https://user:password@host/?token=...`. The agent
+gets the same address with stand-ins in the secret parts. Short words, numbers
+and version names in it count as not secret. An address with nothing else in it
+is given to the agent as it is, and the launch says so.
 
 `va doctor` lists each variable and where its key may go, Harness by Harness:
 the answer to "what can this agent reach?". For Manifests your account cannot
@@ -1016,6 +1027,10 @@ that holds keys. Run without `sudo`, they print the exact command.
 `sudo -u va-gate -H vaulted-agent secrets validate` checks as the gate itself.
 That matters for `pass`, whose store and GPG key must be in the gate account's
 home.
+
+**Calls that hand out keys** are refused at the services the gate knows, such as
+creating a token or reading stored variables, also through GraphQL.
+`allow_key_making = HOST` lets them through.
 
 **What it does not do.** It stops theft, not misuse: while it runs, an agent can
 ask a service for anything its key allows. Every process of the agent's account

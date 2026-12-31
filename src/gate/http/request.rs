@@ -1,6 +1,7 @@
 //! From what the agent asked to what the service is sent.
 
 use super::body::{content_length, is_chunked, Body};
+use super::graphql;
 use super::head::{self, Headers};
 use super::range::{self, Part};
 use crate::gate::aws::{self, BodyMode};
@@ -118,20 +119,13 @@ pub fn parse(ctx: &Ctx, to: &Dest, raw: &[u8]) -> Result<Parsed, Refusal> {
     for n in OVERRIDES {
         methods.extend(head::all(&h, n).map(|v| String::from_utf8_lossy(v).trim().to_string()));
     }
-    if !ctx.net.conf().allow_key_making.contains(&to.host)
+    if !may_make_keys(ctx, to)
         && methods
             .iter()
             .any(|m| known::makes_a_key(&to.host, m, target))
     {
-        return Err(refuse(
-            403,
-            format!(
-                "this call makes or reveals a key, which the agent could then keep. \
-                 To allow such calls, the operator adds this line to \
-                 /etc/vaulted-agent/gate.conf: allow_key_making = {}",
-                to.host
-            ),
-        ));
+        let why = "this call makes or reveals a key, which the agent could then keep";
+        return Err(makes_a_key(to, why));
     }
     Ok(Parsed {
         method: method.to_string(),
@@ -143,6 +137,19 @@ pub fn parse(ctx: &Ctx, to: &Dest, raw: &[u8]) -> Result<Parsed, Refusal> {
     })
 }
 
+fn may_make_keys(ctx: &Ctx, to: &Dest) -> bool {
+    ctx.net.conf().allow_key_making.contains(&to.host)
+}
+
+fn makes_a_key(to: &Dest, why: &str) -> Refusal {
+    let text = format!(
+        "{why}. To allow such calls, the operator adds this line to \
+         /etc/vaulted-agent/gate.conf: allow_key_making = {}",
+        to.host
+    );
+    refuse(403, text)
+}
+
 impl Parsed {
     pub fn body(&self) -> Body {
         if self.chunked {
@@ -152,16 +159,33 @@ impl Parsed {
         }
     }
 
-    /// The largest body to accept, if the whole of it is needed to sign the head.
+    /// The largest body to accept, if the whole of it is needed before the head
+    /// can go out.
     pub fn needs_body(&self, ctx: &Ctx, to: &Dest) -> Option<usize> {
-        if !aws::handles(ctx, to) {
-            return None;
+        if self.is_graphql(ctx, to) {
+            Some(graphql::LARGEST)
+        } else if aws::handles(ctx, to) {
+            aws::needs_body(to, &self.target, &self.headers)
+        } else {
+            None
         }
-        aws::needs_body(to, &self.target, &self.headers)
+    }
+
+    fn is_graphql(&self, ctx: &Ctx, to: &Dest) -> bool {
+        known::graphql(&to.host, &self.target) && !may_make_keys(ctx, to)
     }
 
     /// Put keys in and write the head anew. `body` is there if it was needed.
     pub fn finish(self, ctx: &Ctx, to: &Dest, body: Option<&[u8]>) -> Result<Request, Refusal> {
+        if self.is_graphql(ctx, to) {
+            graphql::check(
+                &to.host,
+                &self.target,
+                &self.headers,
+                body.unwrap_or_default(),
+            )
+            .map_err(|why| makes_a_key(to, &why))?;
+        }
         let chunked = self.chunked;
         let read = self.body();
         // The agent has been told to go ahead already.
@@ -216,6 +240,7 @@ impl Parsed {
 
         fill_headers(ctx, to, &mut h);
         let before = target.clone();
+        fill_path(ctx, to, &mut target);
         fill_query(ctx, to, &mut target);
         if target != before && known::logs_addresses(&to.host, &target) {
             return Err(refuse(
@@ -293,6 +318,31 @@ fn fill_headers(ctx: &Ctx, to: &Dest, h: &mut Headers) {
             }
         }
         *value = ctx.ring.fill(to, &slot, value);
+    }
+}
+
+/// Fill the path where a key is bound to a place in it: the one segment that
+/// comes right after exactly the text it was bound with.
+fn fill_path(ctx: &Ctx, to: &Dest, target: &mut String) {
+    let old = target.clone();
+    let (path, query) = old.split_at(old.find('?').unwrap_or(old.len()));
+    for before in ctx.ring.path_places(to) {
+        let Some(rest) = path.strip_prefix(before) else {
+            continue;
+        };
+        let (segment, after) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let slot = Slot::Path(before.to_string());
+        // Some programs write `:` as `%3A`.
+        let plain = unpercent(segment).unwrap_or_default();
+        for s in [segment, plain.as_str()] {
+            let filled = ctx.ring.fill(to, &slot, s.as_bytes());
+            if filled != s.as_bytes() {
+                // Where the address has it, a key is written as an address is.
+                let filled = String::from_utf8_lossy(&filled);
+                *target = format!("{before}{filled}{after}{query}");
+                return;
+            }
+        }
     }
 }
 

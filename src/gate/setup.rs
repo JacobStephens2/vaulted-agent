@@ -51,6 +51,7 @@ const STARTER_CONF: &str = "\
 #
 # bind = CORP_API_KEY = https://api.example.com
 # bind = CORP_API_KEY = https://api.example.com header:X-Corp-Key
+# bind = CHAT_TOKEN = https://api.chat.example path:/bot
 # bind = DB_PASSWORD = postgres://app@db.internal:5432/app?sslmode=verify-full
 # bind = AWS_SECRET_ACCESS_KEY = postgres://app@db1.x.eu-west-1.rds.amazonaws.com/app?iam=eu-west-1
 # bind = CACHE_PASSWORD = redis://default@cache.internal:6379
