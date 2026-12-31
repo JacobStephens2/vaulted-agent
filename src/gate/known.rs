@@ -59,6 +59,7 @@ const TABLE: &[(&[&str], &[&str])] = &[
      &["https://*.googleapis.com query:key"]),
     (&["AZURE_OPENAI_API_KEY"], &["https://*.openai.azure.com"]),
     (&["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"], &["https://api.x.ai"]),
+    (&["META_API_KEY"], &["https://api.meta.ai"]),
     (&["GROQ_API_KEY"], &["https://api.groq.com"]),
     (&["MISTRAL_API_KEY", "CODESTRAL_API_KEY"], &["https://api.mistral.ai", "https://codestral.mistral.ai"]),
     (&["COHERE_API_KEY", "CO_API_KEY"], &["https://api.cohere.com", "https://api.cohere.ai"]),

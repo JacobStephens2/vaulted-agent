@@ -26,7 +26,7 @@ trap 'rm -r "$work"' EXIT
 # Without -allow_assume, VeriFast refuses `assume`, `assume_correct` and lemmas
 # without a proof, so a pass rests on no assumption of ours.
 check() {
-  LD_LIBRARY_PATH="$zlib/lib" "$verifast/bin/verifast" -c "$1" -rustc_arg --edition=2021 2>&1
+  LD_LIBRARY_PATH="$zlib/lib" "$verifast/bin/verifast" -c "${@:2}" "$1" -rustc_arg --edition=2021 2>&1
 }
 
 if ! check "$src" >"$work/log"; then
@@ -37,7 +37,8 @@ fi
 grep '0 errors found' "$work/log"
 
 # Break the code in each of these ways. Lines: old text => new text; the old
-# text must occur exactly once.
+# text must occur exactly once. Only the function that has it is checked again:
+# the rest relies on what that function promises, which stays the same.
 mkdir "$work/m"
 count=0
 while IFS= read -r line; do
@@ -47,6 +48,7 @@ while IFS= read -r line; do
     my $n = () = /\Q$ENV{OLD}\E/g; die "mutant matches $n times: $ENV{OLD}\n" if $n != 1;
     s/\Q$ENV{OLD}\E/$ENV{NEW}/' "$src" >"$work/m/$count.rs"
   echo "$line" >"$work/m/$count.what"
+  grep -nF -m1 -- "${line%% => *}" "$src" | cut -d: -f1 >"$work/m/$count.line"
 done <proof/mutants.txt
 
 # `false` must not be provable at the start of any function, nor in any loop:
@@ -57,12 +59,16 @@ for n in $(awk '/^(pub )?unsafe fn / {f = 1}
   count=$((count + 1))
   sed "${n}a //@ assert false;" "$src" >"$work/m/$count.rs"
   echo "false provable at line $n" >"$work/m/$count.what"
+  echo "$n" >"$work/m/$count.line"
 done
 
 # The checker must say no, and because of the proof, not of a typo.
 rejected() {
   what=$(cat "${1%.rs}.what")
-  if check "$1" >"$1.log"; then
+  fn=$(awk -v n="$(cat "${1%.rs}.line")" 'NR <= n && /^(pub )?unsafe fn / {f = NR} END {print f}' "$1")
+  # With -focus the exit code is no help: all other functions count as dead code.
+  check "$1" -focus "$1:$fn" >"$1.log" || true
+  if ! grep -q 'error' < <(grep -v '^0 errors found' "$1.log"); then
     echo "NOT NOTICED: $what"
   elif ! grep -qE 'error: (Cannot prove|No matching|Assertion might|Potential|Pointer may|Function leaks|Consuming|The arguments)' "$1.log"; then
     echo "REJECTED FOR ANOTHER REASON: $what"

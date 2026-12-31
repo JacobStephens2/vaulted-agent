@@ -35,11 +35,13 @@ the last step, towards the service it is bound to, and ends with the agent.
   decides where a key may go and masks replies. It has no I/O and is proved
   (proof/README.md).
 - **Replies are scrubbed** of the key and its common encodings, because services
-  echo requests. A mask also answers a guess, so only runs that
-  carry 16 characters of a key's secret part are masked, or the whole of a
-  shorter one. Database replies leave keys shorter than that alone: a query can
-  repeat a word list, and the mask would show which word is the password, while a
-  database does not repeat the password it was given.
+  echo requests. The scrubber undoes escapes (URL, JSON, HTML, UTF-16) as it
+  reads, so a key is found with any of its characters escaped. A mask also
+  answers a guess, so only runs that carry 16 characters of a key's secret part
+  are masked, or the whole of a shorter one. Database replies leave keys shorter
+  than that alone: a query can repeat a word list, and the mask would show which
+  word is the password, while a database does not repeat the password it was
+  given.
 - **PostgreSQL's stored passwords are masked for logins that can read them.** A
   short password can be guessed offline from its stored form (`pg_authid`), and an
   md5 form is as good as the password. The stored form is long, but masking it
@@ -68,10 +70,10 @@ the last step, towards the service it is bound to, and ends with the agent.
 
 ## What this does not do
 
-It stops theft, not misuse: an agent can still ask the service to do anything the
-key allows, for as long as it runs. A service that returns the key transformed
-(reversed, encrypted) is beyond scrubbing. Logins the agent creates and stores
-itself are its own.
+It stops theft, not misuse: an agent can still ask the service to do anything
+the key allows, for as long as it runs. A service that returns the key
+transformed (reversed, encrypted, escaped twice in different ways) is beyond
+scrubbing. Logins the agent creates and stores itself are its own.
 
 **A PostgreSQL superuser can get at the stored form of its password.** The masks
 stop queries, dumps, `COPY`, logs and file reads that show it as text, hex or

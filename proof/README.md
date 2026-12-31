@@ -14,9 +14,12 @@ For every input, of any length:
 3. **A binding covers a host only if** scheme and port are equal and the host is
    equal or, for `*.example.com`, is a name in front of `.example.com`.
 4. **Replies are masked fully and only where needed.** Each byte of each
-   occurrence of a pattern becomes `*`; all other bytes, and the length, stay.
-   A stream gives the same result however it is split. The lookup table and the
-   skipping of text between delimiters are part of the proof.
+   occurrence of a pattern becomes `*`, also where some or all characters are
+   escaped (`%2F`, `\/`, `\u002F`, `\x2F`, `&#47;`, `&#x2F;`, `&amp;`, UTF-16;
+   `fix first` is the exact list). All other bytes, and the length, stay. A
+   stream gives the same result however it is split, and what is held back
+   between pieces is joined correctly. The lookup table, the reading of escapes
+   and the skipping of text between delimiters are part of the proof.
 
 It also shows that this code stays within its memory, does not overflow, and
 panics only if a `Vec` cannot grow.
@@ -34,14 +37,17 @@ reject each one.
   code through a pinned nightly compiler; the release is built with stable.
 - The Rust compiler, its library, the OS and the hardware.
 - `core.rs` and `scrub.rs`, which pass the data in. They must meet the `req`
-  lines. `scrub.rs` also chooses the patterns (which pieces and encodings of a
-  key to look for) and joins what it held back to the next piece, as `streamed`
-  says. Tests cover both files.
+  lines. `scrub.rs` also chooses the patterns: which pieces of a key to look
+  for, and their base64, hex and JSON forms. Tests cover both files. One escapes
+  random keys in random ways with encoders of its own and compares every byte.
 - Whoever calls them: that TLS verified the host asked about, and that replies
   do go through the scrubber.
 
 # What is not proved
 
 - That the code ends. Every loop has a counter that goes one way to a fixed end.
+- That every way to write a key is known. A key that is escaped in two different
+  ways, one on top of the other (`%252F`), or has more than 7 backslashes before
+  a character, is not found.
 - That timing gives nothing away. The code is built so that a nearly right guess
   takes as long as a wrong one; a test measures it (`near_miss` in `scrub.rs`).
