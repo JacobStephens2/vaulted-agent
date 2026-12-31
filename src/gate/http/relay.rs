@@ -23,7 +23,7 @@ use super::ws::Frames;
 use super::Web;
 use crate::gate::aws::BodyMode;
 use crate::gate::core::Dest;
-use crate::gate::net::TlsUp;
+use crate::gate::net::{self, TlsUp};
 use crate::gate::scrub::Scrubber;
 
 const PIECE: usize = 64 * 1024;
@@ -342,6 +342,9 @@ impl Relay<'_> {
         let events = |hear: bool, p: &Peer| {
             (if hear { libc::POLLIN } else { 0 }) | (if p.unsent() { libc::POLLOUT } else { 0 })
         };
+        if hear_client && matches!(self.ask, Ask::Body { .. } | Ask::Collect { .. }) {
+            net::acknowledge(&self.client.sock);
+        }
         wait_for(
             &[
                 (&self.client.sock, events(hear_client, &self.client)),
