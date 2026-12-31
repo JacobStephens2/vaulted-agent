@@ -34,6 +34,7 @@ use super::core::{Dest, Scheme};
 use super::scrub::Patterns;
 use super::{aws, net, Shared};
 use crate::error::{Error, Result};
+pub use request::authority;
 use request::refuse;
 
 /// The session's own certificate authority. Its private key never leaves the
