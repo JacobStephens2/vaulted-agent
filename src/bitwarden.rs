@@ -351,8 +351,10 @@ fn is_recordable(id: &str) -> bool {
 /// A `name:` mapping line, carrying its source recording when there is one.
 ///
 /// The single place the annotated form is spelled out — generation and repair
-/// must not be able to disagree about it.
-pub fn name_line(var: &str, key: &str, id: &str) -> String {
+/// must not be able to disagree about it. Private on purpose: it writes the
+/// key unchecked, so the only caller is [`mapping_line`], which has already
+/// put the key through [`key_fits_name_form`].
+fn name_line(var: &str, key: &str, id: &str) -> String {
     if is_recordable(id) {
         format!("{var}=name:{key} # uuid:{id}")
     } else {
