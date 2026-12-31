@@ -1061,7 +1061,14 @@ describe things are answered unless a secret is really among them, for example t
 password of an Amplify app or the shared key of a VPN. For services that are newer
 than the list, an AWS reply is cut off where a `SecretAccessKey` or a session,
 access, refresh or bearer token begins. Objects in S3 are left alone.
-`allow_key_making = HOST` lets them through.
+For Google, GitHub and some 35 other services the list was made from their own
+descriptions and official packages. It also covers calls that put a login of the
+agent's own on the account, such as adding an SSH key, and batch calls whose parts the
+gate does not read. So a few commands do not work: `vercel env pull`,
+`doctl databases`, and the `gcloud compute` commands that use Google's `/batch`.
+At GitHub, GitLab, Slack, Stripe and others whose keys begin in a known way (`ghs_`,
+`xoxb-`), a JSON reply is also held back if a field in it holds a new one.
+`allow_key_making = HOST` lets all of these through.
 
 **Database superusers.** A PostgreSQL login that can read stored passwords (a
 superuser, for one) can get their stored form out with a little SQL. A password of

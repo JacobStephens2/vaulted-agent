@@ -53,7 +53,7 @@ pub struct Expected {
     pub part: Option<Part>,
     /// A compressed reply passes unread: only signatures go to this service.
     pub exact: bool,
-    /// The reply may turn out to hold an AWS login.
+    /// The reply may turn out to hold a new key.
     pub catch: Option<Watch>,
     /// The reply holds an access token. With it, the signed token that was sent.
     pub token: Option<(jwt::Call, String)>,
@@ -128,6 +128,7 @@ pub fn parse(ctx: &Ctx, to: &Dest, raw: &[u8]) -> Result<Parsed, Refusal> {
     for n in OVERRIDES {
         methods.extend(head::all(&h, n).map(|v| String::from_utf8_lossy(v).trim().to_string()));
     }
+    methods.extend(known::methods_in(target));
     // The gate keeps what this one makes.
     let call = jwt::call(&ctx.ring, to, method, target).filter(|_| methods.len() == 1);
     if call.is_none()
@@ -260,9 +261,21 @@ impl Parsed {
             mode = signed.mode;
             catch = signed.watch.map(|(names, why)| Watch {
                 names,
+                starts: None,
                 refusal: refusal(&target, &h, why),
             });
         } else {
+            if token.is_none() && !may_make_keys(ctx, to) {
+                catch = known::fresh_keys(&to.host).map(|starts| {
+                    let why = "the service has done this call, but its answer holds a new key \
+                               and was held back";
+                    Watch {
+                        names: Vec::new(),
+                        starts: Some(starts),
+                        refusal: makes_a_key(to, why),
+                    }
+                });
+            }
             head::remove(&mut h, REROUTING);
             h.retain(|(n, _)| !n.eq_ignore_ascii_case("host"));
             h.insert(0, ("Host".into(), authority(to).into_bytes()));

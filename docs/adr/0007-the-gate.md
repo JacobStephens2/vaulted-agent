@@ -98,6 +98,24 @@ the last step, towards the service it is bound to, and ends with the agent.
   and version 2 signatures go to S3 alone. Nor are the replies of an EKS cluster or a
   CodeCommit repository: those are the customer's own objects and files, and neither
   service hands out AWS logins. Websocket frames are not searched either.
+- **Other services' calls that make or reveal a key are refused by a table too**
+  (`KEY_MAKING` in `src/gate/known.rs`). `scripts/key-calls.py` checks it: it reads
+  the reply schemas of every Google API, of GitHub, Netlify and Heroku, and the
+  paths in the SDKs of 34 more services. Every call that names a key is either
+  refused or has a reason in the script, and `tests/key-calls.tsv` holds examples of
+  both. Raise the versions there from time to time. Some services, such as Supabase
+  and Render, publish no description, so their lines are written by hand. An SDK
+  does not tell what a call answers with, so a key behind an innocent path is missed.
+- **What stays open there on purpose:** lists that show only the names of keys,
+  settings of a deployed program that may hold a key by mistake, links to one file
+  that last minutes, GitHub's `temp_clone_token` (it is in every reply about a
+  repository), and keys that are meant for web pages, such as Firebase's.
+- **A second look at those replies goes by how a key begins** (`FRESH`), for the
+  companies whose keys do so in a way of their own. A key counts only if it begins the
+  value of a JSON field whose name has a word like `token`, `key` or `value` in it, so
+  documentation, code, chat and search results pass. Files that GitHub sends raw have
+  another type than JSON and are not searched. Google's have no usable beginning:
+  `AIza` stands on public web pages, `GOOG1E` is only the name of a key.
 - **A signature must name the service of its host.** Otherwise a call to STS signed
   as one to S3 would be judged as one to S3. Amazon refuses it too, but the gate
   should not depend on that.

@@ -1043,3 +1043,73 @@ fn objects_in_s3_may_hold_anything() {
     let head = read_head(&mut s).unwrap();
     assert_eq!(read_body(&head, &mut s), NEW_KEY.as_bytes());
 }
+
+/// GitHub, had it a call that makes a token and that no table knows.
+#[test]
+fn a_new_key_is_known_by_how_it_begins() {
+    let act: Act = |head, s| {
+        let mut say = |b: &str| {
+            let _ = s.write_all(b.as_bytes());
+            let _ = s.flush();
+        };
+        let kind = |k: &str| format!("HTTP/1.1 200 OK\r\nContent-Type: application/{k}\r\n");
+        let made = concat!("{\"token\":\"gh", "s_0123456789abcdef0123456789\"}");
+        let n = made.len();
+        let path = head.split(' ').nth(1).unwrap();
+        match path {
+            "/file" => say(&format!(
+                "{}Content-Length: {n}\r\n\r\n{made}",
+                kind("vnd.github.raw+json")
+            )),
+            // Its own key, which is no news.
+            "/own" => {
+                let own = format!("{{\"token\":\"{KEY}\"}}");
+                let json = kind("json; charset=utf-8");
+                say(&format!("{json}Content-Length: {}\r\n\r\n{own}", own.len()));
+            }
+            "/late" => {
+                say(&format!(
+                    "{}Transfer-Encoding: chunked\r\n\r\n",
+                    kind("json")
+                ));
+                for part in [&made[..15], &made[15..]] {
+                    say(&format!("{:x}\r\n{part}\r\n", part.len()));
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                say("0\r\n\r\n");
+            }
+            _ => say(&format!(
+                "{}Content-Length: {n}\r\n\r\n{made}",
+                kind("json")
+            )),
+        }
+    };
+    let host = "api.github.com";
+    let at = |more: &'static str| {
+        rig_at(host, act, move |conf, port| {
+            let bind = format!("https://{host}:{port}");
+            (context(&format!("{conf}{more}"), &[&bind]), String::new())
+        })
+    };
+    let get = |r: &Rig, path: &str| {
+        let mut s = r.connect();
+        let port = r.service;
+        let head = format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close");
+        write!(s, "{head}\r\nAuthorization: Bearer {STAND_IN}\r\n\r\n").unwrap();
+        rest(&mut s)
+    };
+    let closed = at("");
+    let (got, _) = get(&closed, "/new");
+    assert!(got.starts_with("HTTP/1.1 403 "), "{got}");
+    assert!(got.contains("allow_key_making = api.github.com") && !got.contains("0123"));
+    let (got, whole) = get(&closed, "/late");
+    assert!(got.contains(" 200 ") && !got.contains("456789") && !whole);
+    assert!(get(&closed, "/file").0.contains("0123456789"));
+    let (got, whole) = get(&closed, "/own");
+    assert!(
+        got.contains(" 200 ") && got.contains("***") && whole,
+        "{got}"
+    );
+    let open = at("allow_key_making = api.github.com\n");
+    assert!(get(&open, "/new").0.contains("0123456789"));
+}
