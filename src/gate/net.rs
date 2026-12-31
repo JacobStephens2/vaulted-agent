@@ -2,7 +2,9 @@
 //! proxy, and TLS that is always verified against the name it was asked for.
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(target_os = "linux")]
+use std::net::{IpAddr, SocketAddr};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -229,7 +231,7 @@ impl Net {
         {
             return None;
         }
-        owner_of(tcp.peer_addr().ok()?, tcp.local_addr().ok()?)
+        peer_uid(tcp)
     }
 }
 
@@ -246,37 +248,6 @@ fn unjudged() -> Result<ClientConfig> {
     Ok(tls)
 }
 
-/// Which account holds the socket `local` that is connected to `remote`.
-fn owner_of(local: SocketAddr, remote: SocketAddr) -> Option<u32> {
-    let plain = |a: SocketAddr| (a.ip().to_canonical(), a.port());
-    let want = (plain(local), plain(remote));
-    ["/proc/net/tcp", "/proc/net/tcp6"].iter().find_map(|file| {
-        std::fs::read_to_string(file).ok()?.lines().find_map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            let (uid, inode) = (f.get(7)?.parse().ok()?, *f.get(9)?);
-            // Inode 0: not accepted by any program yet, so the uid says nothing.
-            (inode != "0" && (plain(proc_addr(f[1])?), plain(proc_addr(f[2])?)) == want)
-                .then_some(uid)
-        })
-    })
-}
-
-/// `0100007F:1538`: an address as the kernel prints it, in 32-bit words of the
-/// machine's own byte order.
-fn proc_addr(s: &str) -> Option<SocketAddr> {
-    let (ip, port) = s.split_once(':')?;
-    let mut b = Vec::new();
-    for i in (0..ip.len()).step_by(8) {
-        let word = u32::from_str_radix(ip.get(i..i + 8)?, 16).ok()?;
-        b.extend(word.to_ne_bytes());
-    }
-    let ip: IpAddr = match <[u8; 4]>::try_from(b.as_slice()) {
-        Ok(v4) => v4.into(),
-        Err(_) => <[u8; 16]>::try_from(b.as_slice()).ok()?.into(),
-    };
-    Some((ip, u16::from_str_radix(port, 16).ok()?).into())
-}
-
 fn handshake(
     tls: Arc<ClientConfig>,
     name: ServerName<'static>,
@@ -284,8 +255,10 @@ fn handshake(
 ) -> io::Result<TlsUp> {
     let conn = ClientConnection::new(tls, name).map_err(io::Error::other)?;
     let mut s = StreamOwned::new(conn, tcp);
-    s.sock.set_read_timeout(Some(CONNECT))?;
-    s.sock.set_write_timeout(Some(CONNECT))?;
+    // A caller in a hurry has set a limit already.
+    let most = s.sock.read_timeout()?.unwrap_or(CONNECT);
+    s.sock.set_read_timeout(Some(most))?;
+    s.sock.set_write_timeout(Some(most))?;
     while s.conn.is_handshaking() {
         s.conn.complete_io(&mut s.sock)?;
     }
@@ -654,27 +627,47 @@ pub fn allow_many_files() {
 
 /// Does this loopback connection come from a program of account `uid`? A second
 /// fence: what protects a key is that nobody else knows its stand-in. So where
-/// the kernel does not say, the answer is yes.
-#[cfg(target_os = "linux")]
+/// the system does not say, the answer is yes.
 pub fn is_from(s: &TcpStream, uid: u32) -> bool {
     peer_uid(s).is_none_or(|u| u == uid)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn is_from(_s: &TcpStream, _uid: u32) -> bool {
-    true
+fn peer_uid(_: &TcpStream) -> Option<u32> {
+    None
 }
 
-/// Ask the kernel (`sock_diag(7)`) who owns the other end of `s`. It looks up one
-/// socket, where `/proc/net/tcp` lists all of them.
+/// The account that holds the other end of `s`, both on this machine. `None` as
+/// long as no program has accepted the connection, and where the system does
+/// not tell (always so on macOS).
 #[cfg(target_os = "linux")]
 fn peer_uid(s: &TcpStream) -> Option<u32> {
-    use std::net::SocketAddr::V4;
+    let plain = |a: SocketAddr| SocketAddr::new(a.ip().to_canonical(), a.port());
+    let peer = plain(s.peer_addr().ok()?);
+    let own = plain(s.local_addr().ok()?);
+    ask_kernel(peer, own).unwrap_or_else(|| look_up(peer, own))
+}
+
+/// Ask the kernel for this one socket (`sock_diag(7)`). The outer `None` means
+/// that it did not answer, the inner one that nobody owns the socket.
+#[cfg(target_os = "linux")]
+fn ask_kernel(peer: SocketAddr, own: SocketAddr) -> Option<Option<u32>> {
     use std::os::fd::{FromRawFd, OwnedFd};
-    let (V4(peer), V4(own)) = (s.peer_addr().ok()?, s.local_addr().ok()?) else {
-        return None;
-    };
     const SOCK_DIAG_BY_FAMILY: u16 = 20;
+    const LISTEN: u8 = 10;
+    let family = if peer.is_ipv4() {
+        libc::AF_INET
+    } else {
+        libc::AF_INET6
+    };
+    let address = |a: SocketAddr| {
+        let mut b = match a.ip() {
+            IpAddr::V4(ip) => ip.octets().to_vec(),
+            IpAddr::V6(ip) => ip.octets().to_vec(),
+        };
+        b.resize(16, 0);
+        b
+    };
     let mut ask = Vec::with_capacity(72);
     // nlmsghdr: length, type, flags, sequence, sender.
     ask.extend(72u32.to_ne_bytes());
@@ -682,15 +675,14 @@ fn peer_uid(s: &TcpStream) -> Option<u32> {
     ask.extend((libc::NLM_F_REQUEST as u16).to_ne_bytes());
     ask.extend([0; 8]);
     // inet_diag_req_v2: family, protocol, extensions, padding, states.
-    ask.extend([libc::AF_INET as u8, libc::IPPROTO_TCP as u8, 0, 0]);
+    ask.extend([family as u8, libc::IPPROTO_TCP as u8, 0, 0]);
     ask.extend(u32::MAX.to_ne_bytes());
     // inet_diag_sockid, seen from the peer: ports, addresses, interface, cookie.
     ask.extend(peer.port().to_be_bytes());
     ask.extend(own.port().to_be_bytes());
-    ask.extend(peer.ip().octets());
-    ask.extend([0; 12]);
-    ask.extend(own.ip().octets());
-    ask.extend([0; 12 + 4]);
+    ask.extend(address(peer));
+    ask.extend(address(own));
+    ask.extend([0; 4]);
     ask.extend([0xff; 8]);
     let mut got = [0u8; 512];
     // SAFETY: the descriptor is new and owned here, and both buffers are valid
@@ -715,12 +707,46 @@ fn peer_uid(s: &TcpStream) -> Option<u32> {
             libc::MSG_DONTWAIT,
         )
     };
-    // inet_diag_msg after the 16 bytes of nlmsghdr; its uid is at offset 64.
-    let kind = u16::from_ne_bytes([got[4], got[5]]);
-    if n < 88 || kind != SOCK_DIAG_BY_FAMILY {
+    if n < 88 || u16::from_ne_bytes([got[4], got[5]]) != SOCK_DIAG_BY_FAMILY {
         return None;
     }
-    Some(u32::from_ne_bytes(got[80..84].try_into().ok()?))
+    // inet_diag_msg, after 16 bytes of nlmsghdr: state at 1, uid at 64, inode
+    // at 68. A connection that is gone is answered with the listener on that
+    // port, which says nothing. Inode 0: not accepted yet.
+    let word = |at: usize| u32::from_ne_bytes([got[at], got[at + 1], got[at + 2], got[at + 3]]);
+    Some((got[17] != LISTEN && word(84) != 0).then(|| word(80)))
+}
+
+/// The same from the list of all sockets, where the kernel lacks `sock_diag`.
+#[cfg(target_os = "linux")]
+fn look_up(peer: SocketAddr, own: SocketAddr) -> Option<u32> {
+    let is = |a: &str, want: SocketAddr| {
+        proc_addr(a).is_some_and(|a| (a.ip().to_canonical(), a.port()) == (want.ip(), want.port()))
+    };
+    ["/proc/net/tcp", "/proc/net/tcp6"].iter().find_map(|file| {
+        std::fs::read_to_string(file).ok()?.lines().find_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let (uid, inode) = (f.get(7)?.parse().ok()?, *f.get(9)?);
+            (inode != "0" && is(f[1], peer) && is(f[2], own)).then_some(uid)
+        })
+    })
+}
+
+/// `0100007F:1538`: an address as the kernel prints it, in 32-bit words of the
+/// machine's own byte order.
+#[cfg(target_os = "linux")]
+fn proc_addr(s: &str) -> Option<SocketAddr> {
+    let (ip, port) = s.split_once(':')?;
+    let mut b = Vec::new();
+    for i in (0..ip.len()).step_by(8) {
+        let word = u32::from_str_radix(ip.get(i..i + 8)?, 16).ok()?;
+        b.extend(word.to_ne_bytes());
+    }
+    let ip: IpAddr = match <[u8; 4]>::try_from(b.as_slice()) {
+        Ok(v4) => v4.into(),
+        Err(_) => <[u8; 16]>::try_from(b.as_slice()).ok()?.into(),
+    };
+    Some((ip, u16::from_str_radix(port, 16).ok()?).into())
 }
 
 pub fn to_pem(der: &[u8]) -> String {
@@ -738,6 +764,7 @@ pub fn to_pem(der: &[u8]) -> String {
 mod tests {
     use super::*;
     use rcgen::{CertificateParams, DnType, IsCa, KeyPair};
+    #[cfg(target_os = "linux")]
     use std::net::TcpListener;
 
     #[cfg(target_os = "linux")]
@@ -753,8 +780,15 @@ mod tests {
             let port = l.local_addr().unwrap().port();
             let c = net.tcp("127.0.0.1", port).unwrap();
             assert_eq!(net.local_owner("127.0.0.1", &c), None, "not accepted yet");
-            let _s = l.accept().unwrap();
+            let (s, _) = l.accept().unwrap();
+            let (peer, own) = (c.peer_addr().unwrap(), c.local_addr().unwrap());
+            assert_eq!(look_up(peer, own), Some(me), "{at}");
+            // Half closed, it can still read. And whoever listens there by now
+            // is not the one who holds this connection.
+            s.shutdown(Shutdown::Write).unwrap();
             assert_eq!(net.local_owner("127.0.0.1", &c), Some(me), "{at}");
+            drop(s);
+            assert_eq!(net.local_owner("127.0.0.1", &c), None, "{at}, gone");
         }
         let proxied = GateConf::parse("upstream_proxy = http://127.0.0.1:1").unwrap();
         let l = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -169,6 +169,12 @@ pub fn split_url(url: &str) -> std::result::Result<(Bind, Option<String>), Strin
         other => return Err(format!("'{other}://' is not supported")),
     };
     let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+    // The only scheme that says it in its name instead of an option.
+    let query = if url.to_ascii_lowercase().starts_with("rediss:") {
+        format!("tls=on&{query}")
+    } else {
+        query.to_string()
+    };
     let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
     let (user, hostport) = match authority.rsplit_once('@') {
         Some((u, h)) => (Some(u), h),
@@ -217,7 +223,7 @@ pub fn split_url(url: &str) -> std::result::Result<(Bind, Option<String>), Strin
             slots,
             user,
             path: path.to_string(),
-            query: query.to_string(),
+            query,
         },
         password,
     ))
@@ -308,5 +314,6 @@ mod tests {
         assert_eq!(b.user.as_deref(), Some("u@x"));
         assert_eq!(p.as_deref(), Some("p/w@d"));
         assert_eq!((b.dest.host.as_str(), b.dest.port), ("::1", 6000));
+        assert_eq!(split_url("rediss://h/1").unwrap().0.query, "tls=on&");
     }
 }
