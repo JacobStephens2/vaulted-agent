@@ -1,0 +1,19 @@
+(*b).scheme == (*to).scheme => true
+(*b).port == (*to).port => true
+if m > 2 && unsafe { at(p, 0) } == b'*' => if m > 1 && unsafe { at(p, 0) } == b'*'
+unsafe { at(p, 1) } == b'.' => true
+if n < m || unsafe { at(h, 0) } == b'.' => if n < m
+if n < m || unsafe { at(h, 0) } == b'.' => if n + 1 < m || unsafe { at(h, 0) } == b'.'
+matches_at(h, n, n - m + 1, p.add(1), m - 1) => matches_at(h, n, n - m + 2, p.add(2), m - 2)
+n == m && unsafe { matches_at(a, n, 0, b, m) } => unsafe { matches_at(a, n, 0, b, m) }
+if n - i < m { => if n < m {
+(*e).kind == (*f).kind => true
+let r = unsafe { (*e).kind == LOGIN }; => let r = true;
+&& any_login((*e).fields, (*e).fields_len) => && true
+same((*e).stand_in, (*e).stand_in_len, want, want_len) => matches_at(want, want_len, 0, (*e).stand_in, (*e).stand_in_len)
+&& any_covers((*e).places, (*e).places_len, to) => && true
+&& any_field((*e).fields, (*e).fields_len, f) => && true
+(*e).stand_in_len != 0 => true
+(*e).stand_in_len, (*e).key, (*e).key_len) }; => (*e).stand_in_len, (*e).var, (*e).var_len) };
+start = end; => start = 0;
+i += m; => i += 1;

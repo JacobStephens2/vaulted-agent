@@ -5,7 +5,8 @@
 //! The gate keeps the keys in its own memory and answers with stand-ins and
 //! loopback addresses, which is all the agent's account ever gets.
 //!
-//! - `core`: which key may go where. Pure, and the part that is proved.
+//! - `core`: the keyring, which knows where each key may go.
+//! - `proved`: the decisions of `core` and `scrub`, with a machine-checked proof.
 //! - `scrub`: takes keys back out of replies.
 //! - `conf`, `known`: where keys belong (`gate.conf`, and well-known names).
 //! - `net`: the gate's own outgoing connections, always verified.
@@ -26,6 +27,8 @@ mod mysql;
 mod net;
 mod plan;
 mod postgres;
+#[rustfmt::skip] // its proof is in comments that rustfmt would move
+mod proved;
 mod redis;
 mod scrub;
 pub mod serve;
