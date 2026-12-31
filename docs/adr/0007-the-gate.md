@@ -26,8 +26,8 @@ the last step, towards the service it is bound to, and ends with the agent.
   or in the built-in table, only in a header or login step that exists to carry
   a key. A key with no known service gets a stand-in that works nowhere, and
   the launch says so. It does not fall back to handing over the key.
-- **Own process for the key, small pure core for the rule.** `src/gate/core.rs`
-  decides where a key may go. It has no I/O so that it can be proved.
+- **Own process for the key, small pure core for the rule.** `src/gate/proved.rs`
+  decides where a key may go. It has no I/O and is proved (proof/README.md).
 - **Replies are scrubbed** of the key and its common encodings, because services
   echo requests.
 

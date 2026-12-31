@@ -1,15 +1,21 @@
-//! The heart of the gate: which key may go where, and nothing else.
+//! The keyring: which key may go where.
 //!
-//! Pure. No sockets, files, clock or logging. Every real key the gate holds
-//! lives in a [`Keyring`], and the only ways to get bytes derived from one are:
+//! Every real key the gate holds lives in a [`Keyring`], and the only ways to
+//! get bytes derived from one are:
 //!
 //! - [`Keyring::fill`], which swaps stand-ins for keys inside one auth slot, and
-//! - [`Keyring::unlock`], which lends a key to a protocol signer,
+//! - [`Keyring::unlock`] and [`Keyring::unlock_var`], which lend a key to a
+//!   protocol signer,
 //!
-//! and both take the destination the caller has already verified. If the key is
+//! and all take the destination the caller has already verified. If the key is
 //! not bound to that destination, the result does not depend on the key.
 //!
-//! Written in plain loops over byte slices on purpose, so it can be proved.
+//! The deciding is done in [`proved`](super::proved), which is proved to do
+//! exactly this for every input (proof/README.md). This file only owns the data
+//! and passes pointers to it, and is trusted: keep it short enough to check by
+//! reading.
+
+use super::proved;
 
 /// The protocol a destination speaks. Part of its identity: a key bound to
 /// `https://db.example.com` is not usable for Postgres on the same host.
@@ -38,20 +44,8 @@ pub struct Dest {
 impl Dest {
     /// Does the binding `self` cover the verified destination `to`?
     pub fn covers(&self, to: &Dest) -> bool {
-        self.scheme == to.scheme && self.port == to.port && host_covers(&self.host, &to.host)
-    }
-}
-
-/// `*.example.com` covers any name that ends in `.example.com` with a non-empty
-/// left part; anything else must match exactly.
-fn host_covers(pattern: &str, host: &str) -> bool {
-    let p = pattern.as_bytes();
-    let h = host.as_bytes();
-    if p.len() > 2 && p[0] == b'*' && p[1] == b'.' {
-        let suffix = &p[1..];
-        h.len() > suffix.len() && h[0] != b'.' && h[h.len() - suffix.len()..] == *suffix
-    } else {
-        p == h
+        // SAFETY: both places point into `self` and `to`, borrowed for the call.
+        unsafe { proved::covers(&place(self), &place(to)) }
     }
 }
 
@@ -113,40 +107,74 @@ impl Keyring {
 
     /// Is any key bound to `to`? Hosts with none are tunnelled untouched.
     pub fn guards(&self, to: &Dest) -> bool {
-        self.entries.iter().any(|e| bound(&e.dests, to))
+        // SAFETY: see `rows`.
+        self.rows(|es| unsafe { proved::guards(es.as_ptr(), es.len(), &place(to)) })
     }
 
     /// Swap each stand-in inside `value` for its key, for the keys bound to
     /// `to` that may sit in `slot`. Any other stand-in stays as it is.
     pub fn fill(&self, to: &Dest, slot: &Slot, value: &[u8]) -> Vec<u8> {
         let mut out = value.to_vec();
-        for e in &self.entries {
-            if bound(&e.dests, to) && allowed(&e.slots, slot) {
-                out = replace(&out, &e.stand_in, &e.key);
-            }
-        }
+        // SAFETY: see `rows`.
+        let start = self.rows(|es| unsafe {
+            proved::fill(es.as_ptr(), es.len(), &place(to), &field(slot), &mut out)
+        });
+        out.drain(..start);
         out
     }
 
     /// Lend the key behind exactly this stand-in to a signer for `to`.
     pub fn unlock(&self, to: &Dest, stand_in: &[u8]) -> Option<&[u8]> {
-        for e in &self.entries {
-            if bound(&e.dests, to) && allowed(&e.slots, &Slot::Login) && e.stand_in == stand_in {
-                return Some(&e.key);
-            }
-        }
-        None
+        self.lend(to, false, stand_in)
     }
 
     /// Lend the key of variable `var` to a signer for `to`. For listeners that
     /// serve one binding, such as the ssh agent.
     pub fn unlock_var(&self, to: &Dest, var: &str) -> Option<&[u8]> {
-        for e in &self.entries {
-            if bound(&e.dests, to) && allowed(&e.slots, &Slot::Login) && e.var == var {
-                return Some(&e.key);
-            }
-        }
-        None
+        self.lend(to, true, var.as_bytes())
+    }
+
+    fn lend(&self, to: &Dest, by_var: bool, want: &[u8]) -> Option<&[u8]> {
+        // SAFETY: see `rows`.
+        let i = self.rows(|es| unsafe {
+            let (p, n) = (want.as_ptr(), want.len());
+            proved::unlock(es.as_ptr(), es.len(), &place(to), by_var, p, n)
+        });
+        Some(&self.entries.get(i)?.key)
+    }
+
+    /// Show the entries, in order, to a function of `proved`, which reads them
+    /// through pointers. Every pointer and length comes from a live slice that
+    /// outlives the call to `f` and does not change during it.
+    fn rows<R>(&self, f: impl FnOnce(&[proved::Entry]) -> R) -> R {
+        let parts: Vec<(Vec<_>, Vec<_>)> = self
+            .entries
+            .iter()
+            .map(|e| {
+                (
+                    e.dests.iter().map(place).collect(),
+                    e.slots.iter().map(field).collect(),
+                )
+            })
+            .collect();
+        let rows: Vec<_> = self
+            .entries
+            .iter()
+            .zip(&parts)
+            .map(|(e, (places, fields))| proved::Entry {
+                var: e.var.as_ptr(),
+                var_len: e.var.len(),
+                stand_in: e.stand_in.as_ptr(),
+                stand_in_len: e.stand_in.len(),
+                key: e.key.as_ptr(),
+                key_len: e.key.len(),
+                places: places.as_ptr(),
+                places_len: places.len(),
+                fields: fields.as_ptr(),
+                fields_len: fields.len(),
+            })
+            .collect();
+        f(&rows)
     }
 
     /// The scrubber for replies on their way to the agent. It knows every key
@@ -156,57 +184,28 @@ impl Keyring {
     }
 }
 
-fn bound(dests: &[Dest], to: &Dest) -> bool {
-    let mut i = 0;
-    while i < dests.len() {
-        if dests[i].covers(to) {
-            return true;
-        }
-        i += 1;
+/// `d` as `proved` sees it. Valid while `d` is borrowed.
+fn place(d: &Dest) -> proved::Place {
+    proved::Place {
+        scheme: d.scheme as u8,
+        port: d.port,
+        host: d.host.as_ptr(),
+        host_len: d.host.len(),
     }
-    false
 }
 
-fn allowed(slots: &[Slot], slot: &Slot) -> bool {
-    let mut i = 0;
-    while i < slots.len() {
-        if slots[i] == *slot {
-            return true;
-        }
-        i += 1;
+/// `s` as `proved` sees it. Valid while `s` is borrowed.
+fn field(s: &Slot) -> proved::Field {
+    let (kind, name) = match s {
+        Slot::Header(n) => (0, n.as_str()),
+        Slot::Query(n) => (1, n.as_str()),
+        Slot::Login => (proved::LOGIN, ""),
+    };
+    proved::Field {
+        kind,
+        name: name.as_ptr(),
+        name_len: name.len(),
     }
-    false
-}
-
-/// `hay` with every non-overlapping occurrence of `needle`, left to right,
-/// replaced by `with`.
-fn replace(hay: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    let mut i = 0;
-    while i < hay.len() {
-        if !needle.is_empty() && matches_at(hay, i, needle) {
-            out.extend_from_slice(with);
-            i += needle.len();
-        } else {
-            out.push(hay[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
-fn matches_at(hay: &[u8], at: usize, needle: &[u8]) -> bool {
-    if hay.len() - at < needle.len() {
-        return false;
-    }
-    let mut j = 0;
-    while j < needle.len() {
-        if hay[at + j] != needle[j] {
-            return false;
-        }
-        j += 1;
-    }
-    true
 }
 
 #[cfg(test)]
@@ -294,5 +293,111 @@ mod tests {
     #[test]
     fn debug_shows_no_key() {
         assert_eq!(format!("{:?}", ring()), "Keyring(2 keys)");
+    }
+
+    /// The rules as first written, in ordinary Rust, to compare with `proved`.
+    mod before {
+        use super::*;
+
+        pub fn covers(b: &Dest, to: &Dest) -> bool {
+            let host = match b.host.strip_prefix("*.") {
+                Some(s) if !s.is_empty() => {
+                    let left = to.host.strip_suffix(s).and_then(|x| x.strip_suffix('.'));
+                    left.is_some_and(|x| !x.is_empty() && !x.starts_with('.'))
+                }
+                _ => b.host == to.host,
+            };
+            b.scheme == to.scheme && b.port == to.port && host
+        }
+
+        fn bound(e: &Entry, to: &Dest) -> bool {
+            e.dests.iter().any(|d| covers(d, to))
+        }
+
+        pub fn guards(r: &Keyring, to: &Dest) -> bool {
+            r.entries.iter().any(|e| bound(e, to))
+        }
+
+        pub fn fill(r: &Keyring, to: &Dest, slot: &Slot, value: &str) -> String {
+            let mut out = value.to_string();
+            for e in &r.entries {
+                if bound(e, to) && e.slots.contains(slot) && !e.stand_in.is_empty() {
+                    let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+                    out = out.replace(&text(&e.stand_in), &text(&e.key));
+                }
+            }
+            out
+        }
+
+        pub fn lend<'r>(
+            r: &'r Keyring,
+            to: &Dest,
+            is: impl Fn(&Entry) -> bool,
+        ) -> Option<&'r [u8]> {
+            let ok = |e: &&Entry| bound(e, to) && e.slots.contains(&Slot::Login) && is(e);
+            r.entries.iter().find(ok).map(|e| e.key.as_slice())
+        }
+    }
+
+    #[test]
+    fn proved_and_ordinary_code_agree() {
+        // A small repeatable random source; tiny alphabets make matches common.
+        let mut seed = 7u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        const HOSTS: [&str; 12] = [
+            "a.b", "x.a.b", "xa.b", ".a.b", "y.x.a.b", "b", "", "*.", "*.a.b", "*.b", "*", "*x.a.b",
+        ];
+        let (mut filled, mut lent) = (0, 0);
+        for _ in 0..20_000 {
+            let mut text = |max: usize| -> String {
+                (0..below(max + 1)).map(|_| ['a', 'b'][below(2)]).collect()
+            };
+            let words: Vec<String> = (0..12).map(|_| text(3)).collect();
+            let value = text(12);
+            let mut dest = || Dest {
+                scheme: [Scheme::Https, Scheme::Ssh][below(8) / 7],
+                host: HOSTS[below(HOSTS.len())].into(),
+                port: [443, 22][below(8) / 7],
+            };
+            let dests: Vec<Dest> = (0..8).map(|_| dest()).collect();
+            let to = dest();
+            let slots = [
+                Slot::Header("a".into()),
+                Slot::Header("b".into()),
+                Slot::Query("a".into()),
+                Slot::Login,
+            ];
+            let mut r = Keyring::new();
+            for k in 0..below(5) {
+                r.add(
+                    &words[k],
+                    words[4 + k].clone().into_bytes(),
+                    words[8 + k].clone().into_bytes(),
+                    dests[k..k + below(4)].to_vec(),
+                    slots[below(3)..].to_vec(),
+                );
+            }
+            for d in &dests {
+                assert_eq!(d.covers(&to), before::covers(d, &to), "{d:?} {to:?}");
+            }
+            assert_eq!(r.guards(&to), before::guards(&r, &to));
+            for slot in &slots {
+                let want = before::fill(&r, &to, slot, &value);
+                filled += usize::from(want != value);
+                assert_eq!(r.fill(&to, slot, value.as_bytes()), want.as_bytes());
+            }
+            let w = &words[below(8)];
+            let want = before::lend(&r, &to, |e| e.stand_in == w.as_bytes());
+            assert_eq!(r.unlock(&to, w.as_bytes()), want);
+            let want = before::lend(&r, &to, |e| e.var == *w);
+            assert_eq!(r.unlock_var(&to, w), want);
+            lent += usize::from(want.is_some());
+        }
+        assert!(filled > 1000 && lent > 1000, "{filled} {lent}");
     }
 }
