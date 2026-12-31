@@ -228,13 +228,7 @@ impl Gate {
             let value = (b.backend == Backend::Plainfile).then_some(e.value.as_str());
             match short_admin(conf, &e.var, value) {
                 Some(true) => {
-                    let user = "the user postgres (a superuser on most servers)";
-                    let flaw = format!("{} has fewer than {SHORT} characters", e.var);
-                    let better = "use a long random password with scram-sha-256";
-                    println!(
-                        "  WARN: connections will be {}",
-                        super::plan::refusal(&e.var, user, &flaw, better)
-                    );
+                    println!("  WARN: {} is a short password. {ADMIN}", e.var);
                     warnings += 1;
                 }
                 Some(false) => println!("      {ADMIN}"),
@@ -268,10 +262,11 @@ impl Gate {
     }
 }
 
-const ADMIN: &str = "The user postgres is a superuser on most servers. With a password of \
-     fewer than 16 characters, or one stored as md5, the gate refuses such a login";
+const ADMIN: &str = "This user is a superuser on most servers, and agents could get at its \
+     password if that has fewer than 16 characters. The gate refuses such a login to PostgreSQL, \
+     and warns of one to MySQL at launch. If the password is no secret: open = NAME in gate.conf";
 
-/// Is this the password of PostgreSQL's usual superuser, and short (`true`) or of
+/// Is this the password of a database's usual superuser, and short (`true`) or of
 /// a length that only the vault knows (`false`)?
 fn short_admin(conf: &GateConf, var: &str, value: Option<&str>) -> Option<bool> {
     let (binds, password) = match value.map(split_url) {
@@ -279,9 +274,12 @@ fn short_admin(conf: &GateConf, var: &str, value: Option<&str>) -> Option<bool> 
         _ => (conf.binds_for(var), value.map(str::to_string)),
     };
     let admin = |b: &Bind| {
-        b.dest.scheme == Scheme::Postgres
-            && b.user.as_deref() == Some("postgres")
-            && b.option("iam").is_none()
+        let usual = match b.dest.scheme {
+            Scheme::Postgres => "postgres",
+            Scheme::Mysql => "root",
+            _ => return false,
+        };
+        b.user.as_deref() == Some(usual) && b.option("iam").is_none()
     };
     if !binds.iter().any(admin) {
         return None;
@@ -336,7 +334,7 @@ mod tests {
     #[test]
     fn a_short_password_of_the_usual_superuser_is_pointed_out() {
         let conf = GateConf::parse(
-            "bind = ROOT_PW = postgres://postgres@db/d\nbind = APP_PW = postgres://app@db/d",
+            "bind = ROOT_PW = postgres://postgres@db/d\nbind = MY_PW = mysql://root@db/d\nbind = APP_PW = postgres://app@db/d",
         )
         .unwrap();
         let long = "k".repeat(SHORT);
@@ -345,6 +343,8 @@ mod tests {
             ("ROOT_PW", None, Some(false)),
             ("ROOT_PW", Some("tiger7"), Some(true)),
             ("ROOT_PW", Some(&*long), None),
+            ("MY_PW", None, Some(false)),
+            ("MY_PW", Some("tiger7"), Some(true)),
             ("APP_PW", None, None),
             ("APP_PW", Some("tiger7"), None),
             ("DATABASE_URL", None, None),

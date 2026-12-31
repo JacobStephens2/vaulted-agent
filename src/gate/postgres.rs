@@ -1106,7 +1106,7 @@ fn to_agent(mut from: ReadHalf, agent: &mut WriteHalf, patterns: &Patterns) -> i
                 agent.write_all(&buf[sent..body])?;
                 sent = body;
                 at = body;
-                long = Some((len - 4, Scrubber::new(patterns)));
+                long = Some((len - 4, Scrubber::whole(patterns)));
             } else if end <= have {
                 if kind != b'Z' {
                     patterns.mask_all(&mut buf[body..end]);

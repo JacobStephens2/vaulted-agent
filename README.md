@@ -1069,6 +1069,8 @@ is short. There are three ways out:
 - Bind an ordinary user.
 - Use a long random password with `password_encryption = 'scram-sha-256'`.
 
+A MySQL or MariaDB login of that kind can do the same, and gets a warning at launch.
+
 **What it does not do.** It stops theft, not misuse: while it runs, an agent can
 ask a service for anything its key allows. Every process of the agent's account
 can start a session for any Harness on the machine, and can use the stand-ins and

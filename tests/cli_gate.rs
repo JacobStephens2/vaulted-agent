@@ -159,6 +159,17 @@ fn doctor_says_what_is_wrong_with_the_gate() {
         "gate_user = va-no-such-account\ndefault_backend = plainfile\n",
     )
     .unwrap();
+    fs::write(
+        s.config_dir.join("manifests/keys.env"),
+        format!("OPENAI_API_KEY={KEY}\nA_PASSWORD=x\nB_PASSWORD=x\n"),
+    )
+    .unwrap();
+    fs::write(
+        s.config_dir.join("gate.conf"),
+        "bind = A_PASSWORD = mysql://app@db.internal/app\n\
+         bind = B_PASSWORD = mysql://root@db.internal/app\n",
+    )
+    .unwrap();
     let o = s.vaulted_agent().arg("doctor").output().unwrap();
     let t = text(&o);
     assert!(!o.status.success(), "{t}");
@@ -168,5 +179,6 @@ fn doctor_says_what_is_wrong_with_the_gate() {
         t.contains("OPENAI_API_KEY -> https://api.openai.com"),
         "{t}"
     );
+    assert!(t.contains("WARN: B_PASSWORD is a short password"), "{t}");
     assert!(!t.contains(KEY));
 }

@@ -152,6 +152,7 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
         agent_uid,
     });
 
+    p.notes.extend(risky(&ctx, &p.locals));
     let postgres = |l: &&plan::Local| l.bind.dest.scheme == Scheme::Postgres;
     let logins: Vec<_> = p.locals.iter().filter(postgres).cloned().collect();
     let mut ports = Vec::new();
@@ -165,7 +166,6 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
             _ => redis::serve(ctx, listener, l),
         });
     }
-    p.notes.extend(risky(&ctx, logins));
     plan::finish(&mut p, &ports, &aliases);
     plan::trust_locals(&mut p, &bundle.display().to_string());
 
@@ -202,14 +202,22 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
     }))
 }
 
-/// What the operator should know about these PostgreSQL logins. A server that
+/// What the operator should know about these database logins. A server that
 /// takes its time does not hold up the launch for long.
-fn risky(ctx: &Shared, logins: Vec<plan::Local>) -> Vec<String> {
+fn risky(ctx: &Shared, logins: &[plan::Local]) -> Vec<String> {
     let (tell, told) = std::sync::mpsc::channel();
-    for l in logins.clone() {
-        let (tell, ctx, all) = (tell.clone(), ctx.clone(), logins.clone());
+    let mut postgres = logins.to_vec();
+    postgres.retain(|l| l.bind.dest.scheme == Scheme::Postgres);
+    for l in logins {
+        let (tell, ctx, l) = (tell.clone(), ctx.clone(), l.clone());
+        let all = postgres.clone();
         std::thread::spawn(move || {
-            if let Some(w) = postgres::warn(ctx, l, all) {
+            let warning = match l.bind.dest.scheme {
+                Scheme::Postgres => postgres::warn(ctx, l, all),
+                Scheme::Mysql => mysql::warn(&ctx, &l),
+                _ => None,
+            };
+            if let Some(w) = warning {
                 let _ = tell.send(w);
             }
         });

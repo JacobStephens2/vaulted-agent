@@ -27,8 +27,9 @@
 //! Trusted is a certificate for the right name, or a server on this machine that
 //! is known not to run as the agent.
 //!
-//! Not covered: a server account may be allowed to read `mysql.user`, where a
-//! hash of the password stands, and SQL can turn any text around.
+//! An account may be allowed to read `mysql.user`, where the password stands in
+//! a form that gives a short one away. Every such form is masked ([`stored`]),
+//! but SQL can turn a text around first, so [`warn`] tells of short passwords.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -38,7 +39,8 @@ use ring::digest;
 use super::conf;
 use super::plan::Local;
 use super::relay::{self, Filter, Link, Masker};
-use super::scrub::Patterns;
+use super::scrub::{secret_part, Patterns, BYTES};
+use super::stored;
 use super::{Ctx, Shared};
 
 const LONG_PASSWORD: u32 = 1;
@@ -73,12 +75,25 @@ pub fn serve(ctx: Shared, listener: TcpListener, local: Local) {
 }
 
 fn handler(ctx: Shared, local: Local) -> impl Fn(TcpStream) + Send + Sync + 'static {
-    let patterns = ctx.ring.scrubber_for(&local.bind.dest);
+    let dest = &local.bind.dest;
+    let mut patterns = ctx.ring.scrubber_for(dest);
+    let key = ctx.ring.unlock(dest, local.stand_in.as_bytes());
+    if let Some(form) = key.and_then(unsalted) {
+        patterns = patterns.and(&Patterns::new(std::iter::once(form.as_bytes())));
+    }
     move |s| {
         if waits(&s).unwrap_or(false) {
             let _ = session(&ctx, &patterns, &local, s);
         }
     }
+}
+
+/// What `mysql_native_password` stores, without its star. Not for a short
+/// password, where a mask of just this would answer guesses.
+fn unsalted(key: &[u8]) -> Option<String> {
+    let long = secret_part(key).len() >= BYTES;
+    let hash = long.then(|| sha1(&[&sha1(&[key])]))?;
+    Some(hash.iter().map(|c| format!("{c:02X}")).collect())
 }
 
 /// Is the client there, waiting for the greeting? Once it has hung up nobody can
@@ -446,6 +461,57 @@ struct Session<'a> {
     key: &'a [u8],
 }
 
+/// Log in once, to tell the operator if the agent could get at the password. Only
+/// a short one can be guessed, so for others the server is not asked. `None` also
+/// when the server cannot be reached, or when the binding names no user.
+pub fn warn(ctx: &Ctx, local: &Local) -> Option<String> {
+    let Local { var, bind, .. } = local;
+    let (host, user) = (&bind.dest.host, bind.user.as_ref()?);
+    let key = ctx.ring.unlock(&bind.dest, local.stand_in.as_bytes())?;
+    if key.len() >= BYTES {
+        return None;
+    }
+    let session = Session {
+        ctx,
+        patterns: &ctx.patterns,
+        local,
+        key,
+    };
+    let s = relay::dial(ctx, &bind.dest).ok()?;
+    let mut up = Chan { s, seq: 0 };
+    let hello = Greeting::parse(&up.read().ok()?)?;
+    let ask = Ask {
+        caps: LONG_PASSWORD,
+        max_packet: [0, 0, 0, 1],
+        charset: vec![hello.charset],
+        mariadb_caps: 0,
+        user: Vec::new(),
+        answer: Vec::new(),
+        db: Vec::new(),
+        plugin: Vec::new(),
+        attrs: Vec::new(),
+    };
+    let (mut up, answer) = session.log_in(up, hello, &ask).ok()?;
+    if answer.first() != Some(&0) {
+        return None;
+    }
+    let mut works = |query: &[u8]| {
+        up.seq = 0;
+        up.write(&[&[3], query].concat()).ok()?;
+        Some(up.read().ok()?.first()? != &0xff)
+    };
+    // A role that the agent would have to turn on. Older servers know none.
+    works(b"set role all")?;
+    works(b"select authentication_string from mysql.user limit 0")?.then(|| {
+        format!(
+            "{var} logs in to {host} as {user}, which can read stored passwords (a superuser, or \
+             close to one), and has fewer than {BYTES} characters. An agent can have the server \
+             compute on the stored form and guess the password from that. Give it a long random \
+             password, or bind an ordinary user"
+        )
+    })
+}
+
 fn session(ctx: &Ctx, patterns: &Patterns, local: &Local, s: TcpStream) -> io::Result<()> {
     let mut agent = Chan {
         s: Link::Plain(s),
@@ -508,6 +574,7 @@ fn session(ctx: &Ctx, patterns: &Patterns, local: &Local, s: TcpStream) -> io::R
         local,
         key,
     };
+    let version = hello.version.clone();
     let (mut up, answer) = match session.log_in(up, hello, &ask) {
         Ok(x) => x,
         Err(e) => return agent.fail(&e),
@@ -516,7 +583,7 @@ fn session(ctx: &Ctx, patterns: &Patterns, local: &Local, s: TcpStream) -> io::R
         return Ok(());
     }
 
-    let mut f = packets(patterns);
+    let mut f = Packets::new(patterns, &version, &session.db(&ask));
     let mut first = Vec::new();
     while let Some(rest) = relay::relay(&mut agent.s, &mut up.s, &mut f, first)? {
         first = rest;
@@ -526,6 +593,9 @@ fn session(ctx: &Ctx, patterns: &Patterns, local: &Local, s: TcpStream) -> io::R
         agent.seq = 1;
         if !session.change_user(&mut agent, &mut up, &b, ask.caps)? {
             return Ok(());
+        }
+        if let Some(ask) = Ask::parse_change(&b, ask.caps) {
+            f.in_db(&session.db(&ask));
         }
     }
     Ok(())
@@ -857,19 +927,73 @@ struct Packets<'a> {
     goes_on: bool,
     /// A `COM_CHANGE_USER` to be answered by [`Session::change_user`].
     change: Option<Vec<u8>>,
+    /// The start of the agent's command, if this is a MariaDB.
+    asking: Option<Vec<u8>>,
     mask: Masker<'a>,
 }
 
-fn packets(patterns: &Patterns) -> Packets<'_> {
-    Packets {
-        up_left: 0,
-        down_left: 0,
-        down_goes_on: false,
-        last_seq: 0,
-        goes_on: false,
-        change: None,
-        mask: Masker::new(patterns),
+impl<'a> Packets<'a> {
+    fn new(patterns: &'a Patterns, version: &[u8], db: &[u8]) -> Self {
+        let mut mask = Masker::new(patterns);
+        mask.stored = stored::mysql;
+        let mut new = Packets {
+            up_left: 0,
+            down_left: 0,
+            down_goes_on: false,
+            last_seq: 0,
+            goes_on: false,
+            change: None,
+            asking: has(version, b"mariadb").then(Vec::new),
+            mask,
+        };
+        new.in_db(db);
+        new
     }
+
+    /// The agent works in this database now.
+    fn in_db(&mut self, db: &[u8]) {
+        let mariadb = self.asking.is_some() && db.eq_ignore_ascii_case(b"mysql");
+        self.mask.stored = if mariadb {
+            stored::mariadb
+        } else {
+            stored::mysql
+        };
+    }
+
+    /// Does the command in `asking` read stored passwords?
+    fn consider(&mut self) {
+        let Some(sent) = self.asking.as_mut().map(std::mem::take) else {
+            return;
+        };
+        if let [0x02, db @ ..] = sent.as_slice() {
+            return self.in_db(db);
+        }
+        let words: Vec<_> = sent
+            .split(u8::is_ascii_whitespace)
+            .filter(|w| !w.is_empty())
+            .collect();
+        let sent = words.join(&b' ');
+        if ASKING.iter().any(|w| has(&sent, w)) {
+            self.mask.stored = stored::mariadb;
+        }
+    }
+}
+
+/// Part of every ordinary way to MariaDB's stored passwords.
+const ASKING: &[&[u8]] = &[
+    b"authentication_string",
+    b"global_priv",
+    b"ed25519",
+    b"mysql.",
+    b"`mysql`",
+    b"use mysql",
+    b"create user",
+    b"show grants",
+];
+
+fn has(text: &[u8], word: &[u8]) -> bool {
+    text.windows(word.len())
+        .any(|w| w.eq_ignore_ascii_case(word))
 }
 
 fn packet_len(b: &[u8]) -> usize {
@@ -894,6 +1018,13 @@ impl Filter for Packets<'_> {
                 to.extend_from_slice(&b[..n]);
                 self.up_left -= n;
                 at += n;
+                if let Some(sent) = &mut self.asking {
+                    let room = LOGIN_PACKET.saturating_sub(sent.len());
+                    sent.extend_from_slice(&b[..n.min(room)]);
+                }
+                if self.up_left == 0 {
+                    self.consider();
+                }
                 continue;
             }
             if b.len() < 4 || (b.len() == 4 && packet_len(b) > 0) {
@@ -1141,6 +1272,120 @@ mod tests {
         assert_eq!(server.join().unwrap(), b"\x03select 1");
     }
 
+    #[cfg(target_os = "linux")]
+    const HASH: &str = "*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19";
+    const ED: &str = "ZIgUREUg5PVgQ6LskhXmO+eZLS0nC8be6HPjYWR4YJY";
+
+    /// Also of a login whose password is short.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_stored_form_of_a_password_does_not_come_back() {
+        let url = "mysql://app@127.0.0.1:PORT/shop";
+        let (gate, server) = start(url, CARRIED, |mut c| {
+            c.read().unwrap();
+            c.write(&[0, 0, 0, 2, 0, 0, 0]).unwrap();
+            for part in [HASH.len(), 9] {
+                c.read().unwrap();
+                let row = [&[HASH.len() as u8], HASH.as_bytes(), b"\x01N"].concat();
+                c.s.write_all(&[row.len() as u8, 0, 0, 1]).unwrap();
+                for piece in row.chunks(part + 1) {
+                    c.s.write_all(piece).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        });
+        let mut c = agent_at(gate);
+        let g = Greeting::parse(&c.read().unwrap()).unwrap();
+        c.write(&login(STAND_IN, SHA2, &g.challenge)).unwrap();
+        c.read().unwrap();
+        c.read().unwrap();
+        for _ in 0..2 {
+            c.seq = 0;
+            c.write(b"\x03select it").unwrap();
+            let row = format!("{}*{}\x01N", HASH.len() as u8 as char, "*".repeat(40));
+            assert_eq!(c.read().unwrap(), row.as_bytes());
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn base64_is_a_stored_password_only_where_one_is_asked_for() {
+        let (ctx, _) = gate_session("mysql://127.0.0.1", me());
+        let shown = |version: &str, db: &[u8], sent: &[&[u8]]| {
+            let mut f = Packets::new(&ctx.patterns, version.as_bytes(), db);
+            let mut to = Vec::new();
+            for s in sent {
+                let packet = [&[s.len() as u8, 0, 0, 0], *s].concat();
+                for half in packet.chunks(9) {
+                    f.up(&mut half.to_vec(), &mut to).unwrap();
+                }
+            }
+            to.clear();
+            let row = [&[44, 0, 0, 1, 43], ED.as_bytes()].concat();
+            f.down(&mut row.clone(), &mut to).unwrap();
+            assert_eq!(to.len(), row.len());
+            to == row
+        };
+        let maria = "5.5.5-10.11.14-MariaDB";
+        let ask = b"\x03select hex(Authentication_String) x from t";
+        assert!(!shown(maria, b"", &[ask]));
+        assert!(!shown(maria, b"", &[ask, b"\x03select 1"]));
+        assert!(!shown(maria, b"", &[b"\x03show  CREATE  user"]));
+        assert!(!shown(maria, b"", &[b"\x03show grants"]));
+        assert!(!shown(maria, b"mysql", &[b"\x03select password from user"]));
+        assert!(!shown(maria, b"", &[b"\x02mysql"]));
+        assert!(shown(maria, b"", &[b"\x02mysql", b"\x02shop"]));
+        assert!(shown(maria, b"", &[b"\x03select token from sessions"]));
+        assert!(shown("8.0.46", b"", &[ask]));
+    }
+
+    #[test]
+    fn only_a_long_password_is_known_by_its_unsalted_form() {
+        // SELECT PASSWORD('0123456789password')
+        assert_eq!(unsalted(b"short1"), None);
+        let known = "F1FF959637D8DF25B78F036A277D6338780879E0";
+        assert_eq!(unsalted(b"0123456789password").as_deref(), Some(known));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_short_password_is_pointed_out_if_the_login_reads_stored_ones() {
+        // The answer to the last question: two columns or so, or "denied".
+        let warning = |key: &str, last: &'static [u8]| {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let (done, asked) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let s = l.accept().unwrap().0;
+                s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut c = Chan { s, seq: 0 };
+                c.write(&greeting(CARRIED)).unwrap();
+                let Ok(b) = c.read() else { return };
+                assert_eq!(Ask::parse(&b).unwrap().user, b"root");
+                c.write(&[0, 0, 0, 2, 0, 0, 0]).unwrap();
+                assert!(has(&c.read().unwrap(), b"set role all"));
+                c.write(b"\xff\x28\x04#42000no roles").unwrap();
+                assert!(has(&c.read().unwrap(), b"mysql.user"));
+                c.write(last).unwrap();
+                done.send(()).unwrap();
+            });
+            let url = format!("mysql://root:{key}@127.0.0.1:{port}/shop");
+            let (ctx, local) = gate_session(&url, me() + 1);
+            let w = warn(&ctx, &local);
+            if key.len() < BYTES {
+                let wait = std::time::Duration::from_secs(5);
+                asked.recv_timeout(wait).expect("not asked");
+            }
+            w
+        };
+        let w = warning("tiger7", b"\x01").unwrap();
+        assert!(w.contains("DB logs in to 127.0.0.1 as root"), "{w}");
+        assert!(!w.contains("tiger7"));
+        assert_eq!(warning("tiger7", b"\xff\x76\x04#42000denied"), None);
+        assert_eq!(warning("a-long-password-0123456789", b"\x01"), None);
+    }
+
     /// A server hands a clear password on to where it likes.
     #[test]
     #[cfg(target_os = "linux")]
@@ -1250,7 +1495,7 @@ mod tests {
     fn number_0_is_a_command_except_in_the_middle_of_a_file() {
         let (ctx, _) = gate_session("mysql://127.0.0.1", me());
         for (answered, change) in [(false, false), (true, true)] {
-            let mut f = packets(&ctx.patterns);
+            let mut f = Packets::new(&ctx.patterns, b"8.0", b"");
             let mut to = Vec::new();
             f.up(&mut vec![1, 0, 0, 255, b'x'], &mut to).unwrap();
             if answered {
