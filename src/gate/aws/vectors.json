@@ -1,0 +1,267 @@
+{
+ "JSON service, body hashed": {
+  "body": "{\"TableName\":\"t\"}",
+  "host": "dynamodb.us-east-1.amazonaws.com",
+  "method": "POST",
+  "sent": {
+   "headers": {
+    "Authorization": "AWS4-HMAC-SHA256 Credential=ASIA0123456789ABCDEF/20260102/us-east-1/dynamodb/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-amz-target, Signature=b9eeda5c6999916d6b68a7803c2143dd6ee472b205f6a50bd12508ca6f22be9c",
+    "Content-Type": "application/x-amz-json-1.0",
+    "Host": "dynamodb.us-east-1.amazonaws.com",
+    "User-Agent": "x",
+    "X-Amz-Date": "20260102T030405Z",
+    "X-Amz-Security-Token": "va0123456789abcdef0123456789abcdef01234567",
+    "X-Amz-Target": "DynamoDB_20120810.PutItem"
+   },
+   "target": "/"
+  },
+  "want": {
+   "headers": {
+    "Authorization": "AWS4-HMAC-SHA256 Credential=ASIAIOSFODNN7EXAMPLE/20260102/us-east-1/dynamodb/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-amz-target, Signature=3efa0d27148af91d829c55d506da64f3d544669562702e642d26a357c80a49de",
+    "Content-Type": "application/x-amz-json-1.0",
+    "Host": "dynamodb.us-east-1.amazonaws.com",
+    "User-Agent": "x",
+    "X-Amz-Date": "20260102T030405Z",
+    "X-Amz-Security-Token": "FwoGZXIvYXdzEXAMPLE/+token==",
+    "X-Amz-Target": "DynamoDB_20120810.PutItem"
+   },
+   "target": "/"
+  }
+ },
+ "path encoded twice": {
+  "body": "",
+  "host": "lambda.us-east-1.amazonaws.com",
+  "method": "GET",
+  "sent": {
+   "headers": {
+    "Authorization": "AWS4-HMAC-SHA256 Credential=ASIA0123456789ABCDEF/20260102/us-east-1/lambda/aws4_request, SignedHeaders=host;x-amz-date;x-amz-security-token, Signature=d2161f52e66f718955917106a360837d0483e256b3e119e12f15d85496950f2b",
+    "Host": "lambda.us-east-1.amazonaws.com",
+    "X-Amz-Date": "20260102T030405Z",
+    "X-Amz-Security-Token": "va0123456789abcdef0123456789abcdef01234567"
+   },
+   "target": "/2017-03-31/tags/arn%3Aaws%3Alambda%3Aus-east-1%3A1%3Afunction%3Ax?b=2&a=%2F"
+  },
+  "want": {
+   "headers": {
+    "Authorization": "AWS4-HMAC-SHA256 Credential=ASIAIOSFODNN7EXAMPLE/20260102/us-east-1/lambda/aws4_request, SignedHeaders=host;x-amz-date;x-amz-security-token, Signature=381fe7a2a3bc93654c4947a0b8c673f03482bafac59b40345f08bc08469eed30",
+    "Host": "lambda.us-east-1.amazonaws.com",
+    "X-Amz-Date": "20260102T030405Z",
+    "X-Amz-Security-Token": "FwoGZXIvYXdzEXAMPLE/+token=="
+   },
+   "target": "/2017-03-31/tags/arn%3Aaws%3Alambda%3Aus-east-1%3A1%3Afunction%3Ax?b=2&a=%2F"
+  }
+ },
+ "path tidied": {
+  "body": "",
+  "host": "x.us-east-1.amazonaws.com",
+  "method": "GET",
+  "sent": {
+   "headers": {
+    "Authorization": "AWS4-HMAC-SHA256 Credential=ASIA0123456789ABCDEF/20260102/us-east-1/execute/aws4_request, SignedHeaders=host;x-amz-date;x-amz-security-token, Signature=678a10193b6344ca0c39c59f58f92187733c8d013eb10aceb048fd071391beab",
+    "Host": "x.us-east-1.amazonaws.com",
+    "X-Amz-Date": "20260102T030405Z",
+    "X-Amz-Security-Token": "va0123456789abcdef0123456789abcdef01234567"
+   },
+   "target": "/a//b/./c/../d%20e/?x"
+  },
+  "want": {
+   "headers": {
+    "Authorization": "AWS4-HMAC-SHA256 Credential=ASIAIOSFODNN7EXAMPLE/20260102/us-east-1/execute/aws4_request, SignedHeaders=host;x-amz-date;x-amz-security-token, Signature=855e346aaf0f676a7de6e7e4433af34f769a5f9b15d0f742e4b738e9414d0f12",
+    "Host": "x.us-east-1.amazonaws.com",
+    "X-Amz-Date": "20260102T030405Z",
+    "X-Amz-Security-Token": "FwoGZXIvYXdzEXAMPLE/+token=="
+   },
+   "target": "/a//b/./c/../d%20e/?x"
+  }
+ },
+ "query protocol": {
+  "body": "Action=GetCallerIdentity&Version=2011-06-15",
+  "host": "sts.us-east-1.amazonaws.com",
+  "method": "POST",
+  "sent": {
+   "headers": {
+    "Authorization": "AWS4-HMAC-SHA256 Credential=ASIA0123456789ABCDEF/20260102/us-east-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=871fa78b45d0be2831c18a07b497e9efdca3f8fea69fd995289b7ba10854c7db",
+    "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+    "Host": "sts.us-east-1.amazonaws.com",
+    "X-Amz-Date": "20260102T030405Z"
+   },
+   "target": "/"
+  },
+  "want": {
+   "headers": {
+    "Authorization": "AWS4-HMAC-SHA256 Credential=ASIAIOSFODNN7EXAMPLE/20260102/us-east-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=38bde9c5ae77e4e0c8793ec08f4ceccfcef6f12e1b0bf1d4a9ce786a6359b12a",
+    "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+    "Host": "sts.us-east-1.amazonaws.com",
+    "X-Amz-Date": "20260102T030405Z"
+   },
+   "target": "/"
+  }
+ },
+ "s3 presigned": {
+  "body": "",
+  "host": "buck.s3.amazonaws.com",
+  "method": "GET",
+  "sent": {
+   "headers": {
+    "Host": "buck.s3.amazonaws.com"
+   },
+   "target": "/a%20b?response-content-type=text%2Fx&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIA0123456789ABCDEF%2F20260102%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20260102T030405Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Security-Token=va0123456789abcdef0123456789abcdef01234567&X-Amz-Signature=8e79b771022c4e70551c699c455b00678c0155fdefee24be80d673b829cc8fc5"
+  },
+  "want": {
+   "headers": {
+    "Host": "buck.s3.amazonaws.com"
+   },
+   "target": "/a%20b?response-content-type=text%2Fx&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIAIOSFODNN7EXAMPLE%2F20260102%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20260102T030405Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Security-Token=FwoGZXIvYXdzEXAMPLE%2F%2Btoken%3D%3D&X-Amz-Signature=3c6712e8d4479bdd489a12606c806b88a9f42295168540f9b5adc5576a936ccf"
+  }
+ },
+ "s3, awkward key": {
+  "body": "",
+  "host": "buck.s3.amazonaws.com",
+  "method": "GET",
+  "sent": {
+   "headers": {
+    "Authorization": "AWS4-HMAC-SHA256 Credential=ASIA0123456789ABCDEF/20260102/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-meta-a;x-amz-security-token, Signature=c9442642e1d19f97ce6ba5c07b1084952d1cdf70d3acee948a8223db9fe2dd61",
+    "Host": "buck.s3.amazonaws.com",
+    "X-Amz-Content-SHA256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "X-Amz-Date": "20260102T030405Z",
+    "X-Amz-Meta-A": " b   c ",
+    "X-Amz-Security-Token": "va0123456789abcdef0123456789abcdef01234567"
+   },
+   "target": "/a//../%C3%BC%2B%20%281%29?versionId=1&acl"
+  },
+  "want": {
+   "headers": {
+    "Authorization": "AWS4-HMAC-SHA256 Credential=ASIAIOSFODNN7EXAMPLE/20260102/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-meta-a;x-amz-security-token, Signature=b26a2a87c050d3333c7fabbda811a316cc528252e3937b0de45538eff0d81b06",
+    "Host": "buck.s3.amazonaws.com",
+    "X-Amz-Content-SHA256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "X-Amz-Date": "20260102T030405Z",
+    "X-Amz-Meta-A": " b   c ",
+    "X-Amz-Security-Token": "FwoGZXIvYXdzEXAMPLE/+token=="
+   },
+   "target": "/a//../%C3%BC%2B%20%281%29?versionId=1&acl"
+  }
+ },
+ "signed chunks": {
+  "host": "buck.s3.amazonaws.com",
+  "method": "PUT",
+  "sent": {
+   "body": "10000;chunk-signature=fdb07479e9ec7e73a5a7b53934e40dc0bf664e357219f75ac5b4f8e23ace9cef\r\n<a*65536>\r\n400;chunk-signature=553988bc7279bfeaed53989a23074a210de83076b7152f5c52c89b35fb7e19bd\r\n<a*1024>\r\n0;chunk-signature=1171a558e3dd81d682d60828dd89b136dcdc3ae2bdd8f8bab5f6a0c9cb52169f\r\n\r\n",
+   "headers": {
+    "Authorization": "AWS4-HMAC-SHA256 Credential=ASIA0123456789ABCDEF/20260102/us-east-1/s3/aws4_request,SignedHeaders=content-encoding;host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-security-token,Signature=b523fad5d57ab4ac51430e02c9fcf6bcdde28de54777d0e646728d53df9aa6fb",
+    "Content-Encoding": "aws-chunked",
+    "Host": "buck.s3.amazonaws.com",
+    "X-Amz-Content-Sha256": "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+    "X-Amz-Date": "20260102T030405Z",
+    "X-Amz-Decoded-Content-Length": "66560",
+    "X-Amz-Security-Token": "va0123456789abcdef0123456789abcdef01234567"
+   },
+   "target": "/chunked"
+  },
+  "want": {
+   "body": "10000;chunk-signature=5d51c06a3554236d64b3f9007a04f90a0869174b469f0457da68ba22f0aa6490\r\n<a*65536>\r\n400;chunk-signature=2e6a4d1c4d57a5b95055ab1bad9158eca92ca75aef9b5e58c3bd90957656b69a\r\n<a*1024>\r\n0;chunk-signature=3d6cce9f56173da4451176a3ccef5b8fb5978fdbcab72e336c045c4c46e68e87\r\n\r\n",
+   "headers": {
+    "Authorization": "AWS4-HMAC-SHA256 Credential=ASIAIOSFODNN7EXAMPLE/20260102/us-east-1/s3/aws4_request,SignedHeaders=content-encoding;host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-security-token,Signature=e97cd058edd8ddcfd18a9e9321f2a98d9ea8c494194062a44ac90f7be5a81818",
+    "Content-Encoding": "aws-chunked",
+    "Host": "buck.s3.amazonaws.com",
+    "X-Amz-Content-Sha256": "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+    "X-Amz-Date": "20260102T030405Z",
+    "X-Amz-Decoded-Content-Length": "66560",
+    "X-Amz-Security-Token": "FwoGZXIvYXdzEXAMPLE/+token=="
+   },
+   "target": "/chunked"
+  }
+ },
+ "signed chunks and trailer": {
+  "host": "buck.s3.amazonaws.com",
+  "method": "PUT",
+  "sent": {
+   "body": "10000;chunk-signature=6f72f4e8d81c94965fd4c2fbe7af6d6013261c52b8c34e476dc47344f077f4d4\r\n<a*65536>\r\n400;chunk-signature=fd2d7a12a071d53d54bdeb2bcabcc56187c3898a320d3a92778cb0e33ec0d779\r\n<a*1024>\r\n0;chunk-signature=86d0bb08555f43507fa42799af58d9bb73a185b5f1b5c77e759879df2e6bec82\r\nx-amz-checksum-crc32c:sOO8/Q==\n\r\nx-amz-trailer-signature:eaf8d0960a1b56f8be51a648055f621130dab92ae99e591bb6b87bf41edec75c\r\n\r\n",
+   "headers": {
+    "Authorization": "AWS4-HMAC-SHA256 Credential=ASIA0123456789ABCDEF/20260102/us-east-1/s3/aws4_request,SignedHeaders=content-encoding;host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-security-token;x-amz-trailer,Signature=2aa910722c693ce8fec07bf7030f032a9afed2d129321b3eda9e5b7980a53dc0",
+    "Content-Encoding": "aws-chunked",
+    "Host": "buck.s3.amazonaws.com",
+    "X-Amz-Content-Sha256": "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+    "X-Amz-Date": "20260102T030405Z",
+    "X-Amz-Decoded-Content-Length": "66560",
+    "X-Amz-Security-Token": "va0123456789abcdef0123456789abcdef01234567",
+    "X-Amz-Trailer": "x-amz-checksum-crc32c"
+   },
+   "target": "/chunked"
+  },
+  "want": {
+   "body": "10000;chunk-signature=6dbc56a6308b37ec0db4a4fa845139c21b426efb30d1cfab058f94bfaff71e5d\r\n<a*65536>\r\n400;chunk-signature=676d7e1043c08687b8d380e98be000f7c29de6b72cf7fbcf8c3b6db65e5f92d4\r\n<a*1024>\r\n0;chunk-signature=95b64d3a369188f9677126f3a14cb11bee0da5deaec9701a9fe8a02ecc1840e3\r\nx-amz-checksum-crc32c:sOO8/Q==\n\r\nx-amz-trailer-signature:e11ad3236becf4da6ac700ac9a105ee92b986831e6f65d9766b4729910fa7fe3\r\n\r\n",
+   "headers": {
+    "Authorization": "AWS4-HMAC-SHA256 Credential=ASIAIOSFODNN7EXAMPLE/20260102/us-east-1/s3/aws4_request,SignedHeaders=content-encoding;host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-security-token;x-amz-trailer,Signature=a9ce0dfaa47de8cde5730c1eb07439ed5d00e44ce5096627dba6ddaf2a3736f9",
+    "Content-Encoding": "aws-chunked",
+    "Host": "buck.s3.amazonaws.com",
+    "X-Amz-Content-Sha256": "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+    "X-Amz-Date": "20260102T030405Z",
+    "X-Amz-Decoded-Content-Length": "66560",
+    "X-Amz-Security-Token": "FwoGZXIvYXdzEXAMPLE/+token==",
+    "X-Amz-Trailer": "x-amz-checksum-crc32c"
+   },
+   "target": "/chunked"
+  }
+ },
+ "sts presigned": {
+  "body": "",
+  "host": "sts.us-east-1.amazonaws.com",
+  "method": "GET",
+  "sent": {
+   "headers": {
+    "Host": "sts.us-east-1.amazonaws.com"
+   },
+   "target": "/?Action=GetCallerIdentity&Version=2011-06-15&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIA0123456789ABCDEF%2F20260102%2Fus-east-1%2Fsts%2Faws4_request&X-Amz-Date=20260102T030405Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Security-Token=va0123456789abcdef0123456789abcdef01234567&X-Amz-Signature=a39f25cc08633894e2b8a7d7ba4240e22c7837924ef025cae291f29b5d7f15d3"
+  },
+  "want": {
+   "headers": {
+    "Host": "sts.us-east-1.amazonaws.com"
+   },
+   "target": "/?Action=GetCallerIdentity&Version=2011-06-15&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIAIOSFODNN7EXAMPLE%2F20260102%2Fus-east-1%2Fsts%2Faws4_request&X-Amz-Date=20260102T030405Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Security-Token=FwoGZXIvYXdzEXAMPLE%2F%2Btoken%3D%3D&X-Amz-Signature=35dde4da7e3ba75fd9017da12f914d1a811f4418a3c7baec5530b00c0a157e78"
+  }
+ },
+ "version 2": {
+  "body": "",
+  "host": "buck.s3.amazonaws.com",
+  "method": "PUT",
+  "sent": {
+   "headers": {
+    "Authorization": "AWS ASIA0123456789ABCDEF:yqf4mrWIaeA3XekGPGRBfVQ9eLA=",
+    "Content-Type": "text/plain",
+    "Date": "Fri, 02 Jan 2026 03:04:05 GMT",
+    "Host": "buck.s3.amazonaws.com",
+    "x-amz-meta-a": "b",
+    "x-amz-security-token": "va0123456789abcdef0123456789abcdef01234567"
+   },
+   "target": "/a%20b?acl&x=1"
+  },
+  "want": {
+   "headers": {
+    "Authorization": "AWS ASIAIOSFODNN7EXAMPLE:3R92xJe6X3SZ4yENPWntkZMGNkU=",
+    "Content-Type": "text/plain",
+    "Date": "Fri, 02 Jan 2026 03:04:05 GMT",
+    "Host": "buck.s3.amazonaws.com",
+    "x-amz-meta-a": "b",
+    "x-amz-security-token": "FwoGZXIvYXdzEXAMPLE/+token=="
+   },
+   "target": "/a%20b?acl&x=1"
+  }
+ },
+ "version 2 presigned": {
+  "body": "",
+  "host": "s3.amazonaws.com",
+  "method": "GET",
+  "sent": {
+   "headers": {
+    "Host": "s3.amazonaws.com"
+   },
+   "target": "/buck/a%20b?response-content-type=text%2Fx&AWSAccessKeyId=ASIA0123456789ABCDEF&Signature=leHLpzw3TfdAf1qj9p7C5s0TD%2F0%3D&x-amz-security-token=va0123456789abcdef0123456789abcdef01234567&Expires=1767323105"
+  },
+  "want": {
+   "headers": {
+    "Host": "s3.amazonaws.com"
+   },
+   "target": "/buck/a%20b?response-content-type=text%2Fx&AWSAccessKeyId=ASIAIOSFODNN7EXAMPLE&Signature=5%2Fmirb3Ou40%2B5I60oP%2FOx%2FYsibc%3D&x-amz-security-token=FwoGZXIvYXdzEXAMPLE%2F%2Btoken%3D%3D&Expires=1767323105"
+  }
+ }
+}
