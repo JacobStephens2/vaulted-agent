@@ -63,6 +63,13 @@ the last step, towards the service it is bound to, and ends with the agent.
   token of 43 characters, so it is masked only on a connection that has asked
   for stored passwords, and so is Redis' SHA-256.
 
+- **Private keys that sign logins (Google service accounts, GitHub Apps).** The
+  agent gets a private key of its own. The gate signs what that key signed again
+  with the real one, on its way to the service, and only if it ends within an
+  hour, so that a signature that got out would soon be worthless. It does not
+  judge the other claims: what the key may do is the service's affair. The access
+  token that comes back becomes a stand-in too.
+
 ## Invariants (additions to CONTEXT.md)
 
 1. No key of a gated launch is ever in the agent account's environment, argv,

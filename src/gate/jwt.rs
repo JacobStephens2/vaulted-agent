@@ -7,6 +7,7 @@
 //! stand-in for it, which works like any other from then on.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ring::rand::SystemRandom;
 use ring::rsa::PublicKeyComponents;
@@ -254,12 +255,22 @@ fn read(part: &str) -> Option<Value> {
     v.is_object().then_some(v)
 }
 
+/// Google takes an hour at most and GitHub ten minutes, but a signature that
+/// gets out must not depend on that. The rest is for clocks that disagree.
+const LONGEST: f64 = 3600.0 + 300.0;
+
+fn now() -> f64 {
+    let t = SystemTime::now().duration_since(UNIX_EPOCH);
+    t.map_or(0.0, |t| t.as_secs_f64())
+}
+
 /// The same token as `jwt`, signed with the real key, if `jwt` is signed with
 /// the agent's key for one that may be used at `to`.
 fn sign_again(ring: &Keyring, to: &Dest, jwt: &str) -> Option<String> {
     let (text, signature) = jwt.rsplit_once('.')?;
     let (head, claims) = text.split_once('.')?;
-    if read(head)?["alg"] != "RS256" || read(claims).is_none() {
+    let ends = read(claims)?["exp"].as_f64()?;
+    if read(head)?["alg"] != "RS256" || ends > now() + LONGEST {
         return None;
     }
     let (n, signature) = (bytes(N), plain_bytes(signature)?);
@@ -566,16 +577,18 @@ pub mod tests {
     fn only_what_the_agents_key_signed_is_signed_again_and_only_for_its_service() {
         let (mut ring, to) = (Keyring::default(), at("api.github.com"));
         let own = held(&mut ring, to.clone());
-        let ours = token(&own, r#"{"iss":"7"}"#);
-        assert_eq!(
-            sign_again(&ring, &to, &ours),
-            Some(token(REAL, r#"{"iss":"7"}"#))
-        );
+        let ends = |after: f64| format!(r#"{{"iss":"7","exp":{}}}"#, (now() + after) as u64);
+        let soon = ends(3600.0);
+        let ours = token(&own, &soon);
+        assert_eq!(sign_again(&ring, &to, &ours), Some(token(REAL, &soon)));
         assert_eq!(sign_again(&ring, &at("evil.example"), &ours), None);
         let another = private_key(REAL, &mut hex).unwrap().text;
         let (text, _) = ours.rsplit_once('.').unwrap();
         for bad in [
-            token(&another, r#"{"iss":"7"}"#),
+            token(&another, &soon),
+            token(&own, r#"{"iss":"7"}"#),
+            token(&own, r#"{"iss":"7","exp":"9999999999"}"#),
+            token(&own, &ends(7200.0)),
             token(&own, "not a claim"),
             ours.replacen("ey", "eY", 1),
             format!("{text}."),
@@ -594,10 +607,11 @@ pub mod tests {
         assert_eq!(call(&ring, &to, "POST", "/revoke"), None);
         assert_eq!(call(&ring, &at("other.example"), "POST", "/token"), None);
 
+        let soon = format!(r#"{{"exp":{}}}"#, now() as u64 + 3600);
         let grant = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer";
-        let form = format!("assertion={}&{grant}", token(&own, "{}"));
+        let form = format!("assertion={}&{grant}", token(&own, &soon));
         let (form, sent) = google_body(&ring, &to, form.as_bytes()).unwrap();
-        assert_eq!(sent, token(REAL, "{}"));
+        assert_eq!(sent, token(REAL, &soon));
         assert!(form.ends_with(&sent) && !asks_for_id(&sent));
         assert!(asks_for_id(&token(&own, r#"{"target_audience":"x"}"#)));
         let stolen = "grant_type=refresh_token&refresh_token=x";

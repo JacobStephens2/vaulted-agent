@@ -477,7 +477,8 @@ fn a_key_broken_over_lines_does_not_get_out_at_a_pause() {
             let piece = std::str::from_utf8(piece).unwrap();
             assert!(!got.contains(piece), "{path}: {got}");
         }
-        let masked = got.contains("sk-proj-**********\r\n    **********\r\n");
+        // The lines may come in one chunk or in several.
+        let masked = got.contains("sk-proj-**********\r\n") && !got.contains("502 ");
         // A folded header is refused.
         let refused = path == "/folded" && got.starts_with("HTTP/1.1 502 ");
         assert!(masked || refused, "{path}: {got}");
@@ -764,7 +765,9 @@ fn a_program_signs_in_with_a_private_key_it_does_not_have() {
     });
     let mut s = r.connect();
     let host = format!("Host: api.test:{}", r.service);
-    let ours = token(&r.signs, r#"{"iss":"7"}"#);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let claims = format!(r#"{{"iss":"7","exp":{}}}"#, now.unwrap().as_secs() + 600);
+    let ours = token(&r.signs, &claims);
     write!(
         s,
         "POST /app/installations/5/access_tokens HTTP/1.1\r\n{host}\r\n\
@@ -780,7 +783,7 @@ fn a_program_signs_in_with_a_private_key_it_does_not_have() {
         got.push(one[0]);
     }
     let got = String::from_utf8(got).unwrap();
-    let real = token(REAL, r#"{"iss":"7"}"#);
+    let real = token(REAL, &claims);
     let seen = field(&r.head(), "authorization").unwrap();
     assert_eq!(seen, format!("Bearer {real}"));
     let signature = real.rsplit('.').next().unwrap();
