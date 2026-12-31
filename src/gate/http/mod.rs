@@ -7,6 +7,7 @@
 //! (`reply`, `ws`).
 
 mod body;
+mod catch;
 mod graphql;
 mod gzip;
 mod head;
@@ -34,8 +35,10 @@ use super::core::{Dest, Scheme};
 use super::jwt::Tokens;
 use super::{aws, net, Shared};
 use crate::error::{Error, Result};
+pub use catch::NAMES;
 pub use request::authority;
 use request::refuse;
+pub use request::OVERRIDES;
 
 /// The session's own certificate authority. Its private key never leaves the
 /// gate, and it is gone when the session ends.

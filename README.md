@@ -1054,7 +1054,13 @@ That matters for `pass`, whose store and GPG key must be in the gate account's
 home.
 
 **Calls that hand out keys** are refused at the services the gate knows, such as
-creating a token or reading stored variables, also through GraphQL.
+creating a token or reading stored variables, also through GraphQL. For AWS the
+list is made from Amazon's own descriptions of its services, so it also covers calls
+such as `ec2 create-key-pair` and `apigateway create-api-key`. Calls that list or
+describe things are answered unless a secret is really among them, for example the
+password of an Amplify app or the shared key of a VPN. For services that are newer
+than the list, an AWS reply is cut off where a `SecretAccessKey` or a session,
+access, refresh or bearer token begins. Objects in S3 are left alone.
 `allow_key_making = HOST` lets them through.
 
 **Database superusers.** A PostgreSQL login that can read stored passwords (a

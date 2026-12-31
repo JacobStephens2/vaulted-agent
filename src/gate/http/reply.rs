@@ -95,7 +95,7 @@ pub fn read(raw: &[u8], asked: &Expected, close: bool) -> Result<Reply, &'static
             .filter(|e| !["identity", "aws-chunked", "utf-8", "none"].contains(&e.as_str()))
             .collect();
         match &coded[..] {
-            _ if asked.exact => {}
+            _ if asked.exact && asked.catch.is_none() => {}
             [] => {}
             // A part of something compressed cannot be read by itself.
             [one]
@@ -105,7 +105,8 @@ pub fn read(raw: &[u8], asked: &Expected, close: bool) -> Result<Reply, &'static
             {
                 gzip = true;
                 chunked = true;
-                head::remove(&mut h, &["content-length", "content-md5", "digest"]);
+                let sums = ["content-length", "content-md5", "digest", "x-amz-crc32"];
+                head::remove(&mut h, &sums);
             }
             _ => {
                 return Err("it is compressed in a way that was not asked for, \
