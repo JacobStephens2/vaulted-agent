@@ -23,8 +23,6 @@ use super::scrub::{self, secret_part, Patterns};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Scheme {
     Https,
-    /// Unencrypted HTTP. Accepted in a binding for loopback hosts only.
-    HttpLoopback,
     Aws,
     Postgres,
     Mysql,
@@ -83,6 +81,7 @@ impl std::fmt::Debug for Keyring {
 }
 
 impl Keyring {
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }
@@ -195,9 +194,8 @@ impl Keyring {
 
     /// The scrubber for replies of web services: every key that one may be sent.
     pub fn web_scrubber(&self) -> Patterns {
-        use Scheme::{Aws, HttpLoopback, Https};
         self.patterns(|e| {
-            let web = |d: &Dest| matches!(d.scheme, Https | HttpLoopback | Aws);
+            let web = |d: &Dest| matches!(d.scheme, Scheme::Https | Scheme::Aws);
             e.dests.iter().any(web)
         })
     }

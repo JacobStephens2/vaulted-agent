@@ -240,7 +240,6 @@ impl Gate {
 fn place(scheme: Scheme, host: &str, port: u16) -> String {
     let (name, usual) = match scheme {
         Scheme::Https => ("https", 443),
-        Scheme::HttpLoopback => ("http", 80),
         Scheme::Aws => ("aws", 443),
         Scheme::Postgres => ("postgres", 5432),
         Scheme::Mysql => ("mysql", 3306),

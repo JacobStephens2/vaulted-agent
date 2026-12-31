@@ -143,10 +143,6 @@ impl Patterns {
         self
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.table.next.is_empty()
-    }
-
     /// Mask everything in a buffer that is complete (a header block, a frame).
     pub fn mask_all(&self, b: &mut [u8]) {
         self.table.scan(b, 0, true);
