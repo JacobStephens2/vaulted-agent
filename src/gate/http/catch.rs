@@ -84,6 +84,7 @@ impl Catch {
             form: Form::Fresh(Fresh {
                 starts,
                 escaped: false,
+                escape: Escape::default(),
                 text: None,
                 last: Vec::new(),
                 named: false,
@@ -182,9 +183,50 @@ fn is_secret(b: u8, stars: &mut u8) -> Option<bool> {
     (*stars == 3).then_some(false)
 }
 
+/// Undoes `\\u0041` and `\\x41` in a JSON string.
+#[derive(Default)]
+struct Escape {
+    /// Digits still to come, or [`KIND`] behind the backslash.
+    left: u8,
+    code: u32,
+}
+
+const KIND: u8 = 8;
+
+impl Escape {
+    /// The next character, if `b` completes one. 0 stands for any that no name
+    /// or key has in it.
+    fn undo(&mut self, b: u8) -> Option<u8> {
+        self.left = match (self.left, b) {
+            (0, b'\\') => KIND,
+            (0, _) => return Some(b),
+            (KIND, b'u' | b'x') => {
+                self.code = 0;
+                if b == b'u' {
+                    4
+                } else {
+                    2
+                }
+            }
+            (left, _) => {
+                let digit = char::from(b).to_digit(16).filter(|_| left != KIND);
+                self.code = self.code << 4 | digit.unwrap_or_default();
+                if digit.is_none() || left == 1 {
+                    self.left = 0;
+                    let c = u8::try_from(self.code).ok();
+                    return Some(c.filter(|_| digit.is_some()).unwrap_or(0));
+                }
+                left - 1
+            }
+        };
+        None
+    }
+}
+
 #[derive(Default)]
 struct Json {
     escaped: bool,
+    escape: Escape,
     at: At,
     name: Name,
 }
@@ -219,9 +261,13 @@ impl Json {
             // Any quote may be the one before the name.
             _ if quote => {
                 self.name.read.clear();
+                self.escape.left = 0;
                 At::Name
             }
-            At::Name if self.name.takes(b) => At::Name,
+            At::Name => match self.escape.undo(b) {
+                Some(b) if !self.name.takes(b) => At::Any,
+                _ => At::Name,
+            },
             _ => At::Any,
         };
         false
@@ -232,6 +278,7 @@ struct Fresh {
     /// How the keys begin, with a space between.
     starts: &'static str,
     escaped: bool,
+    escape: Escape,
     /// The start of the string being read, and of the last one.
     text: Option<Vec<u8>>,
     last: Vec<u8>,
@@ -252,11 +299,17 @@ impl Fresh {
                 self.text = None;
             }
             Some(text) if text.len() < 64 => {
+                let Some(b) = self.escape.undo(b) else {
+                    return false;
+                };
                 text.push(b);
                 return self.named && is_fresh(self.starts, text);
             }
             Some(_) => {}
-            None if quote => self.text = Some(Vec::new()),
+            None if quote => {
+                self.escape.left = 0;
+                self.text = Some(Vec::new());
+            }
             None if b == b':' => self.named = is_key_name(&self.last),
             None => {}
         }
@@ -607,6 +660,7 @@ mod tests {
             r#"{"token":"ghs_0123456789abcdef0123"}"#,
             r#"{"a":"\\","new_key" : { "value" :"github_pat_0123456789abcdef"}}"#,
             r#"{"tokens":["x","ghs_0123456789abcdef"]}"#,
+            r#"{"t\u006Fken":"\u0067hs_0123456789abcdef"}"#,
         ] {
             assert!(sees(git, reply), "{reply}");
         }
@@ -631,6 +685,7 @@ mod tests {
             "\n {\"secret_access_key\" :\r\n \"x\"}",
             r#"{"a":"","b":"\\","secretAccessKey":"x"}"#,
             "data: {\"SECRET-ACCESS-KEY\":\"x\"}\n\n",
+            r#"{"secret\u0041ccess\x4bey":"x"}"#,
             r#"{"token":"t","PassWord":"**x"}"#,
             "<R><password>*x</password></R>",
             "<?xml version=\"1.0\"?><R><SecretAccessKey>x</SecretAccessKey></R>",

@@ -128,6 +128,12 @@ the last step, towards the service it is bound to, and ends with the agent.
   documentation, code, chat and search results pass. Files that GitHub sends raw have
   another type than JSON and are not searched. Google's have no usable beginning:
   `AIza` stands on public web pages, `GOOG1E` is only the name of a key.
+
+  Looking at replies, here and for AWS, is only a backstop; the tables of calls are the
+  main defence. It finds a key of a known shape or under a known name, also if the
+  JSON has the name escaped (`\u0041`, `\x41`). A service that returns a fresh key
+  under a name nobody expects, or escaped in some other way, is not caught. The real
+  services are not known to do that for the calls the gate lets through.
 - **A signature must name the service of its host.** Otherwise a call to STS signed
   as one to S3 would be judged as one to S3. Amazon refuses it too, but the gate
   should not depend on that.
