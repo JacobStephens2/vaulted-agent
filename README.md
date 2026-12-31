@@ -1046,6 +1046,11 @@ home.
 creating a token or reading stored variables, also through GraphQL.
 `allow_key_making = HOST` lets them through.
 
+**Database superusers.** A PostgreSQL login that can read stored passwords (a
+superuser, for one) can get the stored form of its own out with a little SQL, and a
+short password can be guessed from that. The launch warns of such logins. Bind an
+ordinary user, or use a long random password and `scram-sha-256`.
+
 **What it does not do.** It stops theft, not misuse: while it runs, an agent can
 ask a service for anything its key allows. Every process of the agent's account
 can start a session for any Harness on the machine. A job that outlives its

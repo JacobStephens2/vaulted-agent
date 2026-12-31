@@ -7,6 +7,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::conf::GateConf;
 use super::core::Scheme;
@@ -133,17 +134,20 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
         agent_uid,
     });
 
+    let postgres = |l: &&plan::Local| l.bind.dest.scheme == Scheme::Postgres;
+    let logins: Vec<_> = p.locals.iter().filter(postgres).cloned().collect();
     let mut ports = Vec::new();
     for l in &p.locals {
         let (listener, port) = listen()?;
         ports.push(port);
-        let (ctx, l) = (ctx.clone(), l.clone());
+        let (ctx, l, logins) = (ctx.clone(), l.clone(), logins.clone());
         std::thread::spawn(move || match l.bind.dest.scheme {
-            Scheme::Postgres => postgres::serve(ctx, listener, l),
+            Scheme::Postgres => postgres::serve(ctx, listener, l, logins),
             Scheme::Mysql => mysql::serve(ctx, listener, l),
             _ => redis::serve(ctx, listener, l),
         });
     }
+    p.notes.extend(risky(&ctx, logins));
     plan::finish(&mut p, &ports, &aliases);
     plan::trust_locals(&mut p, &bundle.display().to_string());
 
@@ -178,6 +182,27 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
         agent.wait();
         drop(dir);
     }))
+}
+
+/// What the operator should know about these PostgreSQL logins. A server that
+/// takes its time does not hold up the launch for long.
+fn risky(ctx: &Shared, logins: Vec<plan::Local>) -> Vec<String> {
+    let (tell, told) = std::sync::mpsc::channel();
+    for l in logins {
+        let (tell, ctx) = (tell.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            if let Some(w) = postgres::warn(ctx, l) {
+                let _ = tell.send(w);
+            }
+        });
+    }
+    drop(tell);
+    let end = Instant::now() + Duration::from_secs(2);
+    let next = || {
+        let left = end.saturating_duration_since(Instant::now());
+        told.recv_timeout(left).ok()
+    };
+    std::iter::from_fn(next).collect()
 }
 
 /// Which Manifest, resolved by which Backend. Everything it depends on has to

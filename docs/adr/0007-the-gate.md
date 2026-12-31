@@ -40,6 +40,15 @@ the last step, towards the service it is bound to, and ends with the agent.
   shorter one. Database replies leave keys shorter than that alone: a query can
   repeat a word list, and the mask would show which word is the password, while a
   database does not repeat the password it was given.
+- **PostgreSQL's stored passwords are masked for logins that can read them.** A
+  short password can be guessed offline from its stored form (`pg_authid`), and an
+  md5 form is as good as the password. The stored form is long, but masking it
+  still answers a guess: SQL computes `md5('guess' || 'role')`, and the server tells
+  the salt of a SCRAM one to anyone who starts a login. So the gate asks the server
+  at each login whether this user can read stored passwords (superusers,
+  `pg_read_all_data`, replication, members of such roles). If so, there is nothing
+  to be won by guessing, and the stored forms of the session's passwords are masked
+  whatever their length. If not, the form of a short password is left alone.
 
 ## Invariants (additions to CONTEXT.md)
 
@@ -50,9 +59,11 @@ the last step, towards the service it is bound to, and ends with the agent.
    Harness, the Manifest, the `ca =` files) must be unwritable by the agent
    account. The gate checks this itself, each launch.
 3. The gate sends a key only to a host that TLS has verified, or over loopback to
-   a listener it knows not to be the agent's. Over a link that is not verified it
-   will at most prove knowledge of a password (Postgres SCRAM, 4096 rounds or
-   more, server signature checked), which does not hand it over.
+   a listener it knows not to be the agent's. Over any other link it will at most
+   prove knowledge of a password (Postgres SCRAM, server signature checked), which
+   does not hand it over. There it insists on 4096 rounds or more, because an
+   impostor could ask for one and guess quickly. The right server may ask for fewer:
+   it has the stored form already.
 4. An account that can become root or the gate account is refused as an agent.
 
 ## What this does not do
@@ -61,6 +72,17 @@ It stops theft, not misuse: an agent can still ask the service to do anything th
 key allows, for as long as it runs. A service that returns the key transformed
 (reversed, encrypted) is beyond scrubbing. Logins the agent creates and stores
 itself are its own.
+
+**A PostgreSQL superuser can get at the stored form of its password.** The masks
+stop queries, dumps, `COPY`, logs and file reads that show it as text, hex or
+base64, but not SQL that computes on it: `reverse()`, `md5()`, one character per
+row, pieces of fewer than 16 characters, base64 broken into lines, a compressed
+base backup. The same goes for every login that can read stored passwords. With a
+long random password and SCRAM the form is of no use. With a short password it can
+be guessed, and an md5 form logs in as it is. The launch asks the server and warns
+of such a login with fewer than 16 characters, if the server answers within two
+seconds. `va doctor` stays offline, so it can only point out bindings for the user
+`postgres`. Bind an ordinary user where you can.
 
 ## Rejected
 
