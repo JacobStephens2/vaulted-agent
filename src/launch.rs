@@ -332,6 +332,8 @@ fn through_gate(
         {
             // Not typed for an account that is refused anyway.
             account::check_agent_account(gate_user)?;
+            // Agents launched earlier may be running as this account.
+            account::close_memory();
             let mut tokens =
                 TokenCache::for_launch(paths, source, defaults.service_user.as_deref());
             Some((k.env_var(), tokens.get(k)?.clone()))

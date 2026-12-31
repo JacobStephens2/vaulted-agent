@@ -57,6 +57,16 @@ pub fn harden() -> Result<()> {
     Ok(())
 }
 
+/// Close this process's memory to the rest of its account while it holds a
+/// Manager token. `exec` opens it again, for the agent.
+pub fn close_memory() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: a plain system call on integers.
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+}
+
 /// The PATH the gate finds vault programs on: a directory the agent's account
 /// can write is left out, or it could plant its own `op` and be handed the
 /// Manager token.
@@ -125,6 +135,35 @@ pub fn trusted_by(path: &Path, agent_uid: u32, gate_uid: u32) -> Result<PathBuf>
              To repair it: sudo vaulted-agent setup gate",
             p.display()
         ))),
+    })
+}
+
+/// The real path of a file whose owner or mode root is about to change. Its own
+/// may be wrong, which is what is being put right. Everything on the way must
+/// be out of others' reach, or an account could put a link to `/etc/shadow`
+/// there and be given that instead.
+pub fn fixable(path: &Path, gate_uid: u32) -> Result<PathBuf> {
+    let last = std::fs::canonicalize(path).map_err(|source| Error::Io {
+        path: path.into(),
+        source,
+    })?;
+    walk(path, &mut |p, m| {
+        let why = if p != last || m.is_symlink() {
+            // No account has this number: anyone but root and the gate counts.
+            fault(p, m, u32::MAX, gate_uid)
+        } else {
+            (m.is_file() && m.nlink() > 1).then_some("has another name elsewhere (a hard link)")
+        };
+        match why {
+            None => Ok(()),
+            Some(why) => Err(Error::Message(format!(
+                "setup gate: {} {why}, so it is not safe to change who owns {}. Move the file \
+                 to where only root can write, such as /etc/vaulted-agent/manifests, and name \
+                 it there",
+                p.display(),
+                path.display()
+            ))),
+        }
     })
 }
 
@@ -950,6 +989,37 @@ mod tests {
             _ => Ok(()),
         })
         .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_file_others_can_swap_is_not_given_a_new_owner() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let mode = |p: &Path, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        // What is above the test's directory belongs to the machine.
+        let faults = |p: &Path| {
+            let e = fixable(p, me()).err().map(|e| e.to_string());
+            e.filter(|e| e.contains(root.to_str().unwrap()))
+        };
+        let (shared, victim) = (root.join("shared"), root.join("victim"));
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::write(&victim, "root:x").unwrap();
+        // Its own mode is what is being repaired.
+        mode(&victim, 0o666);
+        assert_eq!(faults(&victim), None);
+        symlink(&victim, shared.join("keys.env")).unwrap();
+        mode(&shared, 0o755);
+        assert_eq!(faults(&shared.join("keys.env")), None);
+        mode(&shared, 0o777);
+        let why = faults(&shared.join("keys.env")).unwrap();
+        assert!(why.contains("shared can be written by others"), "{why}");
+        mode(&shared, 0o755);
+        std::fs::hard_link(&victim, shared.join("hard.env")).unwrap();
+        assert!(faults(&shared.join("hard.env"))
+            .unwrap()
+            .contains("another name"));
     }
 
     #[test]
