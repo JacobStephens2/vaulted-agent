@@ -98,7 +98,14 @@ pub fn plan(
         }
         let binds = conf.binds_for(var);
         if binds.is_empty() {
-            unbound.push(var.clone());
+            if value.contains("PRIVATE KEY-----") {
+                p.notes.push(format!(
+                    "{var} holds a private key and no service for it is known. If it is for ssh, \
+                     name the login in gate.conf: bind = {var} = ssh://git@github.com"
+                ));
+            } else {
+                unbound.push(var.clone());
+            }
         }
         let mut slots: Vec<Slot> = Vec::new();
         for b in &binds {

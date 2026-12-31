@@ -126,11 +126,13 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
     }
     plan::finish(&mut p, &ports, &aliases);
 
+    let mut known_hosts = Vec::new();
     if !p.ssh.is_empty() {
         let sock = dir.0.join("agent.sock");
-        for (k, v) in ssh::start(ctx.clone(), &sock, &p.ssh)? {
-            p.env.insert(k, v);
-        }
+        let started = ssh::start(ctx.clone(), &sock, &p.ssh)?;
+        p.env.extend(started.env);
+        p.notes.extend(started.notes);
+        known_hosts = started.known_hosts;
         // The variable that held the private key names nothing useful now.
         for (var, _) in &p.ssh {
             p.env.remove(var);
@@ -144,7 +146,7 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
     }
     web_env(&mut p.env, port, &own, &bundle);
 
-    let answer = serde_json::json!({ "env": p.env, "notes": p.notes });
+    let answer = serde_json::json!({ "env": p.env, "notes": p.notes, "known_hosts": known_hosts });
     let mut out = std::io::stdout().lock();
     writeln!(out, "{answer}")
         .and_then(|()| out.flush())
