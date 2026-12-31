@@ -80,7 +80,7 @@ Agent-facing ops contract (commands, recipes, failure modes): **`AGENTS.md`**.
 6. Unreadable or malformed manager-token files are not reported as missing and do not fall through to an interactive SA-token paste.
 7. Conductor invocation must not honor `-H` or `-m` (fixed entitlement).
 8. With a gate, no key and no Manager token is in the agent account's environment, argv, files or memory. The one exception is a token typed at the prompt, which passes through the launcher before the agent exists (ADR-0007).
-9. What decides where a key goes (`defaults.conf`, `gate.conf`, Harness, Manifest, launcher, vault CLI) is unwritable by the agent account. The Gate checks this itself at each launch, and applies the launcher's own rules to its arguments again, because the agent account can call it directly.
+9. What decides where a key goes (`defaults.conf`, `gate.conf`, the `ca =` files it names, Harness, Manifest, launcher, vault CLI) is unwritable by the agent account. The Gate checks this itself at each launch, and applies the launcher's own rules to its arguments again, because the agent account can call it directly.
 10. An agent account that can become root or the gate account without a password is refused.
 
 ## Related docs

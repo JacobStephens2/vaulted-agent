@@ -11,12 +11,10 @@
 //! bucket needs no signature, and a login the agent made itself is its own.
 //!
 //! Presigned URLs the agent makes work through the gate and nowhere else.
-//! Logins for EKS clusters and CodeCommit are signed again too (`logins`).
+//! Logins for EKS clusters and CodeCommit are signed again too (`logins`), and
+//! the gate makes those for RDS databases itself (`rds`).
 //!
 //! Not covered, and failing with the service's own error:
-//! - `rds generate-db-auth-token`. The token is a database password, which only
-//!   the database listeners see, and has to reach the server in clear. It wants
-//!   a binding of its own there, where the gate makes the token itself.
 //! - `generate_presigned_post`. The signature covers a policy inside a form that
 //!   names the key ID and token, so the whole upload would have to be written
 //!   anew. Such forms are made for browsers, which do not go through the gate.
@@ -25,13 +23,14 @@ mod chunked;
 mod env;
 mod logins;
 mod making;
+pub mod rds;
 #[cfg(test)]
 mod tests;
 mod v2;
 mod v4;
 
 pub use chunked::ChunkSigner;
-pub use env::{binds, is_plain, no_express_sessions, stand_in};
+pub use env::{binds, is_plain, no_express_sessions, stand_in, HOSTS};
 
 use super::core::{Dest, Scheme, Slot};
 use super::Ctx;

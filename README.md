@@ -971,6 +971,26 @@ open = AWS_REGION
 `va doctor` lists each variable and where its key may go. A key with no known
 service gets a stand-in that works nowhere, and the launch says so.
 
+A PostgreSQL user on RDS or Aurora that logs in with IAM has no password. Bind
+the AWS secret with the region, and the gate makes a login token for each
+connection. The agent finds the database under `PGHOST`, `PGPORT` and so on:
+
+```ini
+bind = AWS_SECRET_ACCESS_KEY = postgres://app@db1.x.eu-west-1.rds.amazonaws.com:5432/app?iam=eu-west-1
+ca = /etc/vaulted-agent/rds.pem for *.rds.amazonaws.com
+```
+
+**Private certificate authorities.** Whoever runs a CA that the gate trusts could
+pose as any service that CA counts for, and collect its key. So say how far it goes:
+
+| Line in `gate.conf` | Counts for |
+|---|---|
+| `ca = PATH for db.internal, *.corp.example` | those hosts, when the gate connects. The agent's own programs do not trust it, because a file of roots cannot be limited to some hosts |
+| `ca = PATH` | every host except the public services the gate knows by itself (`api.openai.com`, `github.com`, `*.amazonaws.com`, ...) |
+| `ca = PATH for *` | every host. Needed behind a company proxy that opens TLS |
+
+The file must be unwritable by the agent's account, like `gate.conf`.
+
 **Which account agents run as.** It must not be able to become root without a
 password, so passwordless `sudo` and the `docker`, `lxd`, `libvirt` and `disk`
 groups are refused, at set-up and at each launch. Your own account with

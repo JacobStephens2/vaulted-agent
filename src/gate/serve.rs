@@ -100,6 +100,9 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
             })
         }
     };
+    for ca in &conf.ca {
+        account::trusted(Path::new(&ca.path), agent_uid)?;
+    }
     let secrets = resolve(paths, &defaults, &binding, agent_uid)?;
     let literals = literals(&binding);
 

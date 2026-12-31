@@ -27,13 +27,84 @@ pub struct Bind {
     pub query: String,
 }
 
+impl Bind {
+    /// One option from the query part, decoded.
+    pub fn option(&self, name: &str) -> Option<String> {
+        self.query.split('&').find_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            k.eq_ignore_ascii_case(name).then(|| unpercent(v).ok())?
+        })
+    }
+}
+
+/// A PEM file of roots for the gate's own outgoing TLS.
+#[derive(Debug, Clone)]
+pub struct Ca {
+    pub path: String,
+    /// The hosts it may vouch for, from `ca = PATH for HOST, *.HOST`. `None`
+    /// for a plain `ca = PATH`: every host but the public services the gate
+    /// knows by itself, so that whoever runs a private CA cannot pose as them.
+    pub hosts: Option<Vec<String>>,
+}
+
+impl Ca {
+    fn parse(value: &str) -> std::result::Result<Self, String> {
+        let Some((path, hosts)) = value.rsplit_once(" for ") else {
+            let path = value.to_string();
+            return Ok(Self { path, hosts: None });
+        };
+        let hosts = words(hosts).map(|h| {
+            if h == "*" {
+                return Ok(h);
+            }
+            let bare = |b: &Bind| b.dest.port == 443 && b.user.is_none() && b.path.is_empty();
+            match split_url(&format!("https://{h}")) {
+                Ok((b, None)) if bare(&b) => Ok(b.dest.host),
+                _ => Err(format!("'{h}' is not a host name")),
+            }
+        });
+        let hosts = hosts.collect::<std::result::Result<Vec<_>, _>>()?;
+        if hosts.is_empty() {
+            return Err("ca expects PATH, or PATH for HOST".into());
+        }
+        Ok(Self {
+            path: path.trim().to_string(),
+            hosts: Some(hosts),
+        })
+    }
+
+    pub fn vouches_for(&self, host: &str) -> bool {
+        match &self.hosts {
+            Some(list) => list.iter().any(|p| p == "*" || covers(p, host)),
+            None => !known::is_public(host),
+        }
+    }
+
+    /// Is it limited to some hosts? Such a limit cannot be put into the file of
+    /// roots that the agent gets.
+    pub fn is_limited(&self) -> bool {
+        self.hosts
+            .as_ref()
+            .is_some_and(|l| !l.iter().any(|h| h == "*"))
+    }
+}
+
+/// Is `host` meant by `pattern`, by the rules for `bind`?
+pub fn covers(pattern: &str, host: &str) -> bool {
+    let at = |host: &str| Dest {
+        scheme: Scheme::Https,
+        host: host.into(),
+        port: 443,
+    };
+    at(pattern).covers(&at(host))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GateConf {
     pub binds: HashMap<String, Vec<Bind>>,
     /// Variables that are not secrets and pass through as they are.
     pub open: Vec<String>,
-    /// Extra PEM files of trusted roots for the gate's own outgoing TLS.
-    pub ca: Vec<String>,
+    pub ca: Vec<Ca>,
     /// `host:port` of an HTTP proxy the gate goes out through.
     pub upstream_proxy: Option<String>,
     pub resolve: HashMap<String, IpAddr>,
@@ -66,7 +137,7 @@ impl GateConf {
                     c.binds.entry(var.to_string()).or_default().push(bind);
                 }
                 "open" => c.open.extend(words(value)),
-                "ca" => c.ca.push(value.to_string()),
+                "ca" => c.ca.push(Ca::parse(value).map_err(|m| bad(n, &m))?),
                 "upstream_proxy" => {
                     let hp = value.trim_start_matches("http://").trim_end_matches('/');
                     if hp.contains('/') || !hp.contains(':') {
@@ -305,6 +376,31 @@ mod tests {
                 e.starts_with("gate.conf:2:") && e.contains(want),
                 "{line}: {e}"
             );
+        }
+    }
+
+    #[test]
+    fn a_ca_vouches_for_its_own_hosts_only() {
+        let c = GateConf::parse(
+            "ca = /plain.pem\nca = /db.pem for DB.internal, *.corp.example\nca = /all.pem for *\n",
+        )
+        .unwrap();
+        let who = |host: &str| -> Vec<bool> { c.ca.iter().map(|a| a.vouches_for(host)).collect() };
+        assert_eq!(who("db.internal"), [true, true, true]);
+        assert_eq!(who("api.corp.example"), [true, true, true]);
+        assert_eq!(who("corp.example"), [true, false, true]);
+        for public in ["api.openai.com", "github.com", "s3.eu-west-1.amazonaws.com"] {
+            assert_eq!(who(public), [false, false, true], "{public}");
+        }
+        let limited: Vec<bool> = c.ca.iter().map(Ca::is_limited).collect();
+        assert_eq!(limited, [false, true, false]);
+        for bad in [
+            "/x.pem for ,",
+            "/x.pem for h/path",
+            "/x.pem for *.com",
+            "/x for h:1",
+        ] {
+            assert!(GateConf::parse(&format!("ca = {bad}")).is_err(), "{bad}");
         }
     }
 

@@ -290,9 +290,13 @@ impl Web {
             Err(_) => "internal error".into(),
         };
         let hint = if failed.contains("UnknownIssuer") {
-            ". If it uses a private certificate authority, name its file in gate.conf: ca = PATH"
+            format!(
+                ". If a private certificate authority vouches for it, name that one's file in \
+                 gate.conf: ca = PATH for {}",
+                to.host
+            )
         } else {
-            ""
+            String::new()
         };
         let why = format!("cannot reach {} safely: {failed}{hint}", to.host);
         relay::refuse_all(self, client, request, &refuse(502, why));

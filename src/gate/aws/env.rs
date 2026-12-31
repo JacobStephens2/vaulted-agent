@@ -9,11 +9,12 @@
 
 use std::collections::BTreeMap;
 
+use super::rds;
 use crate::gate::conf::{split_url, Bind, GateConf};
 use crate::gate::core::{Scheme, Slot};
 
 /// AWS itself, in every partition with public endpoints.
-const HOSTS: &[&str] = &[
+pub const HOSTS: &[&str] = &[
     "aws://*.amazonaws.com",
     "aws://*.amazonaws.com.cn",
     "aws://*.amazonaws.eu",
@@ -49,8 +50,9 @@ fn split(var: &str) -> Option<(&str, Part)> {
 /// secret goes, so one `bind =` line for the secret is enough for all three.
 ///
 /// As everywhere, lines in `gate.conf` take the place of the built-in hosts. The
-/// exception is a line for a Kubernetes cluster (`aws://HOST/NAME`): it is one
-/// more place, and who adds it does not mean to give up AWS.
+/// exceptions are lines for a Kubernetes cluster (`aws://HOST/NAME`) and for a
+/// database that takes AWS logins (`rds`): each is one more place, and who adds
+/// one does not mean to give up AWS.
 pub fn binds(var: &str, conf: &GateConf) -> Vec<Bind> {
     let part = split(var);
     let secrets = ENDINGS.iter().filter(|(_, p)| *p == Part::Secret);
@@ -64,16 +66,16 @@ pub fn binds(var: &str, conf: &GateConf) -> Vec<Bind> {
                 // Another line for the secret is not about its ID.
                 Some(b) if !conf.binds.contains_key(var) => b
                     .iter()
-                    .filter(|b| b.dest.scheme == Scheme::Aws)
+                    .filter(|b| b.dest.scheme == Scheme::Aws || rds::is_for(b))
                     .cloned()
                     .collect(),
                 Some(b) => b.clone(),
                 None => Vec::new(),
             };
-            let only_clusters = binds
+            let only_extras = binds
                 .iter()
-                .all(|b| b.dest.scheme == Scheme::Aws && !b.path.is_empty());
-            if stem.ends_with("AWS_") && only_clusters && (set.is_none() || !binds.is_empty()) {
+                .all(|b| b.dest.scheme == Scheme::Aws && !b.path.is_empty() || rds::is_for(b));
+            if stem.ends_with("AWS_") && only_extras && (set.is_none() || !binds.is_empty()) {
                 let hosts = HOSTS.iter().filter_map(|u| split_url(u).ok());
                 binds.extend(hosts.map(|(b, _)| b));
             } else if set.is_none() {
@@ -93,6 +95,24 @@ pub fn binds(var: &str, conf: &GateConf) -> Vec<Bind> {
         }];
     }
     binds
+}
+
+/// Is `var` named like a part of an AWS login? With `strictly`, names such as
+/// `REDIS_ACCESS_KEY`, which other services use too, do not count.
+pub fn is_part(var: &str, strictly: bool) -> bool {
+    split(var).is_some_and(|(stem, _)| !strictly || stem.ends_with("AWS_"))
+}
+
+/// The variables that may hold the ID, and those for the token, of the login
+/// whose secret is in `secret`.
+pub fn beside(secret: &str) -> Option<[Vec<String>; 2]> {
+    let (stem, Part::Secret) = split(secret)? else {
+        return None;
+    };
+    Some([Part::Id, Part::Token].map(|want| {
+        let ends = ENDINGS.iter().filter(|(_, p)| *p == want);
+        ends.map(|(end, _)| format!("{stem}{end}")).collect()
+    }))
 }
 
 /// Where a key ID goes, in the header and in a presigned URL alike.

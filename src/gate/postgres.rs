@@ -32,6 +32,7 @@
 //! SQL can hide it from any filter. The stored form of the key (`pg_authid`,
 //! superusers only) is masked, since an md5 one is as good as the password.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -40,6 +41,7 @@ use std::time::Duration;
 
 use ring::{digest, hmac, pbkdf2};
 
+use super::aws::rds;
 use super::net::{self, Proof, ReadHalf, WriteHalf};
 use super::plan::Local;
 use super::scrub::{b64, unb64, Patterns, Scrubber};
@@ -265,18 +267,11 @@ impl Door {
         Ok(true)
     }
 
-    fn option(&self, name: &str) -> Option<String> {
-        self.local.bind.query.split('&').find_map(|kv| {
-            let (k, v) = kv.split_once('=')?;
-            k.eq_ignore_ascii_case(name)
-                .then(|| super::conf::unpercent(v).ok())?
-        })
-    }
-
-    /// `require_auth`, as in `libpq`, but without it clear text is out.
+    /// `require_auth`, as in `libpq`, but without it clear text is out, except
+    /// for AWS logins: those come no other way and are good for minutes.
     fn permits(&self, method: &str) -> bool {
-        match self.option("require_auth") {
-            None => method != "password",
+        match self.local.bind.option("require_auth") {
+            None => method != "password" || rds::is_for(&self.local.bind),
             Some(l) if l.contains('!') => {
                 method != "password" && !l.split(',').any(|x| x.strip_prefix('!') == Some(method))
             }
@@ -288,12 +283,12 @@ impl Door {
     fn connect(&self) -> Result<Upstream, Fail> {
         let dest = &self.local.bind.dest;
         let (host, at) = (&dest.host, format!("{}:{}", dest.host, dest.port));
-        let mode = self
-            .option("sslmode")
-            .unwrap_or_else(|| match self.option("ssl").as_deref() {
+        let mode = self.local.bind.option("sslmode").unwrap_or_else(|| {
+            match self.local.bind.option("ssl").as_deref() {
                 Some("true" | "1" | "require" | "no-verify") => "require".into(),
                 _ => "prefer".into(),
-            });
+            }
+        });
         let (ask, must) = match mode.as_str() {
             "disable" => (false, false),
             "allow" | "prefer" => (true, false),
@@ -344,7 +339,7 @@ impl Door {
                 Proof::Chain => Some(format!("the certificate of {host} is for another name")),
                 Proof::Nothing(why) => Some(format!(
                     "the certificate of {host} is not trusted ({why}). If the database has a CA \
-                     of its own, name the CA's file in gate.conf: ca = /path/to/ca.pem"
+                     of its own, name the CA's file in gate.conf: ca = /path/to/ca.pem for {host}"
                 )),
             };
             if !enough {
@@ -360,6 +355,9 @@ impl Door {
             let doubt = Some(format!("the connection to {at} is not encrypted"));
             (net::split_tcp(tcp)?, doubt, Channel::Plain)
         };
+        // The handshake has taken its own limits off again.
+        w.socket().set_read_timeout(Some(LOGIN))?;
+        w.socket().set_write_timeout(Some(LOGIN))?;
         Ok(Upstream {
             r,
             w,
@@ -386,7 +384,7 @@ impl Door {
             let (code, data) = self.next_step(&mut up, agent)?;
             match (code, &login) {
                 (0, _) => {
-                    if login.is_none() && self.option("require_auth").is_some() {
+                    if login.is_none() && self.local.bind.option("require_auth").is_some() {
                         self.need("none", &up, false)?;
                     }
                     agent.w.write_all(&auth(0, b""))?;
@@ -394,13 +392,13 @@ impl Door {
                 }
                 (3, None) => {
                     self.need("password", &up, true)?;
-                    let key = self.key()?;
+                    let key = &*self.key(&role)?;
                     up.w.write_all(&message(b'p', &[key, b"\0"].concat()))?;
                     login = Some(self.login("clear", &role, b"", ROUNDS, key));
                 }
                 (5, None) if data.len() == 4 => {
                     self.need("md5", &up, true)?;
-                    let key = self.key()?;
+                    let key = &*self.key(&role)?;
                     let answer = md5_hex(&[&md5_hex(&[key, &role]), &data]);
                     up.w.write_all(&message(b'p', &[b"md5", &answer[..], b"\0"].concat()))?;
                     login = Some(self.login("md5", &role, b"", ROUNDS, key));
@@ -446,7 +444,9 @@ impl Door {
         if !offers(name) {
             return Err(protocol("it offers no login method the gate knows"));
         }
-        if binding.is_empty() && self.option("channel_binding").as_deref() == Some("require") {
+        if binding.is_empty()
+            && self.local.bind.option("channel_binding").as_deref() == Some("require")
+        {
             let text = "the server cannot do the channel binding that the binding requires";
             return Err(Fail::Gate("28000", text.into()));
         }
@@ -467,7 +467,7 @@ impl Door {
             let text = format!("the server asks for {rounds} rounds of SCRAM, which is not safe");
             return Err(Fail::Gate("28000", text));
         }
-        let login = self.login("scram", role, &salt, rounds, self.key()?);
+        let login = self.login("scram", role, &salt, rounds, &self.key(role)?);
         let keys = Keys::new(&login.salted);
         let tied = b64(&[flag.as_bytes(), &binding].concat());
         let last = format!("c={},r={nonce}", String::from_utf8_lossy(&tied));
@@ -515,11 +515,18 @@ impl Door {
         let wrong = fields.clone().any(|f| f == b"C28P01");
         if wrong && body.ends_with(b"\0\0") && !fields.any(|f| f.starts_with(b"H")) {
             body.pop();
-            let hint = format!(
-                "HThe server refused the password that vaulted-agent holds for {}. \
-                 It may have been changed in the server or the vault.\0\0",
-                self.local.var
-            );
+            let var = &self.local.var;
+            let hint = if rds::is_for(&self.local.bind) {
+                format!(
+                    "HThe server refused the AWS login made with {var}. The user needs the role \
+                     rds_iam, and the AWS key the right rds-db:connect.\0\0"
+                )
+            } else {
+                format!(
+                    "HThe server refused the password that vaulted-agent holds for {var}. \
+                     It may have been changed in the server or the vault.\0\0"
+                )
+            };
             body.extend(hint.as_bytes());
         }
         body
@@ -570,15 +577,25 @@ impl Door {
             .then_some(why)
     }
 
-    fn key(&self) -> Result<&[u8], Fail> {
+    fn key(&self, role: &[u8]) -> Result<Cow<'_, [u8]>, Fail> {
+        let refused = |e: String| Fail::Gate("28000", e);
+        let Local { var, bind, .. } = &self.local;
+        if let Some(region) = bind.option("iam") {
+            let role = String::from_utf8_lossy(role);
+            let now = std::time::SystemTime::now();
+            return rds::password(&self.ctx, &bind.dest, var, &role, &region, now)
+                .map(|p| Cow::Owned(p.into_bytes()))
+                .map_err(refused);
+        }
         self.ctx
             .ring
-            .unlock(&self.local.bind.dest, self.local.stand_in.as_bytes())
-            .ok_or_else(|| Fail::Gate("28000", "no key is bound to this server".into()))
+            .unlock(&bind.dest, self.local.stand_in.as_bytes())
+            .map(Cow::Borrowed)
+            .ok_or_else(|| refused("no key is bound to this server".into()))
     }
 
     fn login(&self, how: &str, role: &[u8], salt: &[u8], rounds: u32, key: &[u8]) -> Arc<Login> {
-        let id = [how.as_bytes(), role, salt, &rounds.to_be_bytes()].join(&0);
+        let id = [how.as_bytes(), role, salt, &rounds.to_be_bytes(), key].join(&0);
         if let Some(l) = lock(&self.login).as_ref().filter(|l| l.id == id) {
             return l.clone();
         }
@@ -588,6 +605,9 @@ impl Door {
         let strong = key.len() >= 16;
         if strong {
             patterns = patterns.with(&md5_hex(&[key, role]));
+        }
+        if rds::is_for(&self.local.bind) {
+            patterns = patterns.with(key);
         }
         let mut salted_key = [0; 32];
         if how == "scram" {
@@ -1078,6 +1098,7 @@ mod tests {
         Impostor,
         Md5,
         Clear,
+        Iam,
     }
 
     /// A PostgreSQL server as far as these tests need one. Reports everything
@@ -1141,6 +1162,12 @@ mod tests {
                 s.write_all(&auth(3, b"")).ok()?;
                 assert_eq!(hear(&mut s)?, format!("{KEY}\0").as_bytes());
             }
+            How::Iam => {
+                s.write_all(&auth(3, b"")).ok()?;
+                let token = String::from_utf8(hear(&mut s)?).unwrap();
+                assert!(token.starts_with("db.internal:") && token.contains("&DBUser=app&"));
+                assert!(token.contains("=AKIAID%2F") && !token.contains(KEY));
+            }
             How::Scram(_) | How::Impostor => {
                 let rounds = if let How::Scram(n) = how { n } else { ROUNDS };
                 let keys = Keys::new(&salted(KEY.as_bytes(), b"salt", rounds));
@@ -1178,8 +1205,15 @@ mod tests {
         let bind = conf::parse_bind(&url.replace("PORT", &port.to_string())).unwrap();
         let stand_in = super::super::serve::hex(40);
         let mut ring = core::Keyring::new();
+        let var = if rds::is_for(&bind) {
+            let (to, slot) = (vec![bind.dest.clone()], vec![core::Slot::Login]);
+            ring.add("AWS_ACCESS_KEY_ID", b"-".into(), b"AKIAID".into(), to, slot);
+            "AWS_SECRET_ACCESS_KEY"
+        } else {
+            "PGPASSWORD"
+        };
         ring.add(
-            "PGPASSWORD",
+            var,
             stand_in.clone().into_bytes(),
             KEY.into(),
             vec![bind.dest.clone()],
@@ -1196,7 +1230,7 @@ mod tests {
             agent_uid,
         });
         let local = plan::Local {
-            var: "PGPASSWORD".into(),
+            var: var.into(),
             bind,
             stand_in: stand_in.clone(),
             was_url: None,
@@ -1312,6 +1346,7 @@ mod tests {
             (How::Md5, "", "(md5)"),
             (How::Clear, "", "require_auth=password"),
             (How::Clear, "?require_auth=password", "(password)"),
+            (How::Iam, "?iam=eu-west-1", "(password)"),
             (How::Scram(1), "", "1 rounds"),
             (How::Impostor, "", "could not prove"),
             (How::Md5, "?sslmode=require", "does not offer TLS"),
@@ -1363,6 +1398,7 @@ mod tests {
             (How::Scram(4096), ""),
             (How::Md5, ""),
             (How::Clear, "&require_auth=password"),
+            (How::Iam, "&iam=eu-west-1"),
         ] {
             let (port, _told) = fake(how, Some(tls.clone()));
             let (port, stand_in) = gate(&format!("{full}{extra}"), port, &ca, me());
