@@ -16,6 +16,9 @@ INSTALL_SH="${INSTALL_SH:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 PIN="$(sed -n 's/^DEFAULT_VERSION="\(v[0-9.]*\)".*/\1/p' "$INSTALL_SH" | head -n 1)"
 [[ -n "$PIN" ]] || { printf 'no DEFAULT_VERSION in %s\n' "$INSTALL_SH" >&2; exit 2; }
 ORIG_PATH="$PATH"
+# Resolved before the stubs go on PATH: Linux may have /bin/tar, macOS has only
+# /usr/bin/tar.
+REAL_TAR="$(command -v tar)" || { printf 'need tar\n' >&2; exit 2; }
 LAST_STATUS=0
 FAILS=0
 
@@ -134,7 +137,7 @@ set -euo pipefail
 if [[ -n "${TAR_SPY:-}" ]]; then
   printf '%s\n' "$*" >>"$TAR_SPY"
 fi
-exec /bin/tar "$@"
+exec "${REAL_TAR:?}" "$@"
 EOF
 
   cat >"$STUB_BIN/bash" <<'EOF'
@@ -165,7 +168,7 @@ fi
     esac
     for f in "$dir"/*; do
       [[ -f "$f" ]] || continue
-      got="$(sha256sum "$f" | awk '{print $1}')"
+      got="$(shasum -a 256 "$f" | awk '{print $1}')"
       if [[ "$got" == "$EXPECTED_ARCHIVE_SHA" ]]; then
         return 0
       fi
@@ -237,8 +240,8 @@ make_fixture_archive() {
 printf 'fixture install\n'
 EOF
   chmod +x "$root/pkg/install.sh"
-  /bin/tar -C "$root" -czf "$FAKE_ARCHIVE" pkg
-  EXPECTED_ARCHIVE_SHA="$(sha256sum "$FAKE_ARCHIVE" | awk '{print $1}')"
+  "$REAL_TAR" -C "$root" -czf "$FAKE_ARCHIVE" pkg
+  EXPECTED_ARCHIVE_SHA="$(shasum -a 256 "$FAKE_ARCHIVE" | awk '{print $1}')"
 }
 
 # A release asset whose member name is the program name, so try_asset can run it.
@@ -249,7 +252,7 @@ make_asset() {
   printf '#!/bin/sh\nexit 0\n' >"$root/vaulted-agent"
   chmod +x "$root/vaulted-agent"
   FAKE_ASSET_BODY="$RUN_TMP/asset.tgz"
-  /bin/tar -C "$root" -czf "$FAKE_ASSET_BODY" vaulted-agent
+  "$REAL_TAR" -C "$root" -czf "$FAKE_ASSET_BODY" vaulted-agent
   FAKE_ASSET_STATUS=200
 }
 
@@ -257,7 +260,7 @@ write_sum() {
   local mode="$1" dest="$RUN_TMP/asset.sha256" hash
   case "$mode" in
     good)
-      hash="$(sha256sum "$FAKE_ASSET_BODY" | awk '{print $1}')"
+      hash="$(shasum -a 256 "$FAKE_ASSET_BODY" | awk '{print $1}')"
       ;;
     bad)
       hash="0000000000000000000000000000000000000000000000000000000000000000"
@@ -286,7 +289,7 @@ make_planting_asset() {
     >"$root/source/0-planted/install.sh"
   chmod +x "$root/source/0-planted/install.sh"
   FAKE_ASSET_BODY="$RUN_TMP/asset.tgz"
-  /bin/tar -C "$root" -czf "$FAKE_ASSET_BODY" vaulted-agent source
+  "$REAL_TAR" -C "$root" -czf "$FAKE_ASSET_BODY" vaulted-agent source
   FAKE_ASSET_STATUS=200
 }
 
@@ -377,11 +380,12 @@ invoke() {
     export PATH="$STUB_BIN:$ORIG_PATH"
     export TMPDIR="$RUN_TMP"
     export INSTALL_SPY="$SPY"
-    export TAR_SPY="$TAR_SPY"
+    export TAR_SPY="$TAR_SPY" REAL_TAR
     export FAKE_ARCHIVE FAKE_ARCHIVE_STATUS FAKE_ASSET_STATUS FAKE_ASSET_BODY
     export FAKE_SUM_STATUS FAKE_SUM_BODY FAKE_LATEST_BODY EXPECTED_ARCHIVE_SHA
     cd "$RUN_TMP"
-    timeout 15 /bin/bash "$INSTALL_SH"
+    # macOS has no timeout(1). An alarm survives exec, and shasum needs perl anyway.
+    perl -e 'alarm shift; exec @ARGV or die "exec: $!\n"' 15 /bin/bash "$INSTALL_SH"
   ) >"$STDOUT" 2>"$STDERR" || status=$?
   LAST_STATUS=$status
 }
@@ -478,7 +482,7 @@ test_matching_default_archive_runs_from_its_own_directory() {
   setup
   /usr/bin/curl -fsSL -o "$FAKE_ARCHIVE" \
     "https://github.com/JacobStephens2/vaulted-agent/archive/refs/tags/${PIN}.tar.gz"
-  EXPECTED_ARCHIVE_SHA="$(sha256sum "$FAKE_ARCHIVE" | awk '{print $1}')"
+  EXPECTED_ARCHIVE_SHA="$(shasum -a 256 "$FAKE_ARCHIVE" | awk '{print $1}')"
   assert "installer records the published archive digest" \
     grep -F -q "$EXPECTED_ARCHIVE_SHA" "$INSTALL_SH"
   invoke
