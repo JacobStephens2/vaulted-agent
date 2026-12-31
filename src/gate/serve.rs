@@ -153,16 +153,14 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
     });
 
     p.notes.extend(risky(&ctx, &p.locals));
-    let postgres = |l: &&plan::Local| l.bind.dest.scheme == Scheme::Postgres;
-    let logins: Vec<_> = p.locals.iter().filter(postgres).cloned().collect();
     let mut ports = Vec::new();
     for l in &p.locals {
         let (listener, port) = listen()?;
         ports.push(port);
-        let (ctx, l, logins) = (ctx.clone(), l.clone(), logins.clone());
+        let (ctx, l, logins) = (ctx.clone(), l.clone(), like(l, &p.locals));
         std::thread::spawn(move || match l.bind.dest.scheme {
             Scheme::Postgres => postgres::serve(ctx, listener, l, logins),
-            Scheme::Mysql => mysql::serve(ctx, listener, l),
+            Scheme::Mysql => mysql::serve(ctx, listener, l, logins),
             _ => redis::serve(ctx, listener, l),
         });
     }
@@ -202,19 +200,22 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
     }))
 }
 
+/// The bindings to servers of the same kind as `l`'s.
+fn like(l: &plan::Local, all: &[plan::Local]) -> Vec<plan::Local> {
+    let same = |o: &&plan::Local| o.bind.dest.scheme == l.bind.dest.scheme;
+    all.iter().filter(same).cloned().collect()
+}
+
 /// What the operator should know about these database logins. A server that
 /// takes its time does not hold up the launch for long.
 fn risky(ctx: &Shared, logins: &[plan::Local]) -> Vec<String> {
     let (tell, told) = std::sync::mpsc::channel();
-    let mut postgres = logins.to_vec();
-    postgres.retain(|l| l.bind.dest.scheme == Scheme::Postgres);
     for l in logins {
-        let (tell, ctx, l) = (tell.clone(), ctx.clone(), l.clone());
-        let all = postgres.clone();
+        let (tell, ctx, l, all) = (tell.clone(), ctx.clone(), l.clone(), like(l, logins));
         std::thread::spawn(move || {
             let warning = match l.bind.dest.scheme {
                 Scheme::Postgres => postgres::warn(ctx, l, all),
-                Scheme::Mysql => mysql::short(&ctx, &l),
+                Scheme::Mysql => mysql::warn(&ctx, &l, &all),
                 _ => None,
             };
             if let Some(w) = warning {

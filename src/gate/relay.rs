@@ -566,34 +566,49 @@ pub mod tests {
     pub const KEY: &str = "R3al-Database-Passw0rd-9fQ2zR7Lm4";
     pub const STAND_IN: &str = "va0123456789abcdef0123456789abcdef";
 
-    /// A session with one binding, `url` (with a password or for `KEY`), whose agent runs as `agent_uid`.
+    /// A session with one binding, `url` (with a password or for `KEY`), whose
+    /// agent runs as `agent_uid`.
     pub fn session(url: &str, agent_uid: u32) -> (Shared, Local) {
-        let (bind, key) = split_url(url).unwrap();
+        let (ctx, mut all) = session_of(&[url], "", agent_uid);
+        (ctx, all.remove(0))
+    }
+
+    /// The same with several, `DB` (for `STAND_IN`), `DB1` and so on, and with
+    /// this `gate.conf`.
+    pub fn session_of(urls: &[&str], conf: &str, agent_uid: u32) -> (Shared, Vec<Local>) {
         let mut ring = Keyring::new();
-        ring.add(
-            "DB",
-            STAND_IN.into(),
-            key.unwrap_or(KEY.into()).into(),
-            vec![bind.dest.clone()],
-            bind.slots.clone(),
-        );
+        let mut all = Vec::new();
+        for (i, url) in urls.iter().enumerate() {
+            let (bind, key) = split_url(url).unwrap();
+            let (var, stand_in) = match i {
+                0 => ("DB".into(), STAND_IN.into()),
+                _ => (format!("DB{i}"), format!("va{i:032x}")),
+            };
+            ring.add(
+                &var,
+                stand_in.clone().into(),
+                key.unwrap_or(KEY.into()).into(),
+                vec![bind.dest.clone()],
+                bind.slots.clone(),
+            );
+            all.push(Local {
+                var,
+                bind,
+                stand_in,
+                was_url: None,
+            });
+        }
         let ctx = Ctx {
             patterns: ring.scrubber(),
             ring,
-            net: Net::new(GateConf::default()).unwrap(),
+            net: Net::new(GateConf::parse(conf).unwrap()).unwrap(),
             local_tls: super::super::http::Ca::new()
                 .unwrap()
                 .local_config()
                 .unwrap(),
             agent_uid,
         };
-        let local = Local {
-            var: "DB".into(),
-            bind,
-            stand_in: STAND_IN.into(),
-            was_url: None,
-        };
-        (Arc::new(ctx), local)
+        (Arc::new(ctx), all)
     }
 
     pub fn me() -> u32 {

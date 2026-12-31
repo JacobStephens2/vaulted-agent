@@ -8,7 +8,8 @@ use super::aws;
 use super::conf::{split_url, Bind, GateConf};
 use super::core::{Keyring, Scheme, Slot};
 use super::known;
-use super::{jwt, url};
+use super::scrub::{secret_part, BYTES};
+use super::{jwt, url, Ctx};
 use crate::error::{Error, Result};
 use crate::secret::SecretValue;
 
@@ -364,6 +365,20 @@ pub fn weak(var: &str, flaw: &str, better: &str) -> String {
     )
 }
 
+/// Which password here is too short for `local` to be used: its own, or that of
+/// another one of `all` at the same server. A login with a long password can read the
+/// stored form of the short one as well as its own.
+pub fn short_here<'a>(ctx: &Ctx, local: &'a Local, all: &'a [Local]) -> Option<&'a Local> {
+    let short = |l: &Local| {
+        let key = ctx.ring.unlock(&l.bind.dest, l.stand_in.as_bytes());
+        !aws::rds::is_for(&l.bind) && key.is_some_and(|k| secret_part(k).len() < BYTES)
+    };
+    let near = |l: &&Local| ctx.net.same_server(&l.bind.dest, &local.bind.dest);
+    // The length first: only a short one is worth a look into the DNS.
+    let mut others = all.iter().filter(|l| short(l)).filter(near);
+    short(local).then_some(local).or_else(|| others.next())
+}
+
 /// Fill in what needed a port: the address of each database listener. Then
 /// apply aliases, which copy the finished value (never a key).
 pub fn finish(p: &mut Plan, ports: &[u16], aliases: &[(String, String)]) {
@@ -542,6 +557,41 @@ mod tests {
         let ports: Vec<u16> = (0..p.locals.len()).map(|i| 7000 + i as u16).collect();
         finish(&mut p, &ports, aliases);
         p
+    }
+
+    #[test]
+    fn a_short_password_counts_for_every_login_at_its_server() {
+        let who = |urls: [&str; 2]| -> [Option<String>; 2] {
+            let conf = "resolve = db.example = 127.0.0.1\nresolve = far.example = 10.9.8.7";
+            let (ctx, all) = super::super::relay::tests::session_of(&urls, conf, 0);
+            [0, 1].map(|i| short_here(&ctx, &all[i], &all).map(|l| l.var.clone()))
+        };
+        let both = [Some("DB1".to_string()), Some("DB1".to_string())];
+        let own = [None, Some("DB1".to_string())];
+        for s in ["mysql", "postgres"] {
+            let pair = |a: &str, b: &str| {
+                let (a, b) = (
+                    format!("{s}://admin@{a}/x"),
+                    format!("{s}://rpt:iloveyou@{b}/y"),
+                );
+                who([&a, &b])
+            };
+            for (a, b) in [
+                ("127.0.0.1", "127.0.0.1"),
+                ("127.0.0.1", "localhost"),
+                ("127.0.0.1", "127.0.0.1:7"),
+                ("db.example", "localhost"),
+                ("[::1]", "db.example"),
+            ] {
+                assert_eq!(pair(a, b), both, "{s} {a} {b}");
+            }
+            assert_eq!(pair("127.0.0.1", "far.example"), own);
+        }
+        let mixed = ["mysql://a@h:7", "postgres://b:iloveyou@h:7"];
+        assert_eq!(who(mixed), own);
+        // An IAM login has no password of its own that could be short.
+        let iam = "postgres://rpt:iloveyou@127.0.0.1/y?iam=eu-west-1";
+        assert_eq!(who(["postgres://admin@127.0.0.1", iam]), [None, None]);
     }
 
     #[test]

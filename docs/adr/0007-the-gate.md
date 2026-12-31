@@ -217,6 +217,18 @@ can log in with is of use as it is stored, so nothing else is asked. A password 
 is long but not random is not noticed. The way out is `open = NAME`. `va doctor` sees
 only the length of passwords in a plainfile Manifest.
 
+**One such password closes its server to every MySQL login of the launch**, also to
+those with long passwords, because any of them may read the short one's stored form.
+The same server means the same address after resolving names, whatever the port: a
+second port may be published from the same server, or belong to a pooler before it. All
+addresses of the gate's own machine count as one, and a name that cannot be resolved
+here (left to `upstream_proxy`, say) counts as every server. So a short password for
+one local test server closes the others on that machine too, until it is long or
+`open`. Not noticed: a server with two addresses that no name shows together, such as
+a container's own address beside its published port, a tunnel, or a replica. The gate
+knows only its own keys. Other accounts of the server with short passwords are not
+its affair.
+
 With 16 random characters or more the stored form is of no use, and the masks are a
 second layer. MariaDB shows every user its own hash in `SHOW GRANTS`, in whatever
 character set the client asks for, and the masks know those. MariaDB's `ed25519` can

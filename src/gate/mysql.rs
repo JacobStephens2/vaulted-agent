@@ -38,7 +38,7 @@ use std::net::{TcpListener, TcpStream};
 use ring::digest;
 
 use super::conf;
-use super::plan::{weak, Local};
+use super::plan::{short_here, weak, Local};
 use super::relay::{self, Filter, Link, Masker};
 use super::scrub::{secret_part, Patterns, BYTES};
 use super::stored;
@@ -70,12 +70,17 @@ const CHALLENGE: usize = 20;
 const NATIVE: &str = "mysql_native_password";
 const SHA2: &str = "caching_sha2_password";
 
-/// Serve one binding on its loopback port until the process ends.
-pub fn serve(ctx: Shared, listener: TcpListener, local: Local) {
-    relay::accept(listener, ctx.agent_uid, handler(ctx, local));
+/// Serve one binding on its loopback port until the process ends. `all` are the
+/// MySQL bindings of this launch.
+pub fn serve(ctx: Shared, listener: TcpListener, local: Local, all: Vec<Local>) {
+    relay::accept(listener, ctx.agent_uid, handler(ctx, local, all));
 }
 
-fn handler(ctx: Shared, local: Local) -> impl Fn(TcpStream) + Send + Sync + 'static {
+fn handler(
+    ctx: Shared,
+    local: Local,
+    all: Vec<Local>,
+) -> impl Fn(TcpStream) + Send + Sync + 'static {
     let dest = &local.bind.dest;
     let mut patterns = ctx.ring.scrubber_for(dest);
     let key = ctx.ring.unlock(dest, local.stand_in.as_bytes());
@@ -84,7 +89,7 @@ fn handler(ctx: Shared, local: Local) -> impl Fn(TcpStream) + Send + Sync + 'sta
     }
     move |s| {
         if waits(&s).unwrap_or(false) {
-            let _ = session(&ctx, &patterns, &local, s);
+            let _ = session(&ctx, &patterns, &local, &all, s);
         }
     }
 }
@@ -462,24 +467,29 @@ struct Session<'a> {
     key: &'a [u8],
 }
 
-/// Why no agent gets this login, if its password is short. What the login may read
+/// Why no agent gets this login, if a password for its server is short: its own, or
+/// another one of `all`, the MySQL bindings of this launch. What the login may read
 /// does not matter: SQL has more ways to `mysql.user` than the gate can see, such
 /// as a view on a view or a copy of the table. In no form that the gate can log in
 /// with is the stored password of use as it is, so length is all there is to ask.
-pub fn short(ctx: &Ctx, local: &Local) -> Option<String> {
-    let key = ctx
-        .ring
-        .unlock(&local.bind.dest, local.stand_in.as_bytes())?;
-    (secret_part(key).len() < BYTES).then(|| {
-        weak(
-            &local.var,
-            &format!("has fewer than {BYTES} characters"),
-            "a long random password",
-        )
-    })
+pub fn short(ctx: &Ctx, local: &Local, all: &[Local]) -> Option<String> {
+    let flaw = format!("has fewer than {BYTES} characters");
+    short_here(ctx, local, all).map(|l| weak(&l.var, &flaw, "a long random password"))
 }
 
-fn session(ctx: &Ctx, patterns: &Patterns, local: &Local, s: TcpStream) -> io::Result<()> {
+/// What to tell the operator at launch if this login will be refused.
+pub fn warn(ctx: &Ctx, local: &Local, all: &[Local]) -> Option<String> {
+    let Local { var, bind, .. } = local;
+    short(ctx, local, all).map(|why| format!("{var} at {}: {why}", bind.dest.host))
+}
+
+fn session(
+    ctx: &Ctx,
+    patterns: &Patterns,
+    local: &Local,
+    all: &[Local],
+    s: TcpStream,
+) -> io::Result<()> {
     let mut agent = Chan {
         s: Link::Plain(s),
         seq: 0,
@@ -535,7 +545,7 @@ fn session(ctx: &Ctx, patterns: &Patterns, local: &Local, s: TcpStream) -> io::R
     let Some(key) = ctx.ring.unlock(dest, local.stand_in.as_bytes()) else {
         return agent.fail("no password for this server");
     };
-    if let Some(why) = short(ctx, local) {
+    if let Some(why) = short(ctx, local, all) {
         return agent.fail(&why);
     }
     let session = Session {
@@ -1066,7 +1076,7 @@ impl Filter for Packets<'_> {
 mod tests {
     #[cfg(target_os = "linux")]
     use super::super::relay::tests::KEY;
-    use super::super::relay::tests::{me, session as gate_session, STAND_IN};
+    use super::super::relay::tests::{me, session as gate_session, session_of, STAND_IN};
     use super::*;
 
     const SERVER: &[u8] = b"8.0.1-test";
@@ -1132,7 +1142,7 @@ mod tests {
         let gate = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = gate.local_addr().unwrap();
         let (ctx, local) = gate_session(&url.replace("PORT", &port.to_string()), me() + 1);
-        std::thread::spawn(move || relay::accept(gate, me(), handler(ctx, local)));
+        std::thread::spawn(move || relay::accept(gate, me(), handler(ctx, local, Vec::new())));
         (at, fake)
     }
 
@@ -1355,6 +1365,54 @@ mod tests {
         }
     }
 
+    /// A login with a long password can read the stored form of a short one.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_short_password_closes_its_server_to_every_login() {
+        for (other, good) in [
+            ("rpt:iloveyou@127.0.0.1:PORT", false),
+            ("rpt:iloveyou@localhost:PORT", false),
+            ("rpt:iloveyou@db.example:PORT", false),
+            ("rpt:iloveyou@localhost:1", false),
+            ("rpt:iloveyou@far.example:PORT", true),
+            ("rpt:a-long-password-0123456789@localhost:PORT", true),
+        ] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port().to_string();
+            let server = std::thread::spawn(move || {
+                let s = l.accept().unwrap().0;
+                let mut c = Chan { s, seq: 0 };
+                c.write(&greeting(CARRIED)).unwrap();
+                let asked = c.read().is_ok();
+                let _ = c.write(&[0, 0, 0, 2, 0, 0, 0]);
+                asked
+            });
+            let [admin, other] = ["admin@127.0.0.1:PORT", other]
+                .map(|u| format!("mysql://{u}").replace("PORT", &port));
+            let conf = "resolve = db.example = 127.0.0.1\nresolve = far.example = 10.9.8.7";
+            let (ctx, all) = session_of(&[&admin, &other], conf, me() + 1);
+            let warning = short(&ctx, &all[0], &all);
+            let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = gate.local_addr().unwrap();
+            let serve = handler(ctx, all[0].clone(), all);
+            std::thread::spawn(move || relay::accept(gate, me(), serve));
+            let mut c = agent_at(at);
+            let g = Greeting::parse(&c.read().unwrap()).unwrap();
+            c.write(&login(STAND_IN, SHA2, &g.challenge)).unwrap();
+            let b = c.read().unwrap();
+            assert_eq!(b[0] != 0xff, good, "{other}");
+            assert_eq!(server.join().unwrap(), good, "{other}");
+            assert_eq!(warning.is_none(), good, "{other}");
+            if !good {
+                let text = String::from_utf8(b[9..].to_vec()).unwrap();
+                assert!(
+                    text.contains("the database password DB1 has fewer"),
+                    "{text}"
+                );
+            }
+        }
+    }
+
     /// A server hands a clear password on to where it likes.
     #[test]
     #[cfg(target_os = "linux")]
@@ -1418,9 +1476,9 @@ mod tests {
             let (ctx, local) = gate_session(&url, me() + 1);
             if left {
                 drop(c);
-                handler(ctx, local)(gate.accept().unwrap().0);
+                handler(ctx, local, Vec::new())(gate.accept().unwrap().0);
             } else {
-                std::thread::spawn(move || serve(ctx, gate, local));
+                std::thread::spawn(move || serve(ctx, gate, local, Vec::new()));
                 assert_eq!(c.read(&mut [0]).unwrap(), 0);
             }
             server.set_nonblocking(true).unwrap();

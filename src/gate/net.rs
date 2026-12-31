@@ -3,9 +3,8 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-#[cfg(target_os = "linux")]
-use std::net::IpAddr;
-use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -21,6 +20,7 @@ use rustls::{
 };
 
 use super::conf::GateConf;
+use super::core::Dest;
 use crate::error::{Error, Result};
 
 pub type TlsUp = StreamOwned<ClientConnection, TcpStream>;
@@ -167,6 +167,46 @@ impl Net {
             None => (host, port).to_socket_addrs()?.collect(),
         };
         connect(host, &addrs)
+    }
+
+    /// Could these two be one server? That goes by the address the gate would reach,
+    /// not by the name: `localhost`, `127.0.0.1` and an alias in the DNS are one. Nor
+    /// by the port, because a second one can lead to the same server (a published
+    /// port, a pooler), and nothing here tells that from a second server.
+    pub fn same_server(&self, a: &Dest, b: &Dest) -> bool {
+        let name = |d: &Dest| d.host.trim_end_matches('.').to_ascii_lowercase();
+        if a.scheme != b.scheme || name(a) == name(b) {
+            return a.scheme == b.scheme;
+        }
+        match (self.addresses(&a.host), self.addresses(&b.host)) {
+            (Some(a), Some(b)) => a.iter().any(|ip| b.contains(ip)),
+            // No answer is no proof that they differ.
+            _ => true,
+        }
+    }
+
+    /// Where `host` leads, with one address for this whole machine. `None` if that
+    /// is not known here, for example because the upstream proxy looks it up.
+    fn addresses(&self, host: &str) -> Option<Vec<IpAddr>> {
+        let ips: Vec<IpAddr> = match (self.conf.resolve.get(host), host.parse()) {
+            (Some(ip), _) => vec![*ip],
+            (None, Ok(ip)) => vec![ip],
+            _ if self.conf.upstream_proxy.is_some() && !super::conf::is_loopback(host) => {
+                return None;
+            }
+            _ => (host, 0).to_socket_addrs().ok()?.map(|a| a.ip()).collect(),
+        };
+        let one = |ip: IpAddr| {
+            let ip = ip.to_canonical();
+            // A socket can have only an address of this machine.
+            let here = ip.is_loopback() || ip.is_unspecified();
+            if here || UdpSocket::bind((ip, 0)).is_ok() {
+                Ipv4Addr::LOCALHOST.into()
+            } else {
+                ip
+            }
+        };
+        (!ips.is_empty()).then(|| ips.into_iter().map(one).collect())
     }
 
     /// Finish a TLS handshake on `tcp`, verifying the certificate for `host`.
@@ -837,8 +877,58 @@ pub fn to_pem(der: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::conf::split_url;
     use super::*;
     use rcgen::{CertificateParams, DnType, IsCa, KeyPair};
+
+    #[test]
+    fn a_server_is_known_by_its_address_and_not_by_its_name() {
+        let conf = "resolve = one.example = 10.9.8.7\nresolve = two.example = 10.9.8.7\n\
+                    resolve = far.example = 10.9.8.6\nresolve = here.example = 127.0.0.1";
+        let same = |conf: &str, a: &str, b: &str| {
+            let net = Net::new(GateConf::parse(conf).unwrap()).unwrap();
+            let [a, b] = [a, b].map(|u| split_url(&format!("mysql://{u}")).unwrap().0.dest);
+            assert_eq!(net.same_server(&a, &b), net.same_server(&b, &a));
+            net.same_server(&a, &b)
+        };
+        for (a, b, want) in [
+            ("one.example", "one.example", true),
+            ("one.example", "ONE.example.", true),
+            ("one.example", "two.example", true),
+            ("one.example", "10.9.8.7", true),
+            ("one.example", "[::ffff:10.9.8.7]", true),
+            ("one.example", "far.example", false),
+            ("one.example", "two.example:3307", true),
+            ("localhost", "127.0.0.1", true),
+            ("localhost", "[::1]", true),
+            ("127.0.0.1", "[::1]", true),
+            ("here.example", "localhost", true),
+            ("127.0.0.1", "127.0.0.2", true),
+            ("127.0.0.1", "0.0.0.0", true),
+            ("127.0.0.1:3307", "localhost", true),
+            ("localhost", "10.9.8.7", false),
+        ] {
+            assert_eq!(same(conf, a, b), want, "{a} {b}");
+        }
+        // This machine by its address in the network. Sends nothing.
+        let out = UdpSocket::bind("0.0.0.0:0").and_then(|s| {
+            s.connect("192.0.2.1:9")?;
+            s.local_addr()
+        });
+        if let Ok(own) = out {
+            assert!(same("", &own.ip().to_string(), "localhost"), "{own}");
+        }
+        // The proxy looks these names up, so nobody here knows.
+        let conf = format!("upstream_proxy = http://127.0.0.1:9\n{conf}");
+        assert!(same(&conf, "a.example", "b.example"));
+        assert!(same(&conf, "a.example", "one.example"));
+        assert!(!same(&conf, "one.example", "far.example"));
+        assert!(!same(&conf, "10.9.8.5", "one.example"));
+        // Another kind of server.
+        let net = Net::new(GateConf::default()).unwrap();
+        let [a, b] = ["mysql://h:1", "postgres://h:1"].map(|u| split_url(u).unwrap().0.dest);
+        assert!(!net.same_server(&a, &b));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

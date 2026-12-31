@@ -1095,7 +1095,10 @@ capture) is refused whatever the password, because it can copy the whole server.
 Run those without the gate.
 
 The gate refuses every MySQL or MariaDB password of fewer than 16 characters that it
-holds, whatever the login may read, and says so at launch.
+holds, whatever the login may read, and says so at launch. While it holds one, it also
+refuses the other MySQL and MariaDB logins to the same server, because they could read
+the stored form. The same server means the same address after resolving names, whatever
+the port.
 
 **What it does not do.** It stops theft, not misuse: while it runs, an agent can
 ask a service for anything its key allows. Every process of the agent's account
