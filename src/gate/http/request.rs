@@ -125,6 +125,7 @@ pub fn parse(ctx: &Ctx, to: &Dest, raw: &[u8]) -> Result<Parsed, Refusal> {
     for n in OVERRIDES {
         methods.extend(head::all(&h, n).map(|v| String::from_utf8_lossy(v).trim().to_string()));
     }
+    methods.extend(known::methods_in(target));
     // The gate keeps what this one makes.
     let call = jwt::call(&ctx.ring, to, method, target).filter(|_| methods.len() == 1);
     if call.is_none()

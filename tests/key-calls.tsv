@@ -1,0 +1,455 @@
+# What scripts/key-calls.py finds. Do not edit.
+admin	open	PATCH	admin.googleapis.com/admin/directory/v1/customer/x/devices/chromeos/x	downloadUrl: the address of one file, for a short time
+admin	open	PATCH	admin.googleapis.com/admin/directory/v1/users/x	password: a field to write, a name, or settings that may show a key nobody put in a store
+admin	refuse	GET	admin.googleapis.com/admin/directory/v1/users/x/verificationCodes	
+admin	refuse	POST	admin.googleapis.com/admin/directory/v1/users/x/verificationCodes/generate	
+admin	refuse	POST	admin.googleapis.com/admin/directory/v1/users/x/verificationCodes/invalidate	
+agentidentity	open	POST	agentidentity.googleapis.com/v1/projects/x/locations/x/authProviders/x:undelete	authorizationDetails: a field to write, a name, or settings that may show a key nobody put in a store
+agentidentitycredentials	refuse	POST	agentidentitycredentials.googleapis.com/v1/projects/x/locations/x/authProviders/x/credentials:retrieve	token
+agentidentitycredentials	refuse	POST	agentidentitycredentials.googleapis.com/v1alpha/projects/x/locations/x/authProviders/x/credentials:exchange	token
+aiplatform	open	GET	aiplatform.googleapis.com/v1/reasoningEngines	env: settings of what is deployed: every deploy reads them first, and secrets belong in Secret Manager
+aiplatform	open	POST	aiplatform.googleapis.com/v1/projects/x/locations/x/ragCorpora/x/ragFiles:upload	apiKeyString: a field to write, a name, or settings that may show a key nobody put in a store
+aiplatform	refuse	GET	aiplatform.googleapis.com/v1beta1/vertexExpress:retrieveExpressProject	defaultApiKey
+aiplatform	refuse	POST	aiplatform.googleapis.com/v1/projects/x/locations/x/featureOnlineStores/x/featureViews/x:generateFetchAccessToken	accessToken
+aiplatform	refuse	POST	aiplatform.googleapis.com/v1/projects/x/locations/x/reasoningEngines/x/sandboxEnvironments/x:authorizeAccess	
+aiplatform	refuse	POST	aiplatform.googleapis.com/v1/reasoningEngines/x/sandboxEnvironments/x:authorizeAccess	
+aiplatform	refuse	POST	aiplatform.googleapis.com/v1beta1/projects/x/locations/x/agents/x/tasks/x:fetchEnvironmentIceConfig	credential
+aiplatform	refuse	POST	aiplatform.googleapis.com/v1beta1/projects/x/locations/x/notebookExecutionJobs/x:generateAccessToken	accessToken
+aiplatform	refuse	POST	aiplatform.googleapis.com/v1beta1/projects/x/locations/x/notebookRuntimes/x:generateAccessToken	accessToken
+aiplatform	refuse	POST	aiplatform.googleapis.com/v1beta1/vertexExpress:signUp	defaultApiKey
+alloydb	open	GET	alloydb.googleapis.com/v1/projects/x/locations/x/clusters	password: a field to write; it is not in replies, or only in those of old clusters
+analyticsadmin	refuse	GET	analyticsadmin.googleapis.com/v1alpha/properties/x/dataStreams/x/measurementProtocolSecrets	secretValue
+analyticsadmin	refuse	GET	analyticsadmin.googleapis.com/v1alpha/properties/x/dataStreams/x/measurementProtocolSecrets/x	secretValue
+analyticsadmin	refuse	PATCH	analyticsadmin.googleapis.com/v1alpha/properties/x/dataStreams/x/measurementProtocolSecrets/x	secretValue
+analyticsadmin	refuse	POST	analyticsadmin.googleapis.com/v1alpha/accounts/x:searchChangeHistoryEvents	secretValue
+analyticsadmin	refuse	POST	analyticsadmin.googleapis.com/v1alpha/properties/x/dataStreams/x/measurementProtocolSecrets	secretValue
+androiddeviceprovisioning	open	POST	androiddeviceprovisioning.googleapis.com/v1/partners/x/customers	preProvisioningTokens: ordinary data: opens no account
+androidenterprise	refuse	GET	androidenterprise.googleapis.com/androidenterprise/v1/enterprises/x/serviceAccount	
+androidenterprise	refuse	POST	androidenterprise.googleapis.com/androidenterprise/v1/enterprises/x/createWebToken	token
+androidenterprise	refuse	POST	androidenterprise.googleapis.com/androidenterprise/v1/enterprises/x/enrollmentTokens	token
+androidenterprise	refuse	POST	androidenterprise.googleapis.com/androidenterprise/v1/enterprises/x/serviceAccountKeys	
+androidenterprise	refuse	POST	androidenterprise.googleapis.com/androidenterprise/v1/enterprises/x/users/x/authenticationToken	token
+androidmanagement	open	GET	androidmanagement.googleapis.com/v1/enterprises	signinEnrollmentToken: a field to write, a name, or settings that may show a key nobody put in a store
+androidmanagement	refuse	GET	androidmanagement.googleapis.com/v1/enterprises/x/enrollmentTokens	
+androidmanagement	refuse	GET	androidmanagement.googleapis.com/v1/enterprises/x/enrollmentTokens/x	
+androidmanagement	refuse	GET	androidmanagement.googleapis.com/v1/enterprises/x/migrationTokens	
+androidmanagement	refuse	GET	androidmanagement.googleapis.com/v1/enterprises/x/migrationTokens/x	
+androidmanagement	refuse	POST	androidmanagement.googleapis.com/v1/enterprises/x/enrollmentTokens	
+androidmanagement	refuse	POST	androidmanagement.googleapis.com/v1/enterprises/x/migrationTokens	
+androidmanagement	refuse	POST	androidmanagement.googleapis.com/v1/enterprises/x/webTokens	
+androidpublisher	open	POST	androidpublisher.googleapis.com/androidpublisher/v3/applications/internalappsharing/x/artifacts/apk	downloadUrl: the address of one file, for a short time
+apigee	open	GET	apigee.googleapis.com/v1/organizations/x/environments/x/securityActions	accessTokens: a field to write, a name, or settings that may show a key nobody put in a store
+apigee	open	GET	apigee.googleapis.com/v1/organizations/x/instances/x/canaryevaluations/x	env: the name of an environment
+apigee	refuse	GET	apigee.googleapis.com/v1/organizations/x/apis/x/keyvaluemaps/x/entries	
+apigee	refuse	GET	apigee.googleapis.com/v1/organizations/x/apis/x/keyvaluemaps/x/entries/x	
+apigee	refuse	GET	apigee.googleapis.com/v1/organizations/x/appgroups/x/apps	consumerSecret
+apigee	refuse	GET	apigee.googleapis.com/v1/organizations/x/appgroups/x/apps/x	consumerSecret
+apigee	refuse	GET	apigee.googleapis.com/v1/organizations/x/appgroups/x/apps/x/keys/x	consumerSecret
+apigee	refuse	GET	apigee.googleapis.com/v1/organizations/x/apps	consumerSecret
+apigee	refuse	GET	apigee.googleapis.com/v1/organizations/x/apps/x	consumerSecret
+apigee	refuse	GET	apigee.googleapis.com/v1/organizations/x/developers/x/apps	consumerSecret
+apigee	refuse	GET	apigee.googleapis.com/v1/organizations/x/developers/x/apps/x	consumerSecret
+apigee	refuse	GET	apigee.googleapis.com/v1/organizations/x/developers/x/apps/x/attributes	
+apigee	refuse	GET	apigee.googleapis.com/v1/organizations/x/developers/x/apps/x/attributes/x	
+apigee	refuse	GET	apigee.googleapis.com/v1/organizations/x/developers/x/apps/x/keys/x	consumerSecret
+apigee	refuse	GET	apigee.googleapis.com/v1/organizations/x/environments/x/keyvaluemaps/x/entries	
+apigee	refuse	GET	apigee.googleapis.com/v1/organizations/x/environments/x/keyvaluemaps/x/entries/x	
+apigee	refuse	GET	apigee.googleapis.com/v1/organizations/x/keyvaluemaps/x/entries	
+apigee	refuse	GET	apigee.googleapis.com/v1/organizations/x/keyvaluemaps/x/entries/x	
+apigee	refuse	POST	apigee.googleapis.com/v1/organizations/x/appgroups/x/apps	consumerSecret
+apigee	refuse	POST	apigee.googleapis.com/v1/organizations/x/appgroups/x/apps/x/keys	consumerSecret
+apigee	refuse	POST	apigee.googleapis.com/v1/organizations/x/appgroups/x/apps/x/keys/x	consumerSecret
+apigee	refuse	POST	apigee.googleapis.com/v1/organizations/x/appgroups/x/apps/x/keys/x/apiproducts/x	
+apigee	refuse	POST	apigee.googleapis.com/v1/organizations/x/developers/x/apps	consumerSecret
+apigee	refuse	POST	apigee.googleapis.com/v1/organizations/x/developers/x/apps/x	consumerSecret
+apigee	refuse	POST	apigee.googleapis.com/v1/organizations/x/developers/x/apps/x/attributes	
+apigee	refuse	POST	apigee.googleapis.com/v1/organizations/x/developers/x/apps/x/attributes/x	
+apigee	refuse	POST	apigee.googleapis.com/v1/organizations/x/developers/x/apps/x/keys	consumerSecret
+apigee	refuse	POST	apigee.googleapis.com/v1/organizations/x/developers/x/apps/x/keys/create	consumerSecret
+apigee	refuse	POST	apigee.googleapis.com/v1/organizations/x/developers/x/apps/x/keys/x	consumerSecret
+apigee	refuse	POST	apigee.googleapis.com/v1/organizations/x/developers/x/apps/x/keys/x/apiproducts/x	
+apigee	refuse	PUT	apigee.googleapis.com/v1/organizations/x/appgroups/x/apps/x	consumerSecret
+apigee	refuse	PUT	apigee.googleapis.com/v1/organizations/x/developers/x/apps/x	consumerSecret
+apigee	refuse	PUT	apigee.googleapis.com/v1/organizations/x/developers/x/apps/x/keys/x	consumerSecret
+apikeys	refuse	GET	apikeys.googleapis.com/v2/keys:lookupKey	
+apikeys	refuse	GET	apikeys.googleapis.com/v2/operations/x	
+apikeys	refuse	GET	apikeys.googleapis.com/v2/projects/x/locations/x/keys	keyString
+apikeys	refuse	GET	apikeys.googleapis.com/v2/projects/x/locations/x/keys/x	keyString
+apikeys	refuse	GET	apikeys.googleapis.com/v2/projects/x/locations/x/keys/x/keyString	keyString
+apikeys	refuse	PATCH	apikeys.googleapis.com/v2/projects/x/locations/x/keys/x	
+apikeys	refuse	POST	apikeys.googleapis.com/v2/projects/x/locations/x/keys	
+apikeys	refuse	POST	apikeys.googleapis.com/v2/projects/x/locations/x/keys/x:undelete	
+appengine	open	GET	appengine.googleapis.com/v1/apps/x/authorizedCertificates	privateKey: a field to write; it is not in replies, or only in those of old clusters
+appengine	open	GET	appengine.googleapis.com/v1/apps/x/services/x/versions	buildEnvVariables: settings of what is deployed: every deploy reads them first, and secrets belong in Secret Manager
+auditmanager	open	POST	auditmanager.googleapis.com/v1/projects/x/locations/x:downloadCertifications	signedUrl: the address of one file, for a short time
+backupdr	refuse	POST	backupdr.googleapis.com/v1/projects/x/locations/x/backupVaults/x/dataSources/x:fetchAccessToken	
+baremetalsolution	open	GET	baremetalsolution.googleapis.com/v2/projects/x/locations/x/instances/x:loadAuthInfo	encryptedPassword: ordinary data: opens no account
+baremetalsolution	refuse	POST	baremetalsolution.googleapis.com/v2/projects/x/locations/x/sshKeys	
+bigqueryconnection	open	GET	bigqueryconnection.googleapis.com/v1/projects/x/locations/x/connections/x	password: a field to write, a name, or settings that may show a key nobody put in a store
+books	open	GET	books.googleapis.com/books/v1/users/x/bookshelves/x/volumes	acsTokenLink: ordinary data: opens no account
+calendar	open	GET	www.googleapis.com/calendar/v3/calendars/x/events	passcode: ordinary data: opens no account
+calendar	open	POST	www.googleapis.com/calendar/v3/calendars/x/events/watch	token: the caller's own text
+certificatemanager	open	GET	certificatemanager.googleapis.com/v1/projects/x/locations/x/certificates/x	dnsAuthorizations: ordinary data: opens no account
+ces	open	GET	ces.googleapis.com/v1/projects/x/locations/x/apps/x/agents/x	token: a field to write, a name, or settings that may show a key nobody put in a store
+ces	open	PATCH	ces.googleapis.com/v1/projects/x/locations/x/apps/x/deployments/x	pin: ordinary data: opens no account
+ces	refuse	POST	ces.googleapis.com/v1/projects/x/locations/x/apps/x/sessions/x:generateChatToken	chatToken
+chromemanagement	refuse	GET	chromemanagement.googleapis.com/v1/customers/x/enrollmentTokens	token
+chromemanagement	refuse	GET	chromemanagement.googleapis.com/v1/customers/x/enrollmentTokens/x	token
+chromemanagement	refuse	POST	chromemanagement.googleapis.com/v1/customers/x/certificateProvisioningProcesses/x:signData	
+chromemanagement	refuse	POST	chromemanagement.googleapis.com/v1/customers/x/enrollmentTokens	token
+chromemanagement	refuse	POST	chromemanagement.googleapis.com/v1/customers/x/enrollmentTokens/x:revoke	token
+cloudbuild	open	GET	cloudbuild.googleapis.com/v1/projects/x/locations/x/builds/x	env: settings of what is deployed: every deploy reads them first, and secrets belong in Secret Manager
+cloudbuild	refuse	GET	cloudbuild.googleapis.com/v1/projects/x/githubEnterpriseConfigs	webhookKey
+cloudbuild	refuse	GET	cloudbuild.googleapis.com/v1/projects/x/githubEnterpriseConfigs/x	webhookKey
+cloudbuild	refuse	GET	cloudbuild.googleapis.com/v1/projects/x/locations/x/bitbucketServerConfigs	apiKey,webhookKey
+cloudbuild	refuse	GET	cloudbuild.googleapis.com/v1/projects/x/locations/x/bitbucketServerConfigs/x	apiKey,webhookKey
+cloudbuild	refuse	GET	cloudbuild.googleapis.com/v1/projects/x/locations/x/bitbucketServerConfigs/x/repos	
+cloudbuild	refuse	GET	cloudbuild.googleapis.com/v1/projects/x/locations/x/githubEnterpriseConfigs	webhookKey
+cloudbuild	refuse	GET	cloudbuild.googleapis.com/v1/projects/x/locations/x/githubEnterpriseConfigs/x	webhookKey
+cloudbuild	refuse	POST	cloudbuild.googleapis.com/v2/projects/x/locations/x/connections/x/repositories/x:accessReadToken	token
+cloudbuild	refuse	POST	cloudbuild.googleapis.com/v2/projects/x/locations/x/connections/x/repositories/x:accessReadWriteToken	token
+clouddeploy	open	GET	clouddeploy.googleapis.com/v1/projects/x/locations/x/customTargetTypes/x	env: settings of what is deployed: every deploy reads them first, and secrets belong in Secret Manager
+cloudfunctions	open	GET	cloudfunctions.googleapis.com/v1/projects/x/locations/x/functions/x	buildEnvironmentVariables: settings of what is deployed: every deploy reads them first, and secrets belong in Secret Manager
+cloudfunctions	open	GET	cloudfunctions.googleapis.com/v1/projects/x/locations/x/functions/x	sourceUploadUrl: the address of one file, for a short time
+cloudidentity	refuse	POST	cloudidentity.googleapis.com/v1/inboundSamlSsoProfiles/x/idpCredentials:add	
+cloudkms	open	POST	cloudkms.googleapis.com/v1/projects/x/locations/x/keyRings/x/cryptoKeys/x/cryptoKeyVersions/x:decapsulate	sharedSecret: ordinary data, like decrypting
+cloudshell	refuse	GET	cloudshell.googleapis.com/v1/users/x/environments/x:generateAccessToken	accessToken
+cloudshell	refuse	POST	cloudshell.googleapis.com/v1/users/x/environments/x:addPublicKey	
+cloudsupport	open	GET	cloudsupport.googleapis.com/v2/x/x/cases/x/attachments/x:download	downloadExternalReadToken: ordinary data: opens no account
+colaboratory	refuse	GET	colaboratory.googleapis.com/v1beta/runtimes	token
+colaboratory	refuse	GET	colaboratory.googleapis.com/v1beta/runtimes/x	token
+composer	open	GET	composer.googleapis.com/v1/projects/x/locations/x/environments/x	envVariables: settings of what is deployed: every deploy reads them first, and secrets belong in Secret Manager
+compute	open	GET	compute.googleapis.com/compute/v1/projects/x/regions/x/backendServices/x	accessKey: a field to write; it is not in replies, or only in those of old clusters
+compute	refuse	GET	compute.googleapis.com/compute/alpha/projects/x/global/interconnects/x/getMacsecConfig	cak
+compute	refuse	GET	compute.googleapis.com/compute/beta/projects/x/global/interconnects/x/getMacsecConfig	cak
+compute	refuse	GET	compute.googleapis.com/compute/v1/projects/x/global/interconnects/x/getMacsecConfig	cak
+connectors	open	GET	connectors.googleapis.com/v1/projects/x/locations/x/providers/x/connectors/x/versions	authKey: a field to write, a name, or settings that may show a key nobody put in a store
+connectors	refuse	GET	connectors.googleapis.com/v1/projects/x/locations/x/connections/x/endUserAuthentications	authKey,secretValue
+connectors	refuse	GET	connectors.googleapis.com/v1/projects/x/locations/x/connections/x/endUserAuthentications/x	authKey,secretValue
+connectors	refuse	PATCH	connectors.googleapis.com/v1/projects/x/locations/x/connections/x/endUserAuthentications/x	
+connectors	refuse	POST	connectors.googleapis.com/v1/projects/x/locations/x/connections/x/endUserAuthentications	
+connectors	refuse	POST	connectors.googleapis.com/v2/projects/x/locations/x/connections/x:exchangeAuthCode	accessToken,refreshToken
+connectors	refuse	POST	connectors.googleapis.com/v2/projects/x/locations/x/connections/x:refreshAccessToken	accessToken,refreshToken
+container	open	GET	container.googleapis.com/v1/projects/x/zones/x/clusters	clientKey: a field to write; it is not in replies, or only in those of old clusters
+containeranalysis	open	POST	containeranalysis.googleapis.com/v1/projects/x/locations/x/occurrences	compactJwt: what a scan found in an image
+datamigration	refuse	GET	datamigration.googleapis.com/v1/projects/x/locations/x/connectionProfiles	password
+datamigration	refuse	GET	datamigration.googleapis.com/v1/projects/x/locations/x/connectionProfiles/x	password
+datamigration	refuse	GET	datamigration.googleapis.com/v1/projects/x/locations/x/connectionProfiles/x:getIamPolicy	
+datastream	refuse	GET	datastream.googleapis.com/v1/projects/x/locations/x/connectionProfiles	clientSecret,password,securityToken
+datastream	refuse	GET	datastream.googleapis.com/v1/projects/x/locations/x/connectionProfiles/x	clientSecret,password,securityToken
+deploymentmanager	open	GET	deploymentmanager.googleapis.com/deploymentmanager/alpha/projects/x/global/deployments/x/resources/x	password: a field to write, a name, or settings that may show a key nobody put in a store
+deploymentmanager	refuse	GET	deploymentmanager.googleapis.com/deploymentmanager/alpha/projects/x/global/typeProviders	password
+deploymentmanager	refuse	GET	deploymentmanager.googleapis.com/deploymentmanager/alpha/projects/x/global/typeProviders/x	password
+deploymentmanager	refuse	GET	deploymentmanager.googleapis.com/deploymentmanager/alpha/projects/x/global/typeProviders/x/types	
+deploymentmanager	refuse	GET	deploymentmanager.googleapis.com/deploymentmanager/alpha/projects/x/global/typeProviders/x/types/x	
+deploymentmanager	refuse	GET	deploymentmanager.googleapis.com/deploymentmanager/v2beta/projects/x/global/typeProviders	password
+deploymentmanager	refuse	GET	deploymentmanager.googleapis.com/deploymentmanager/v2beta/projects/x/global/typeProviders/x	password
+deploymentmanager	refuse	GET	deploymentmanager.googleapis.com/deploymentmanager/v2beta/projects/x/global/typeProviders/x/types	
+deploymentmanager	refuse	GET	deploymentmanager.googleapis.com/deploymentmanager/v2beta/projects/x/global/typeProviders/x/types/x	
+developerconnect	refuse	POST	developerconnect.googleapis.com/v1/projects/x/locations/x/accountConnectors/x/users:fetchAccessToken	token
+developerconnect	refuse	POST	developerconnect.googleapis.com/v1/projects/x/locations/x/connections/x/gitRepositoryLinks/x:fetchReadToken	token
+developerconnect	refuse	POST	developerconnect.googleapis.com/v1/projects/x/locations/x/connections/x/gitRepositoryLinks/x:fetchReadWriteToken	token
+devicerun	open	GET	devicerun.googleapis.com/v1alpha/projects/x/locations/x/sessions/x	envVars: settings of what is deployed: every deploy reads them first, and secrets belong in Secret Manager
+dialogflow	open	GET	dialogflow.googleapis.com/v2/projects/x/locations/x/agent/fulfillment	password: a field to write, a name, or settings that may show a key nobody put in a store
+dialogflow	refuse	GET	dialogflow.googleapis.com/v2/projects/x/locations/x/tools	apiKey,clientSecret,secretVersionForApiKey
+dialogflow	refuse	GET	dialogflow.googleapis.com/v2/projects/x/locations/x/tools/x	apiKey,clientSecret,secretVersionForApiKey
+dialogflow	refuse	GET	dialogflow.googleapis.com/v3/projects/x/locations/x/agents/x/tools	apiKey,clientSecret,secretVersionForApiKey
+dialogflow	refuse	GET	dialogflow.googleapis.com/v3/projects/x/locations/x/agents/x/tools/x	apiKey,clientSecret,secretVersionForApiKey
+dialogflow	refuse	GET	dialogflow.googleapis.com/v3/projects/x/locations/x/agents/x/tools/x/versions	apiKey,clientSecret,secretVersionForApiKey
+dialogflow	refuse	GET	dialogflow.googleapis.com/v3/projects/x/locations/x/agents/x/tools/x/versions/x	apiKey,clientSecret,secretVersionForApiKey
+dialogflow	refuse	GET	dialogflow.googleapis.com/v3/projects/x/locations/x/agents/x/webhooks	clientSecret,password,secretVersionForClientSecret
+dialogflow	refuse	GET	dialogflow.googleapis.com/v3/projects/x/locations/x/agents/x/webhooks/x	clientSecret,password,secretVersionForClientSecret
+discoveryengine	open	GET	discoveryengine.googleapis.com/v1/projects/x/locations/x/collections/x/dataStores	password: a field to write, a name, or settings that may show a key nobody put in a store
+discoveryengine	refuse	GET	discoveryengine.googleapis.com/v1alpha/projects/x/locations/x/authorizations	clientSecret
+discoveryengine	refuse	GET	discoveryengine.googleapis.com/v1alpha/projects/x/locations/x/authorizations/x	clientSecret
+discoveryengine	refuse	GET	discoveryengine.googleapis.com/v1alpha/projects/x/locations/x/collections/x/dataConnector:getConnectorSecret	
+discoveryengine	refuse	PATCH	discoveryengine.googleapis.com/v1alpha/projects/x/locations/x/authorizations/x	clientSecret
+discoveryengine	refuse	POST	discoveryengine.googleapis.com/v1alpha/projects/x/locations/x/authorizations	clientSecret
+discoveryengine	refuse	POST	discoveryengine.googleapis.com/v1alpha/projects/x/locations/x/collections/x/dataConnector:acquireAccessToken	accessToken
+domains	refuse	GET	domains.googleapis.com/v1/projects/x/locations/x/registrations/x:retrieveAuthorizationCode	
+domains	refuse	POST	domains.googleapis.com/v1/projects/x/locations/x/registrations/x:resetAuthorizationCode	
+drive	open	PATCH	www.googleapis.com/drive/v2/files/x/revisions/x	downloadUrl: ordinary data: opens no account
+drive	open	POST	www.googleapis.com/drive/v2/changes/watch	token: the caller's own text
+drive	refuse	GET	www.googleapis.com/drive/v2/files/generateCseToken	jwt
+eventarc	refuse	GET	eventarc.googleapis.com/v1/projects/x/locations/x/channels	activationToken
+eventarc	refuse	GET	eventarc.googleapis.com/v1/projects/x/locations/x/channels/x	activationToken
+eventarc	refuse	GET	eventarc.googleapis.com/v1/projects/x/locations/x/channels/x:getIamPolicy	
+fcm	open	POST	fcm.googleapis.com/v1/projects/x/messages:send	token: ordinary data: opens no account
+firebase	open	GET	firebase.googleapis.com/v1beta1/projects/x/webApps/x/config	apiKey: every visitor of the web page gets it
+firebaseappcheck	refuse	POST	firebaseappcheck.googleapis.com/v1/oauthClients/x:exchangeAppAttestAssertion	token
+firebaseappcheck	refuse	POST	firebaseappcheck.googleapis.com/v1/oauthClients/x:exchangeAppAttestAttestation	token
+firebaseappcheck	refuse	POST	firebaseappcheck.googleapis.com/v1/oauthClients/x:exchangeDebugToken	token
+firebaseappcheck	refuse	POST	firebaseappcheck.googleapis.com/v1/projects/x/apps/x:exchangeAppAttestAssertion	token
+firebaseappcheck	refuse	POST	firebaseappcheck.googleapis.com/v1/projects/x/apps/x:exchangeAppAttestAttestation	token
+firebaseappcheck	refuse	POST	firebaseappcheck.googleapis.com/v1/projects/x/apps/x:exchangeCustomToken	token
+firebaseappcheck	refuse	POST	firebaseappcheck.googleapis.com/v1/projects/x/apps/x:exchangeDebugToken	token
+firebaseappcheck	refuse	POST	firebaseappcheck.googleapis.com/v1/projects/x/apps/x:exchangeDeviceCheckToken	token
+firebaseappcheck	refuse	POST	firebaseappcheck.googleapis.com/v1/projects/x/apps/x:exchangePlayIntegrityToken	token
+firebaseappcheck	refuse	POST	firebaseappcheck.googleapis.com/v1/projects/x/apps/x:exchangeRecaptchaEnterpriseToken	token
+firebaseappcheck	refuse	POST	firebaseappcheck.googleapis.com/v1/projects/x/apps/x:exchangeRecaptchaV3Token	token
+firebaseappcheck	refuse	POST	firebaseappcheck.googleapis.com/v1/projects/x/apps/x:mintAppCheckToken	token
+firebaseappcheck	refuse	POST	firebaseappcheck.googleapis.com/v1beta/projects/x/apps/x:exchangeRecaptchaToken	attestationToken,token
+firebaseappdistribution	open	GET	firebaseappdistribution.googleapis.com/v1alpha/projects/x/apps/x/testConfig	password: the login of a test robot
+firebaseappdistribution	refuse	GET	firebaseappdistribution.googleapis.com/v1alpha/apps/x/jwt	token
+firebaseapphosting	open	GET	firebaseapphosting.googleapis.com/v1/projects/x/locations/x/backends/x/builds	env: settings of what is deployed: every deploy reads them first, and secrets belong in Secret Manager
+firebasehosting	open	GET	firebasehosting.googleapis.com/v1beta1/projects/x/sites/x/domains	token: goes on a public page to prove who owns it
+firebaseml	open	POST	firebaseml.googleapis.com/v2beta/projects/x/locations/x/publishers/x/models/x:generateContent	token: a word of the model's text, or useless without a login
+firestore	open	POST	firestore.googleapis.com/v1/projects/x/databases/x/userCreds/x:disable	securePassword: a field to write; it is not in replies, or only in those of old clusters
+firestore	refuse	POST	firestore.googleapis.com/v1/projects/x/databases/x/userCreds	securePassword
+firestore	refuse	POST	firestore.googleapis.com/v1/projects/x/databases/x/userCreds/x:resetPassword	securePassword
+ftp	refuse	PATCH	ftp.googleapis.com/v1/projects/x/locations/x/servers/x/users/x	
+ftp	refuse	POST	ftp.googleapis.com/v1/projects/x/locations/x/servers/x/users	
+games	open	GET	games.googleapis.com/games/v1/recall/tokens/x	token: ordinary data: opens no account
+games	refuse	POST	games.googleapis.com/games/v1/accesstokens/generatePlayGroupingApiToken	tokenValue
+games	refuse	POST	games.googleapis.com/games/v1/accesstokens/generateRecallPlayGroupingApiToken	tokenValue
+gamesConfiguration	open	POST	gamesconfiguration.googleapis.com/games/v1configuration/applications/x/leaderboards	token: ordinary data: opens no account
+gkebackup	open	GET	gkebackup.googleapis.com/v1/projects/x/locations/x/backupPlans/x/backups/x:getBackupIndexDownloadUrl	signedUrl: the address of one file, for a short time
+gkehub	open	GET	gkehub.googleapis.com/v1/projects/x/locations/x/features/x	admissionWebhook: ordinary data: opens no account
+gmail	open	GET	gmail.googleapis.com/gmail/v1/users/x/settings/sendAs/x/smimeInfo/x	encryptedKeyPassword: ordinary data: opens no account
+gmailpostmastertools	open	GET	gmailpostmastertools.googleapis.com/v2/domains/x/verificationToken	token: goes on a public page to prove who owns it
+iam	open	GET	iam.googleapis.com/v1/projects/x/serviceAccounts/x/keys/x	privateKeyData: a field to write; it is not in replies, or only in those of old clusters
+iam	refuse	GET	iam.googleapis.com/v1/locations/x/workforcePools/x/providers/x/scimTenants/x/tokens	securityToken
+iam	refuse	GET	iam.googleapis.com/v1/locations/x/workforcePools/x/providers/x/scimTenants/x/tokens/x	securityToken
+iam	refuse	GET	iam.googleapis.com/v1/projects/x/locations/x/oauthClients/x/credentials	clientSecret
+iam	refuse	GET	iam.googleapis.com/v1/projects/x/locations/x/oauthClients/x/credentials/x	clientSecret
+iam	refuse	PATCH	iam.googleapis.com/v1/locations/x/workforcePools/x/providers/x	
+iam	refuse	PATCH	iam.googleapis.com/v1/locations/x/workforcePools/x/providers/x/scimTenants/x	
+iam	refuse	PATCH	iam.googleapis.com/v1/locations/x/workforcePools/x/providers/x/scimTenants/x/tokens/x	securityToken
+iam	refuse	PATCH	iam.googleapis.com/v1/projects/x/locations/x/oauthClients/x/credentials/x	clientSecret
+iam	refuse	PATCH	iam.googleapis.com/v1/projects/x/locations/x/workloadIdentityPools/x/providers/x	
+iam	refuse	POST	iam.googleapis.com/v1/locations/x/workforcePools/x/providers	
+iam	refuse	POST	iam.googleapis.com/v1/locations/x/workforcePools/x/providers/x/keys	
+iam	refuse	POST	iam.googleapis.com/v1/locations/x/workforcePools/x/providers/x/keys/x:undelete	
+iam	refuse	POST	iam.googleapis.com/v1/locations/x/workforcePools/x/providers/x/scimTenants	
+iam	refuse	POST	iam.googleapis.com/v1/locations/x/workforcePools/x/providers/x/scimTenants/x/tokens	securityToken
+iam	refuse	POST	iam.googleapis.com/v1/locations/x/workforcePools/x/providers/x/scimTenants/x:getIamPolicy	
+iam	refuse	POST	iam.googleapis.com/v1/locations/x/workforcePools/x/providers/x/scimTenants/x:setIamPolicy	
+iam	refuse	POST	iam.googleapis.com/v1/locations/x/workforcePools/x/providers/x/scimTenants/x:testIamPermissions	
+iam	refuse	POST	iam.googleapis.com/v1/locations/x/workforcePools/x/providers/x/scimTenants/x:undelete	
+iam	refuse	POST	iam.googleapis.com/v1/locations/x/workforcePools/x/providers/x:undelete	
+iam	refuse	POST	iam.googleapis.com/v1/projects/x/locations/x/oauthClients/x/credentials	clientSecret
+iam	refuse	POST	iam.googleapis.com/v1/projects/x/locations/x/workloadIdentityPools/x/providers	
+iam	refuse	POST	iam.googleapis.com/v1/projects/x/locations/x/workloadIdentityPools/x/providers/x/keys	
+iam	refuse	POST	iam.googleapis.com/v1/projects/x/locations/x/workloadIdentityPools/x/providers/x/keys/x:undelete	
+iam	refuse	POST	iam.googleapis.com/v1/projects/x/locations/x/workloadIdentityPools/x/providers/x:undelete	
+iam	refuse	POST	iam.googleapis.com/v1/projects/x/serviceAccounts/x/keys	privateKeyData
+iam	refuse	POST	iam.googleapis.com/v1/projects/x/serviceAccounts/x/keys:upload	privateKeyData
+iam	refuse	POST	iam.googleapis.com/v1/projects/x/serviceAccounts/x:signBlob	
+iam	refuse	POST	iam.googleapis.com/v1/projects/x/serviceAccounts/x:signJwt	signedJwt
+iamcredentials	refuse	POST	iamcredentials.googleapis.com/v1/projects/x/serviceAccounts/x:generateAccessToken	accessToken
+iamcredentials	refuse	POST	iamcredentials.googleapis.com/v1/projects/x/serviceAccounts/x:generateIdToken	token
+iamcredentials	refuse	POST	iamcredentials.googleapis.com/v1/projects/x/serviceAccounts/x:signBlob	
+iamcredentials	refuse	POST	iamcredentials.googleapis.com/v1/projects/x/serviceAccounts/x:signJwt	signedJwt
+iap	open	PATCH	iap.googleapis.com/v1/x:iapSettings	outputCredentials: ordinary data: opens no account
+iap	refuse	GET	iap.googleapis.com/v1/projects/x/brands/x/identityAwareProxyClients	secret
+iap	refuse	GET	iap.googleapis.com/v1/projects/x/brands/x/identityAwareProxyClients/x	secret
+iap	refuse	POST	iap.googleapis.com/v1/projects/x/brands/x/identityAwareProxyClients	secret
+iap	refuse	POST	iap.googleapis.com/v1/projects/x/brands/x/identityAwareProxyClients/x:resetSecret	secret
+identitytoolkit	open	GET	identitytoolkit.googleapis.com/v1/recaptchaParams	recaptchaStoken: ordinary data: opens no account
+identitytoolkit	refuse	GET	identitytoolkit.googleapis.com/v1/projects	apiKey,secret
+identitytoolkit	refuse	GET	identitytoolkit.googleapis.com/v2/projects/x/config	apiKey,password,signerKey
+identitytoolkit	refuse	GET	identitytoolkit.googleapis.com/v2/projects/x/defaultSupportedIdpConfigs	clientSecret,privateKey
+identitytoolkit	refuse	GET	identitytoolkit.googleapis.com/v2/projects/x/defaultSupportedIdpConfigs/x	clientSecret,privateKey
+identitytoolkit	refuse	GET	identitytoolkit.googleapis.com/v2/projects/x/oauthIdpConfigs	clientSecret
+identitytoolkit	refuse	GET	identitytoolkit.googleapis.com/v2/projects/x/oauthIdpConfigs/x	clientSecret
+identitytoolkit	refuse	GET	identitytoolkit.googleapis.com/v2/projects/x/tenants	signerKey
+identitytoolkit	refuse	GET	identitytoolkit.googleapis.com/v2/projects/x/tenants/x	signerKey
+identitytoolkit	refuse	GET	identitytoolkit.googleapis.com/v2/projects/x/tenants/x/defaultSupportedIdpConfigs	clientSecret,privateKey
+identitytoolkit	refuse	GET	identitytoolkit.googleapis.com/v2/projects/x/tenants/x/defaultSupportedIdpConfigs/x	clientSecret,privateKey
+identitytoolkit	refuse	GET	identitytoolkit.googleapis.com/v2/projects/x/tenants/x/oauthIdpConfigs	clientSecret
+identitytoolkit	refuse	GET	identitytoolkit.googleapis.com/v2/projects/x/tenants/x/oauthIdpConfigs/x	clientSecret
+identitytoolkit	refuse	GET	www.googleapis.com/identitytoolkit/v3/relyingparty/getProjectConfig	apiKey,secret
+identitytoolkit	refuse	GET	www.googleapis.com/identitytoolkit/v3/relyingparty/getRecaptchaParam	recaptchaStoken
+identitytoolkit	refuse	GET	www.googleapis.com/identitytoolkit/v3/relyingparty/publicKeys	
+identitytoolkit	refuse	PATCH	identitytoolkit.googleapis.com/v2/projects/x/config	apiKey,password,signerKey
+identitytoolkit	refuse	PATCH	identitytoolkit.googleapis.com/v2/projects/x/defaultSupportedIdpConfigs/x	clientSecret,privateKey
+identitytoolkit	refuse	PATCH	identitytoolkit.googleapis.com/v2/projects/x/oauthIdpConfigs/x	clientSecret
+identitytoolkit	refuse	PATCH	identitytoolkit.googleapis.com/v2/projects/x/tenants/x	signerKey
+identitytoolkit	refuse	PATCH	identitytoolkit.googleapis.com/v2/projects/x/tenants/x/defaultSupportedIdpConfigs/x	clientSecret,privateKey
+identitytoolkit	refuse	PATCH	identitytoolkit.googleapis.com/v2/projects/x/tenants/x/oauthIdpConfigs/x	clientSecret
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v1/accounts:resetPassword	
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v1/accounts:sendOobCode	oobCode,oobLink
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken	idToken,refreshToken
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v1/accounts:signInWithEmailLink	idToken,mfaPendingCredential,refreshToken
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v1/accounts:signInWithGameCenter	idToken,refreshToken
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v1/accounts:signInWithIdp	idToken,mfaPendingCredential,oauthAccessToken
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v1/accounts:signInWithPassword	idToken,mfaPendingCredential,oauthAccessToken
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v1/accounts:signInWithPhoneNumber	idToken,refreshToken
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v1/accounts:signUp	idToken,refreshToken
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v1/projects/x/accounts:sendOobCode	oobCode,oobLink
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v1/projects/x/tenants/x/accounts:sendOobCode	oobCode,oobLink
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v1/projects/x/tenants/x:createSessionCookie	sessionCookie
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v1/projects/x:createSessionCookie	sessionCookie
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:finalize	idToken,refreshToken
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:start	sharedSecretKey
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:withdraw	idToken,refreshToken
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v2/accounts/mfaSignIn:finalize	idToken,refreshToken
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v2/accounts/mfaSignIn:start	
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v2/projects/x/defaultSupportedIdpConfigs	clientSecret,privateKey
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v2/projects/x/oauthIdpConfigs	clientSecret
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v2/projects/x/tenants	signerKey
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v2/projects/x/tenants/x/defaultSupportedIdpConfigs	clientSecret,privateKey
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v2/projects/x/tenants/x/oauthIdpConfigs	clientSecret
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v2/projects/x/tenants/x:getIamPolicy	
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v2/projects/x/tenants/x:setIamPolicy	
+identitytoolkit	refuse	POST	identitytoolkit.googleapis.com/v2/projects/x/tenants/x:testIamPermissions	
+identitytoolkit	refuse	POST	www.googleapis.com/identitytoolkit/v3/relyingparty/createAuthUri	
+identitytoolkit	refuse	POST	www.googleapis.com/identitytoolkit/v3/relyingparty/deleteAccount	
+identitytoolkit	refuse	POST	www.googleapis.com/identitytoolkit/v3/relyingparty/downloadAccount	rawPassword
+identitytoolkit	refuse	POST	www.googleapis.com/identitytoolkit/v3/relyingparty/emailLinkSignin	idToken,refreshToken
+identitytoolkit	refuse	POST	www.googleapis.com/identitytoolkit/v3/relyingparty/getAccountInfo	rawPassword
+identitytoolkit	refuse	POST	www.googleapis.com/identitytoolkit/v3/relyingparty/getOobConfirmationCode	oobCode
+identitytoolkit	refuse	POST	www.googleapis.com/identitytoolkit/v3/relyingparty/resetPassword	
+identitytoolkit	refuse	POST	www.googleapis.com/identitytoolkit/v3/relyingparty/sendVerificationCode	
+identitytoolkit	refuse	POST	www.googleapis.com/identitytoolkit/v3/relyingparty/setAccountInfo	idToken,refreshToken
+identitytoolkit	refuse	POST	www.googleapis.com/identitytoolkit/v3/relyingparty/setProjectConfig	
+identitytoolkit	refuse	POST	www.googleapis.com/identitytoolkit/v3/relyingparty/signOutUser	
+identitytoolkit	refuse	POST	www.googleapis.com/identitytoolkit/v3/relyingparty/signupNewUser	idToken,refreshToken
+identitytoolkit	refuse	POST	www.googleapis.com/identitytoolkit/v3/relyingparty/uploadAccount	
+identitytoolkit	refuse	POST	www.googleapis.com/identitytoolkit/v3/relyingparty/verifyAssertion	idToken,oauthAccessToken,oauthAuthorizationCode
+identitytoolkit	refuse	POST	www.googleapis.com/identitytoolkit/v3/relyingparty/verifyCustomToken	idToken,refreshToken
+identitytoolkit	refuse	POST	www.googleapis.com/identitytoolkit/v3/relyingparty/verifyPassword	idToken,oauthAccessToken,oauthAuthorizationCode
+identitytoolkit	refuse	POST	www.googleapis.com/identitytoolkit/v3/relyingparty/verifyPhoneNumber	idToken,refreshToken
+integrations	open	POST	integrations.googleapis.com/v1/projects/x/locations/x/products/x/certificates	encryptedPrivateKey: a field to write, a name, or settings that may show a key nobody put in a store
+integrations	refuse	GET	integrations.googleapis.com/v1/callback:generateToken	
+integrations	refuse	GET	integrations.googleapis.com/v1/projects/x/locations/x/authConfigs	accessToken,clientSecret,encryptedCredential
+integrations	refuse	GET	integrations.googleapis.com/v1/projects/x/locations/x/authConfigs/x	accessToken,clientSecret,encryptedCredential
+integrations	refuse	GET	integrations.googleapis.com/v1/projects/x/locations/x/certificates	encryptedPrivateKey,passphrase
+integrations	refuse	GET	integrations.googleapis.com/v1/projects/x/locations/x/certificates/x	encryptedPrivateKey,passphrase
+integrations	refuse	GET	integrations.googleapis.com/v1/projects/x/locations/x/products/x/authConfigs	accessToken,clientSecret,encryptedCredential
+integrations	refuse	GET	integrations.googleapis.com/v1/projects/x/locations/x/products/x/authConfigs/x	accessToken,clientSecret,encryptedCredential
+integrations	refuse	GET	integrations.googleapis.com/v1/projects/x/locations/x/products/x/certificates	encryptedPrivateKey,passphrase
+integrations	refuse	GET	integrations.googleapis.com/v1/projects/x/locations/x/products/x/certificates/x	encryptedPrivateKey,passphrase
+integrations	refuse	PATCH	integrations.googleapis.com/v1/projects/x/locations/x/authConfigs/x	accessToken,clientSecret,encryptedCredential
+integrations	refuse	PATCH	integrations.googleapis.com/v1/projects/x/locations/x/products/x/authConfigs/x	accessToken,clientSecret,encryptedCredential
+integrations	refuse	POST	integrations.googleapis.com/v1/projects/x/locations/x/authConfigs	accessToken,clientSecret,encryptedCredential
+integrations	refuse	POST	integrations.googleapis.com/v1/projects/x/locations/x/products/x/authConfigs	accessToken,clientSecret,encryptedCredential
+managedidentities	open	GET	managedidentities.googleapis.com/v1/projects/x/locations/global/domains	trustHandshakeSecret: a field to write, a name, or settings that may show a key nobody put in a store
+managedidentities	refuse	POST	managedidentities.googleapis.com/v1/projects/x/locations/global/domains/x:resetAdminPassword	password
+meet	open	POST	meet.googleapis.com/v2/spaces	pin: ordinary data: opens no account
+merchantapi	open	PATCH	merchantapi.googleapis.com/datasources/v1/accounts/x/dataSources/x	password: a field to write, a name, or settings that may show a key nobody put in a store
+ml	open	GET	ml.googleapis.com/v1/projects/x/models/x	env: settings of what is deployed: every deploy reads them first, and secrets belong in Secret Manager
+monitoring	open	GET	monitoring.googleapis.com/v3/projects/x/uptimeCheckConfigs	password: a field to write; it is not in replies, or only in those of old clusters
+mybusinessverifications	open	POST	mybusinessverifications.googleapis.com/v1/verificationTokens:generate	instantVerificationToken: goes on a public page to prove who owns it
+netapp	open	GET	netapp.googleapis.com/v1/projects/x/locations/x/volumes	passphrase: ordinary data: opens no account
+netapp	refuse	GET	netapp.googleapis.com/v1/projects/x/locations/x/activeDirectories	password
+netapp	refuse	GET	netapp.googleapis.com/v1/projects/x/locations/x/activeDirectories/x	password
+networkconnectivity	open	GET	networkconnectivity.googleapis.com/v1/projects/x/locations/x/serviceConnectionMaps	token: ordinary data: opens no account
+networkconnectivity	refuse	GET	networkconnectivity.googleapis.com/v1/projects/x/locations/x/serviceConnectionTokens	token
+networkconnectivity	refuse	GET	networkconnectivity.googleapis.com/v1/projects/x/locations/x/serviceConnectionTokens/x	token
+networkconnectivity	refuse	POST	networkconnectivity.googleapis.com/v1/projects/x/locations/x/serviceConnectionTokens	
+networkmanagement	refuse	GET	networkmanagement.googleapis.com/v1/projects/x/locations/x/networkMonitoringProviders/x/monitoringPoints/x:downloadRecreateInstallScript	
+networkmanagement	refuse	GET	networkmanagement.googleapis.com/v1/projects/x/locations/x/networkMonitoringProviders/x/monitoringPoints:downloadInstallScript	
+networkmanagement	refuse	GET	networkmanagement.googleapis.com/v1/projects/x/locations/x/networkMonitoringProviders/x/monitoringPoints:downloadServerConnectConfig	
+networkmanagement	refuse	GET	networkmanagement.googleapis.com/v1/projects/x/locations/x/networkMonitoringProviders/x:generateMonitoringPointConfig	
+networkmanagement	refuse	GET	networkmanagement.googleapis.com/v1/projects/x/locations/x/networkMonitoringProviders/x:generateProviderAccessToken	providerAccessToken
+notebooks	open	GET	notebooks.googleapis.com/v1/projects/x/locations/x/schedules	env: settings of what is deployed: every deploy reads them first, and secrets belong in Secret Manager
+notebooks	refuse	POST	notebooks.googleapis.com/v2/projects/x/locations/x/instances/x:generateAccessToken	access_token
+ondemandscanning	open	GET	ondemandscanning.googleapis.com/v1/projects/x/locations/x/scans/x/vulnerabilities	compactJwt: what a scan found in an image
+oracledatabase	open	GET	oracledatabase.googleapis.com/v1/projects/x/locations/x/databaseConnections/x	connectionString: a field to write, a name, or settings that may show a key nobody put in a store
+oracledatabase	refuse	GET	oracledatabase.googleapis.com/v1/projects/x/locations/x/goldengateConnections	accountKeySecret,clientSecret,connectionString
+oracledatabase	refuse	GET	oracledatabase.googleapis.com/v1/projects/x/locations/x/goldengateConnections/x	accountKeySecret,clientSecret,connectionString
+oracledatabase	refuse	POST	oracledatabase.googleapis.com/v1/projects/x/locations/x/autonomousDatabases/x:generateWallet	
+oslogin	open	GET	oslogin.googleapis.com/v1alpha/users/x/loginProfile	privateKey: ordinary data: opens no account
+oslogin	refuse	PATCH	oslogin.googleapis.com/v1/users/x/sshPublicKeys/x	
+oslogin	refuse	POST	oslogin.googleapis.com/v1/projects/x/locations/x:signSshPublicKey	
+oslogin	refuse	POST	oslogin.googleapis.com/v1/users/x/sshPublicKeys	
+oslogin	refuse	POST	oslogin.googleapis.com/v1/users/x:importSshPublicKey	
+oslogin	refuse	POST	oslogin.googleapis.com/v1alpha/users/x/projects/x/locations/x:signSshPublicKey	
+oslogin	refuse	POST	oslogin.googleapis.com/v1alpha/users/x/projects/x/zones/x:signSshPublicKey	
+parametermanager	refuse	GET	parametermanager.googleapis.com/v1/projects/x/locations/x/parameters/x/versions/x:render	
+parametermanager	refuse	GET	parametermanager.googleapis.com/v1/projects/x/locations/x/templates/x/versions/x:render	
+paymentsresellersubscription	refuse	POST	paymentsresellersubscription.googleapis.com/v1/partners/x/userSessions:generate	token
+privateca	refuse	POST	privateca.googleapis.com/v1/projects/x/locations/x/caPools/x/certificates	
+prod_tt_sasportal	refuse	POST	prod-tt-sasportal.googleapis.com/v1alpha1/customers/x/devices/x:signDevice	
+prod_tt_sasportal	refuse	POST	prod-tt-sasportal.googleapis.com/v1alpha1/deployments/x/devices/x:signDevice	
+prod_tt_sasportal	refuse	POST	prod-tt-sasportal.googleapis.com/v1alpha1/installer:generateSecret	secret
+prod_tt_sasportal	refuse	POST	prod-tt-sasportal.googleapis.com/v1alpha1/nodes/x/devices/x:signDevice	
+recaptchaenterprise	open	POST	recaptchaenterprise.googleapis.com/v1/projects/x/assessments	token: ordinary data: opens no account
+recaptchaenterprise	refuse	GET	recaptchaenterprise.googleapis.com/v1/projects/x/keys/x:retrieveLegacySecretKey	legacySecretKey
+recommendationengine	refuse	GET	recommendationengine.googleapis.com/v1beta1/projects/x/locations/x/catalogs/x/eventStores/x/predictionApiKeyRegistrations	apiKey
+recommendationengine	refuse	POST	recommendationengine.googleapis.com/v1beta1/projects/x/locations/x/catalogs/x/eventStores/x/predictionApiKeyRegistrations	apiKey
+redis	refuse	GET	redis.googleapis.com/v1/projects/x/locations/x/clusters/x/tokenAuthUsers/x/authTokens	token
+redis	refuse	GET	redis.googleapis.com/v1/projects/x/locations/x/clusters/x/tokenAuthUsers/x/authTokens/x	token
+redis	refuse	GET	redis.googleapis.com/v1/projects/x/locations/x/instances/x/authString	authString
+redis	refuse	POST	redis.googleapis.com/v1/projects/x/locations/x/clusters/x/tokenAuthUsers/x:addAuthToken	
+run	open	GET	run.googleapis.com/apis/run.googleapis.com/v1/namespaces/x/tasks	env: settings of what is deployed: every deploy reads them first, and secrets belong in Secret Manager
+sasportal	refuse	POST	sasportal.googleapis.com/v1alpha1/customers/x/devices/x:signDevice	
+sasportal	refuse	POST	sasportal.googleapis.com/v1alpha1/deployments/x/devices/x:signDevice	
+sasportal	refuse	POST	sasportal.googleapis.com/v1alpha1/installer:generateSecret	secret
+sasportal	refuse	POST	sasportal.googleapis.com/v1alpha1/nodes/x/devices/x:signDevice	
+searchads360	open	POST	searchads360.googleapis.com/v23/customers/x/assetSets:mutate	httpAuthorizationToken: a field to write, a name, or settings that may show a key nobody put in a store
+secretmanager	refuse	GET	secretmanager.googleapis.com/v1/projects/x/locations	
+secretmanager	refuse	GET	secretmanager.googleapis.com/v1/projects/x/locations/x	
+secretmanager	refuse	GET	secretmanager.googleapis.com/v1/projects/x/locations/x/backups	
+secretmanager	refuse	GET	secretmanager.googleapis.com/v1/projects/x/locations/x/backups/x	
+secretmanager	refuse	GET	secretmanager.googleapis.com/v1/projects/x/locations/x/operations	
+secretmanager	refuse	GET	secretmanager.googleapis.com/v1/projects/x/locations/x/operations/x	
+secretmanager	refuse	GET	secretmanager.googleapis.com/v1/projects/x/locations/x/secrets	
+secretmanager	refuse	GET	secretmanager.googleapis.com/v1/projects/x/locations/x/secrets/x	
+secretmanager	refuse	GET	secretmanager.googleapis.com/v1/projects/x/locations/x/secrets/x/versions	
+secretmanager	refuse	GET	secretmanager.googleapis.com/v1/projects/x/locations/x/secrets/x/versions/x	
+secretmanager	refuse	GET	secretmanager.googleapis.com/v1/projects/x/locations/x/secrets/x/versions/x:access	
+secretmanager	refuse	GET	secretmanager.googleapis.com/v1/projects/x/locations/x/secrets/x:getIamPolicy	
+secretmanager	refuse	GET	secretmanager.googleapis.com/v1/projects/x/secrets	
+secretmanager	refuse	GET	secretmanager.googleapis.com/v1/projects/x/secrets/x	
+secretmanager	refuse	GET	secretmanager.googleapis.com/v1/projects/x/secrets/x/versions	
+secretmanager	refuse	GET	secretmanager.googleapis.com/v1/projects/x/secrets/x/versions/x	
+secretmanager	refuse	GET	secretmanager.googleapis.com/v1/projects/x/secrets/x/versions/x:access	
+secretmanager	refuse	GET	secretmanager.googleapis.com/v1/projects/x/secrets/x:getIamPolicy	
+secretmanager	refuse	PATCH	secretmanager.googleapis.com/v1/projects/x/locations/x/backups/x	
+secretmanager	refuse	PATCH	secretmanager.googleapis.com/v1/projects/x/locations/x/secrets/x	
+secretmanager	refuse	PATCH	secretmanager.googleapis.com/v1/projects/x/secrets/x	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/locations/x/backups	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/locations/x/backups/x:restore	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/locations/x/operations/x:cancel	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/locations/x/secrets	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/locations/x/secrets/x/versions/x:destroy	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/locations/x/secrets/x/versions/x:disable	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/locations/x/secrets/x/versions/x:enable	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/locations/x/secrets/x:addVersion	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/locations/x/secrets/x:enableManagedRotation	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/locations/x/secrets/x:rotateSecret	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/locations/x/secrets/x:setIamPolicy	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/locations/x/secrets/x:testIamPermissions	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/secrets	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/secrets/x/versions/x:destroy	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/secrets/x/versions/x:disable	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/secrets/x/versions/x:enable	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/secrets/x:addVersion	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/secrets/x:enableManagedRotation	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/secrets/x:rotateSecret	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/secrets/x:setIamPolicy	
+secretmanager	refuse	POST	secretmanager.googleapis.com/v1/projects/x/secrets/x:testIamPermissions	
+securitycenter	open	GET	securitycenter.googleapis.com/v1/organizations/x/sources/x/findings	envVariables: what a scan found in an image
+servicemanagement	open	GET	servicemanagement.googleapis.com/v1/services/x/config	cookie: ordinary data: opens no account
+serviceusage	open	GET	serviceusage.googleapis.com/v1/x/x/services/x	cookie: ordinary data: opens no account
+siteVerification	open	POST	www.googleapis.com/siteVerification/v1/token	token: goes on a public page to prove who owns it
+spanner	open	GET	spanner.googleapis.com/v1/projects/x/instances/x/databases/x/scans	endKeyStrings: ordinary data: opens no account
+sqladmin	open	POST	sqladmin.googleapis.com/v1/projects/x/instances/x/resetReplicaSize	privateKeyPassword: a field to write; it is not in replies, or only in those of old clusters
+sqladmin	refuse	POST	sqladmin.googleapis.com/sql/v1beta4/projects/x/instances/x/createEphemeral	
+sqladmin	refuse	POST	sqladmin.googleapis.com/sql/v1beta4/projects/x/instances/x/sslCerts	certPrivateKey,privateKeyPassword,pvkPassword
+sqladmin	refuse	POST	sqladmin.googleapis.com/sql/v1beta4/projects/x/instances/x:generateEphemeralCert	
+sqladmin	refuse	POST	sqladmin.googleapis.com/v1/projects/x/instances/x/createEphemeral	
+sqladmin	refuse	POST	sqladmin.googleapis.com/v1/projects/x/instances/x/sslCerts	certPrivateKey,privateKeyPassword,pvkPassword
+sqladmin	refuse	POST	sqladmin.googleapis.com/v1/projects/x/instances/x:generateEphemeralCert	
+storage	refuse	POST	storage.googleapis.com/storage/v1/projects/x/hmacKeys	secret
+storagetransfer	open	POST	storagetransfer.googleapis.com/v1/transferJobs	sasToken: a field to write; it is not in replies, or only in those of old clusters
+streetviewpublish	open	POST	streetviewpublish.googleapis.com/v1/photoSequence:startUpload	uploadUrl: the address of one file, for a short time
+sts	refuse	POST	sts.googleapis.com/v1/token	access_token
+tagmanager	open	GET	tagmanager.googleapis.com/tagmanager/v1/accounts/x/containers/x/environments	authorizationCode: ordinary data: opens no account
+threatintelligence	refuse	GET	threatintelligence.googleapis.com/v1beta/projects/x/alerts/x:getPassword	password
+vmwareengine	refuse	GET	vmwareengine.googleapis.com/v1/projects/x/locations/x/privateClouds/x:showNsxCredentials	password
+vmwareengine	refuse	GET	vmwareengine.googleapis.com/v1/projects/x/locations/x/privateClouds/x:showVcenterCredentials	password
+vmwareengine	refuse	POST	vmwareengine.googleapis.com/v1/projects/x/locations/x/privateClouds/x:resetNsxCredentials	
+vmwareengine	refuse	POST	vmwareengine.googleapis.com/v1/projects/x/locations/x/privateClouds/x:resetVcenterCredentials	
+walletobjects	open	PATCH	walletobjects.googleapis.com/walletobjects/v1/transitObject/x	deviceToken: ordinary data: opens no account
+webcontentpublisher	refuse	POST	webcontentpublisher.googleapis.com/v1/users/x:generatePlatformSiteTokens	token
+workflows	open	GET	workflows.googleapis.com/v1/projects/x/locations/x/workflows/x:listRevisions	userEnvVars: settings of what is deployed: every deploy reads them first, and secrets belong in Secret Manager
+workloadmanager	open	GET	workloadmanager.googleapis.com/v1/projects/x/locations/x/deployments	pacemakerClusterSecret: a field to write, a name, or settings that may show a key nobody put in a store
+workstations	open	GET	workstations.googleapis.com/v1/projects/x/locations/x/workstationClusters/x/workstationConfigs:listUsable	env: settings of what is deployed: every deploy reads them first, and secrets belong in Secret Manager
+workstations	refuse	POST	workstations.googleapis.com/v1/projects/x/locations/x/workstationClusters/x/workstationConfigs/x/workstations/x:generateAccessToken	accessToken
+youtube	refuse	GET	youtube.googleapis.com/youtube/v3/liveStreams	
+youtube	refuse	POST	youtube.googleapis.com/youtube/v3/liveStreams	
+youtube	refuse	PUT	youtube.googleapis.com/youtube/v3/liveStreams	
+youtubereporting	open	GET	youtubereporting.googleapis.com/v1/jobs/x/reports	downloadUrl: ordinary data: opens no account

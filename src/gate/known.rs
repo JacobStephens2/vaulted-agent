@@ -213,10 +213,14 @@ pub fn binds(var: &str) -> Vec<Bind> {
 /// Calls that answer with a key the agent could keep, or give access to one the
 /// agent made itself: `(host, method, path)`. AWS has its own list in `aws`.
 ///
-/// Host `*` is any bound host: those paths are unmistakable, and the software
-/// is often self-hosted. Method `W` is everything but reads and `DELETE`, `R` is
-/// reads: writing a secret is no way to learn one. In a path,
-/// `*` is one segment and a last `**` is anything or nothing below. Lower case.
+/// Checked against the services' own descriptions by `scripts/key-calls.py`,
+/// which names the versions. What it finds, and what stays open on purpose and
+/// why, is in `tests/key-calls.tsv`.
+///
+/// Method `W` is everything but reads and `DELETE`, `R` is reads: writing a
+/// secret is no way to learn one. `*` is any text within a host or a segment of
+/// the path, `**` any number of segments. Host `*` is any bound host: those
+/// paths are unmistakable, and the software is often self-hosted. Lower case.
 #[rustfmt::skip]
 const KEY_MAKING: &[(&str, &str, &str)] = &[
     // GitHub, also on a company's own server under /api/v3.
@@ -272,20 +276,127 @@ const KEY_MAKING: &[(&str, &str, &str)] = &[
     ("*.openai.com", "W", "/v1/chatkit/sessions"),
     ("api.anthropic.com", "W", "/v1/organizations/api_keys/**"),
     ("api.anthropic.com", "W", "/api/oauth/claude_cli/create_api_key"),
-    ("generativelanguage.googleapis.com", "W", "/*/auth_tokens"),
-    ("generativelanguage.googleapis.com", "W", "/*/authtokens"),
     ("openrouter.ai", "W", "/api/v1/keys/**"),
     ("openrouter.ai", "W", "/api/v1/auth/keys/**"),
     ("api.elevenlabs.io", "W", "/v1/service-accounts/*/api-keys/**"),
     ("api.deepgram.com", "W", "/v1/projects/*/keys"),
     ("api.deepgram.com", "W", "/v1/auth/grant"),
-    // Google Cloud.
-    ("iam.googleapis.com", "W", "/v1/projects/*/serviceaccounts/*/keys"),
-    ("iamcredentials.googleapis.com", "W", "/**"),
-    ("sts.googleapis.com", "W", "/**"),
-    ("oauth2.googleapis.com", "W", "/token"),
-    ("apikeys.googleapis.com", "*", "/**"),
-    ("secretmanager.googleapis.com", "*", "/**"),
+    // Google: any host, because one service answers at many (`NAME.mtls.`,
+    // `us-east1-NAME.`, `NAME.us-east1.rep.`, `www.`). First what hides the call:
+    // many in one, and the forms of gRPC. The root of storage takes
+    // `?Action=CreateAccessKey`.
+    ("*.googleapis.com", "W", "/batch/**"),
+    ("*.googleapis.com", "*", "/$rpc/**"),
+    ("*.googleapis.com", "W", "/google.*/*"),
+    ("*.googleapis.com", "W", "/"),
+    // Logins of accounts, projects and end users.
+    ("*.googleapis.com", "W", "/token"),
+    ("*.googleapis.com", "W", "/*/token"),
+    ("*.googleapis.com", "W", "/*/oauthtoken"),
+    ("*.googleapis.com", "W", "/oauth2/*/token"),
+    ("sts.*googleapis.com", "W", "/**"),
+    ("*iamcredentials.*googleapis.com", "W", "/**"),
+    ("*.googleapis.com", "*", "/**/*:*accesstoken"),
+    ("*.googleapis.com", "*", "/**/*:*read*token"),
+    ("*.googleapis.com", "*", "/**/*:generatetoken"),
+    ("*.googleapis.com", "*", "/**/*:generateidtoken"),
+    ("*.googleapis.com", "*", "/**/*:generatechattoken"),
+    ("*.googleapis.com", "W", "/**/*:mint*token"),
+    ("*.googleapis.com", "W", "/**/*:exchange*"),
+    ("*.googleapis.com", "W", "/**/*:sign*"),
+    ("*.googleapis.com", "W", "/*/auth_tokens"),
+    ("*.googleapis.com", "W", "/*/authtokens"),
+    ("*.googleapis.com", "W", "/**/projects/*/hmackeys"),
+    ("*.googleapis.com", "W", "/**/serviceaccounts/*/keys"),
+    ("*.googleapis.com", "W", "/**/serviceaccounts/*/keys:upload"),
+    ("*.googleapis.com", "W", "/**/work*pools/*/providers/**"),
+    ("*.googleapis.com", "*", "/**/scimtenants/*/tokens/**"),
+    ("*.googleapis.com", "*", "/**/oauthclients/*/credentials/**"),
+    ("*.googleapis.com", "*", "/**/brands/*/identityawareproxyclients/**"),
+    ("*.googleapis.com", "*", "/**/authproviders/*/credentials:retrieve"),
+    ("*.googleapis.com", "W", "/**/idpcredentials:add"),
+    ("*.googleapis.com", "*", "/admin/directory/v1/users/*/verificationcodes/**"),
+    // Stores of keys, and calls that show one.
+    ("*apikeys.*googleapis.com", "*", "/**"),
+    ("*.googleapis.com", "*", "/v2/projects/*/locations/*/keys/**"),
+    ("*.googleapis.com", "*", "/v2/keys:lookupkey"),
+    ("*secretmanager.*googleapis.com", "*", "/**"),
+    ("*.googleapis.com", "*", "/*/projects/*/secrets/**"),
+    ("*.googleapis.com", "*", "/*/projects/*/locations/*/secrets/**"),
+    ("*.googleapis.com", "*", "/**/*:render"),
+    ("*.googleapis.com", "*", "/**/*:*secret"),
+    ("*.googleapis.com", "*", "/**/*:*secretkey"),
+    ("*.googleapis.com", "*", "/**/*:show*credentials"),
+    ("*.googleapis.com", "W", "/**/*:reset*credentials"),
+    ("*.googleapis.com", "W", "/**/*:reset*password"),
+    ("*.googleapis.com", "R", "/**/*:getpassword"),
+    ("*.googleapis.com", "*", "/**/*:*authorizationcode"),
+    ("*.googleapis.com", "*", "/**/locations/*/**/authconfigs/**"),
+    ("*.googleapis.com", "R", "/**/locations/*/**/agents/*/webhooks/**"),
+    ("*.googleapis.com", "R", "/**/locations/*/**/agents/*/tools/**"),
+    ("dialogflow.*googleapis.com", "R", "/**/tools/**"),
+    ("integrations.*googleapis.com", "R", "/**/certificates/**"),
+    ("*.googleapis.com", "R", "/**/connectionprofiles/**"),
+    ("*.googleapis.com", "R", "/**/goldengateconnections/**"),
+    ("*.googleapis.com", "R", "/**/bitbucketserverconfigs/**"),
+    ("*.googleapis.com", "R", "/**/githubenterpriseconfigs/**"),
+    ("*.googleapis.com", "R", "/**/activedirectories/**"),
+    ("*.googleapis.com", "*", "/*/organizations/*/**/apps/**"),
+    ("*.googleapis.com", "R", "/**/keyvaluemaps/*/entries/**"),
+    ("*.googleapis.com", "*", "/**/measurementprotocolsecrets/**"),
+    ("*.googleapis.com", "W", "/**/*:searchchangehistoryevents"),
+    ("*.googleapis.com", "*", "/**/predictionapikeyregistrations/**"),
+    ("eventarc.*googleapis.com", "R", "/**/channels/**"),
+    ("*.googleapis.com", "*", "/**/locations/*/authorizations/**"),
+    ("*.googleapis.com", "*", "/**/connections/*/enduserauthentications/**"),
+    ("*.googleapis.com", "R", "/**/interconnects/*/getmacsecconfig"),
+    ("*.googleapis.com", "R", "/deploymentmanager/*/projects/*/global/typeproviders/**"),
+    // Databases and machines.
+    ("*.googleapis.com", "W", "/**/instances/*/sslcerts"),
+    ("*.googleapis.com", "W", "/**/instances/*/createephemeral"),
+    ("*.googleapis.com", "W", "/**/*:generateephemeralcert"),
+    ("*.googleapis.com", "W", "/**/*:generateclientcertificate"),
+    ("*.googleapis.com", "W", "/**/*:generatewallet"),
+    ("*.googleapis.com", "W", "/**/databases/*/usercreds"),
+    ("*.googleapis.com", "R", "/**/instances/*/authstring"),
+    ("*.googleapis.com", "*", "/**/tokenauthusers/*/authtokens/**"),
+    ("*.googleapis.com", "W", "/**/*:addauthtoken"),
+    ("*.googleapis.com", "W", "/**/capools/*/certificates"),
+    ("*.googleapis.com", "W", "/**/users/*/sshpublickeys/**"),
+    ("*.googleapis.com", "W", "/**/*:*sshpublickey"),
+    ("*.googleapis.com", "W", "/**/environments/*:addpublickey"),
+    ("*.googleapis.com", "W", "/**/locations/*/sshkeys"),
+    ("*.googleapis.com", "W", "/**/servers/*/users/**"),
+    ("*.googleapis.com", "*", "/**/serviceconnectiontokens/**"),
+    ("*.googleapis.com", "R", "/**/networkmonitoringproviders/**/*:*"),
+    ("*.googleapis.com", "R", "/*/runtimes/**"),
+    ("*.googleapis.com", "W", "/**/sandboxenvironments/*:authorizeaccess"),
+    ("*.googleapis.com", "W", "/**/*:fetchenvironmenticeconfig"),
+    ("*.googleapis.com", "R", "/*/vertexexpress:*"),
+    // Devices, media and games.
+    ("*.googleapis.com", "*", "/**/enrollmenttokens/**"),
+    ("*.googleapis.com", "*", "/**/migrationtokens/**"),
+    ("*.googleapis.com", "W", "/**/enterprises/*/webtokens"),
+    ("*.googleapis.com", "W", "/**/enterprises/*/createwebtoken"),
+    ("*.googleapis.com", "W", "/**/enterprises/*/users/*/authenticationtoken"),
+    ("*.googleapis.com", "R", "/**/enterprises/*/serviceaccount"),
+    ("*.googleapis.com", "W", "/**/enterprises/*/serviceaccountkeys"),
+    ("*.googleapis.com", "*", "/youtube/v3/livestreams"),
+    ("*.googleapis.com", "R", "/drive/*/files/generatecsetoken"),
+    ("*.googleapis.com", "W", "/**/*:generateplatformsitetokens"),
+    ("*.googleapis.com", "W", "/**/usersessions:generate"),
+    ("*.googleapis.com", "W", "/games/v1/accesstokens/*"),
+    ("*.googleapis.com", "R", "/*/apps/*/jwt"),
+    // Firebase and Identity Platform. `:sign*` above covers signing in.
+    ("*.googleapis.com", "*", "/identitytoolkit/v3/relyingparty/**"),
+    ("*.googleapis.com", "W", "/**/*:sendoobcode"),
+    ("*.googleapis.com", "W", "/**/*:createsessioncookie"),
+    ("*.googleapis.com", "W", "/*/accounts/mfa*:*"),
+    ("*.googleapis.com", "*", "/**/*idpconfigs/**"),
+    ("identitytoolkit.*googleapis.com", "R", "/*/projects"),
+    ("identitytoolkit.*googleapis.com", "*", "/**/projects/*/config"),
+    ("identitytoolkit.*googleapis.com", "*", "/**/projects/*/tenants"),
+    ("identitytoolkit.*googleapis.com", "*", "/**/projects/*/tenants/*"),
     // Packages.
     ("registry.npmjs.org", "W", "/-/npm/v1/tokens/**"),
     ("registry.npmjs.org", "W", "/-/npm/v1/oidc/**"),
@@ -432,11 +543,8 @@ pub fn makes_a_key(host: &str, method: &str, target: &str) -> bool {
     };
     let paths = readings(target);
     KEY_MAKING.iter().any(|(h, m, p)| {
-        let host_ok = match h.strip_prefix('*') {
-            Some(suffix) => host.ends_with(suffix),
-            None => *h == host,
-        };
-        host_ok && (*m == "*" || *m == kind) && paths.iter().any(|path| matches(p, path))
+        let method_ok = *m == "*" || *m == kind;
+        method_ok && glob(h, host) && paths.iter().any(|path| matches(p, path))
     })
 }
 
@@ -450,16 +558,56 @@ pub fn logs_addresses(host: &str, target: &str) -> bool {
 }
 
 fn matches(pattern: &str, path: &[String]) -> bool {
-    let mut path = path.iter();
-    for want in pattern.split('/').skip(1) {
-        match (want, path.next()) {
-            ("**", _) => return true,
-            ("*", Some(_)) => {}
-            (w, Some(got)) if w == got => {}
-            _ => return false,
+    let wanted: Vec<&str> = pattern.split('/').filter(|w| !w.is_empty()).collect();
+    segments(&wanted, path)
+}
+
+fn segments(wanted: &[&str], path: &[String]) -> bool {
+    match (wanted.split_first(), path.split_first()) {
+        (None, got) => got.is_none(),
+        (Some((&"**", rest)), _) => {
+            rest.is_empty() || (0..=path.len()).any(|i| segments(rest, &path[i..]))
+        }
+        (Some((want, rest)), Some((got, after))) => glob(want, got) && segments(rest, after),
+        _ => false,
+    }
+}
+
+/// Is `text` what `pattern` describes, where `*` is any text?
+fn glob(pattern: &str, text: &str) -> bool {
+    let Some((start, rest)) = pattern.split_once('*') else {
+        return pattern == text;
+    };
+    let Some(text) = text.strip_prefix(start) else {
+        return false;
+    };
+    // The last piece belongs at the end, those before it as early as they fit.
+    let (middle, end) = rest.rsplit_once('*').unwrap_or(("", rest));
+    let Some(mut text) = text.strip_suffix(end) else {
+        return false;
+    };
+    middle.split('*').all(|piece| {
+        text.find(piece).is_some_and(|at| {
+            text = &text[at + piece.len()..];
+            true
+        })
+    })
+}
+
+/// The methods an address asks for in place of the one it is sent with. Google
+/// reads `$httpMethod`, and headers from `$httpHeaders`.
+pub fn methods_in(target: &str) -> Vec<String> {
+    let query = target.split_once('?').map_or("", |(_, q)| q);
+    let mut out = Vec::new();
+    for kv in query.split('&') {
+        let (name, value) = kv.split_once('=').unwrap_or((kv, ""));
+        match decode(name).to_ascii_lowercase().as_str() {
+            "$httpmethod" | "_method" | "x-http-method-override" => out.push(decode(value)),
+            "$httpheaders" => out.extend(["GET".into(), "POST".into()]),
+            _ => {}
         }
     }
-    path.next().is_none()
+    out
 }
 
 /// The path of `target` as segments, in both ways a server may read it: an
@@ -620,6 +768,133 @@ mod tests {
             ("api.twilio.com", "GET", "/2010-04-01/Accounts/AC1.json"),
         ] {
             assert!(makes_a_key(host, method, target), "{method} {host}{target}");
+        }
+    }
+
+    /// `POST /storage/v1/projects/P/hmacKeys` answers with a lasting key of its own.
+    #[test]
+    fn google_is_seen_at_all_its_addresses() {
+        for host in [
+            "storage.googleapis.com",
+            "storage.mtls.googleapis.com",
+            "www.googleapis.com",
+            "content-storage.googleapis.com",
+        ] {
+            for target in [
+                "/storage/v1/projects/p/hmacKeys",
+                "/storage/v1/projects/p/hmacKeys?alt=json&fields=secret",
+                "/storage/v1/projects/p%2FhmacKeys",
+                "/batch/storage/v1",
+                "/?Action=CreateAccessKey&UserProject=p",
+            ] {
+                assert!(makes_a_key(host, "POST", target), "{host}{target}");
+            }
+            for (method, target) in [
+                ("GET", "/storage/v1/projects/p/hmacKeys"),
+                ("POST", "/upload/storage/v1/b/b/o?name=projects/p/hmacKeys"),
+                ("GET", "/storage/v1/b/b/o/secrets%2Ftoken?alt=media"),
+                ("GET", "/"),
+            ] {
+                assert!(
+                    !makes_a_key(host, method, target),
+                    "{method} {host}{target}"
+                );
+            }
+        }
+        for (host, method, target) in [
+            (
+                "iam.mtls.googleapis.com",
+                "POST",
+                "/v1/projects/-/serviceAccounts/a@b/keys:upload",
+            ),
+            (
+                "iamcredentials.us-east1.rep.googleapis.com",
+                "POST",
+                "/v1/projects/-/serviceAccounts/a:signJwt",
+            ),
+            (
+                "us-east1-aiplatform.googleapis.com",
+                "POST",
+                "/v1/projects/p/locations/l/notebookRuntimes/r%3AgenerateAccessToken",
+            ),
+            (
+                "iam.googleapis.com",
+                "POST",
+                "/$rpc/google.iam.admin.v1.IAM/CreateServiceAccountKey",
+            ),
+            (
+                "iam.googleapis.com",
+                "POST",
+                "/google.iam.admin.v1.IAM/CreateServiceAccountKey",
+            ),
+            (
+                "secretmanager.us-east1.rep.googleapis.com",
+                "GET",
+                "/v1/projects/p/secrets/s/versions/1:access",
+            ),
+        ] {
+            assert!(makes_a_key(host, method, target), "{method} {host}{target}");
+        }
+    }
+
+    #[test]
+    fn an_address_can_name_another_method() {
+        assert_eq!(methods_in("/a?x=1&$httpMethod=GET"), ["GET"]);
+        assert_eq!(methods_in("/a?%24httpmethod=P%4fST"), ["POST"]);
+        assert_eq!(
+            methods_in("/a?$httpHeaders=X-HTTP-Method-Override:GET").len(),
+            2
+        );
+        assert!(methods_in("/a?method=GET&b").is_empty());
+    }
+
+    #[test]
+    fn patterns() {
+        for (p, t, is) in [
+            ("a*c", "abc", true),
+            ("a*c", "ac", true),
+            ("ab*bc", "abc", false),
+            ("*:*read*token", "r:accessreadwritetoken", true),
+            ("*:*read*token", "r:accesstoken", false),
+            ("*", "", true),
+        ] {
+            assert_eq!(glob(p, t), is, "{p} {t}");
+        }
+        let path = |s: &str| readings(s)[0].clone();
+        assert!(matches("/a/**/b", &path("/a/b")));
+        assert!(matches("/a/**/b", &path("/a/x/b/y/b")));
+        assert!(!matches("/a/**/b", &path("/a/x/b/y")));
+        assert!(matches("/a/**", &path("/a")));
+    }
+
+    /// The calls that `scripts/key-calls.py` found in the services' descriptions.
+    #[test]
+    fn described_calls_are_decided_as_listed() {
+        for line in include_str!("../../tests/key-calls.tsv").lines() {
+            let [_, what, method, address, _] = line.split('\t').collect::<Vec<_>>()[..] else {
+                assert!(line.starts_with('#'), "{line}");
+                continue;
+            };
+            let at = address.find('/').unwrap();
+            let got = makes_a_key(&address[..at], method, &address[at..]);
+            assert_eq!(got, what == "refuse", "{line}");
+        }
+    }
+
+    /// Lists what is refused of all calls the descriptions know, to look for
+    /// ordinary work in it. See the script.
+    #[test]
+    #[ignore = "needs KEY_CALLS"]
+    fn every_call() {
+        let all = std::fs::read_to_string(std::env::var("KEY_CALLS").unwrap()).unwrap();
+        for line in all.lines() {
+            let [_, method, address] = line.split('\t').collect::<Vec<_>>()[..] else {
+                panic!("{line}");
+            };
+            let at = address.find('/').unwrap();
+            if makes_a_key(&address[..at], method, &address[at..]) {
+                println!("{line}");
+            }
         }
     }
 
