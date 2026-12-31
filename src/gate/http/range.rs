@@ -106,6 +106,20 @@ impl Cut {
     }
 }
 
+/// Whether a reply is in pieces that [`narrow`] cannot check: several parts in
+/// one body, or a part although none was asked for. Counting anything but bytes
+/// is fine; PostgREST numbers rows like this.
+pub fn cuts_a_key(status: u16, asked: Option<Part>, h: &Headers) -> bool {
+    let starts = |name: &str, with: &[u8]| {
+        head::all(h, name).any(|v| {
+            let v = v.trim_ascii_start();
+            v.len() >= with.len() && v[..with.len()].eq_ignore_ascii_case(with)
+        })
+    };
+    starts("content-type", b"multipart/byteranges")
+        || (status == 206 && asked.is_none() && starts("content-range", b"bytes"))
+}
+
 /// Work out the cut for a `206` and correct its headers. `false` means that
 /// nothing the agent asked for exists: the reply has to become a `416`.
 pub fn narrow(part: Part, h: &mut Headers) -> Result<(Cut, bool), &'static str> {

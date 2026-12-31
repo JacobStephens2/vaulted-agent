@@ -133,6 +133,10 @@ pub fn read(raw: &[u8], asked: &Expected, close: bool) -> Result<Reply, &'static
     // Would send the agent past the gate, over HTTP/3.
     head::remove(&mut h, &["alt-svc"]);
 
+    if !asked.exact && range::cuts_a_key(status, asked.part, &h) {
+        return Err("it sent pieces of a file that were not asked for, \
+             and a key in pieces cannot be recognised");
+    }
     let mut cut = None;
     if let (206, Some(part)) = (status, asked.part) {
         let (c, exists) = range::narrow(part, &mut h)?;

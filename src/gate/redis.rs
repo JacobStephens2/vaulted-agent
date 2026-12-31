@@ -30,7 +30,6 @@
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
 
 use super::plan::Local;
 use super::relay::{self, Filter, Link, Masker};
@@ -53,20 +52,24 @@ struct Port {
 
 /// Serve one binding on its loopback port until the process ends.
 pub fn serve(ctx: Shared, listener: TcpListener, local: Local) {
+    relay::accept(listener, ctx.agent_uid, handler(ctx, local));
+}
+
+fn handler(ctx: Shared, local: Local) -> impl Fn(TcpStream) + Send + Sync + 'static {
     let may_make_keys = ctx
         .net
         .conf()
         .allow_key_making
         .contains(&local.bind.dest.host);
-    let port = Arc::new(Port {
+    let port = Port {
         patterns: ctx.ring.scrubber_for(&local.bind.dest),
         ctx,
         local,
         may_make_keys,
-    });
-    relay::accept(listener, move |s| {
+    };
+    move |s| {
         let _ = port.session(s);
-    });
+    }
 }
 
 impl Port {
@@ -980,7 +983,7 @@ mod tests {
         let gate = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = gate.local_addr().unwrap();
         let (ctx, local) = session(&url, me() + 1);
-        std::thread::spawn(move || serve(ctx, gate, local));
+        std::thread::spawn(move || relay::accept(gate, me(), handler(ctx, local)));
 
         let mut c = TcpStream::connect(at).unwrap();
         let mut b = [0u8; 256];
@@ -1012,6 +1015,16 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn another_account_gets_no_answer() {
+        let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = TcpStream::connect(gate.local_addr().unwrap()).unwrap();
+        let (ctx, local) = session("redis://127.0.0.1", me() + 1);
+        std::thread::spawn(move || serve(ctx, gate, local));
+        assert_eq!(c.read(&mut [0]).unwrap(), 0);
+    }
+
     /// Some programs are set to use TLS and nothing else.
     #[test]
     fn an_agent_that_insists_on_tls_gets_it() {
@@ -1021,7 +1034,7 @@ mod tests {
         let at = gate.local_addr().unwrap();
         let (ctx, local) = session(&url, me() + 1);
         let net = ctx.clone();
-        std::thread::spawn(move || serve(ctx, gate, local));
+        std::thread::spawn(move || relay::accept(gate, me(), handler(ctx, local)));
         let s = TcpStream::connect(at).unwrap();
         let (mut c, _) = net.net.tls_judged("localhost", s).unwrap();
         let mut b = [0u8; 9];
