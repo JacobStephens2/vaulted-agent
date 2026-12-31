@@ -17,3 +17,32 @@ same((*e).stand_in, (*e).stand_in_len, want, want_len) => matches_at(want, want_
 (*e).stand_in_len, (*e).key, (*e).key_len) }; => (*e).stand_in_len, (*e).var, (*e).var_len) };
 start = end; => start = 0;
 i += m; => i += 1;
+if m > n - i { => if m > n {
+same == m; => same + 1 >= m;
+load8(b, i + w - 8) => load8(b, i + w - 7)
+j <= mask { => true {
+unsafe { at((*t).used, x) } == 0 { => unsafe { at((*t).used, x) } != 1 {
+word_at((*t).heads, x) }; => word_at((*t).heads, x) } / 2;
+&& to - from > best { => && best == 0 {
+k = unsafe { word_at((*t).next, k - 1) }; => k = 0;
+if r > best { => if r < best {
+n - k + 1 >= unsafe { (*t).longest } => n - k + 2 >= unsafe { (*t).longest }
+unsafe { at((*t).stops, c as usize) } != 0 { => true {
+if last { n } else { unsafe { cut(t, b, n) } }; => n;
+let mut left = carry; => let mut left = 0;
+if left == 0 && n - i >= s => if n - i >= s
+delimiter(t, b, i + s - 1) } => true }
+{ k - i } else { s }; => { k - i } else { s + 1 };
+let r = unsafe { hit(t, b, n, i) }; => let r = unsafe { hit(t, b, k, i) };
+if r > left { => if left == 0 {
+if left > 0 { => if left > 1 {
+b'*') }; => 0) };
+left -= 1; => left -= left;
+return (k, left); => return (k, 0);
+put_word(next, k, h) => put_word(next, k, 0)
+put_word(heads, x, k + 1) => put_word(heads, x, k)
+put(used, x, 1) => put(used, x, 0)
+unsafe { clear(stops, p, n) }; => unsafe { clear(stops, p, n - 1) };
+if !unsafe { known(probes, c, w) } { => if c == 0 {
+if n < shortest { => if n > shortest {
+if n > longest { => if longest == 0 {

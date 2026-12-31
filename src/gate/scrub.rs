@@ -15,11 +15,16 @@
 //!   any pattern. Next to it, a guess would need fewer characters.
 //! - How much of a stream is held back depends on the longest pattern and on
 //!   the last delimiter, not on whether the text looks like a key so far.
+//! - Nor does the time it takes: text that has the start of a key right is
+//!   looked up as fast as any other (see [`Table`]).
 //!
 //! What this cannot catch: a service that hands the key back transformed in
 //! some other way (reversed, encrypted). See ADR 0007.
 
+use super::proved::{self, Table};
+use std::collections::hash_map::RandomState;
 use std::collections::HashSet;
+use std::hash::{BuildHasher, Hasher};
 
 /// Characters of a key that each pattern carries.
 pub const BYTES: usize = 16;
@@ -77,9 +82,22 @@ pub fn secret_part(key: &[u8]) -> &[u8] {
 }
 
 /// Everything to mask, for a set of keys.
+///
+/// These are the arrays that the fields of [`Table`] point to.
 #[derive(Clone)]
 pub struct Patterns {
-    table: Table,
+    used: Vec<u8>,
+    heads: Vec<usize>,
+    next: Vec<usize>,
+    starts: Vec<usize>,
+    bytes: Vec<u8>,
+    stops: Vec<u8>,
+    probes: Vec<usize>,
+    probes_len: usize,
+    shortest: usize,
+    longest: usize,
+    a: u64,
+    b: u64,
 }
 
 impl Default for Patterns {
@@ -124,29 +142,94 @@ impl Patterns {
                 }
             }
         }
-        let mut table = Table::new();
-        for p in all {
-            // Line ends always let a stream through, so no pattern has one.
-            if !p.contains(&b'\n') && !p.contains(&b'\r') {
-                table.add(&p);
-            }
+        Self::table(all)
+    }
+
+    fn table(mut all: HashSet<Vec<u8>>) -> Self {
+        // Line ends always let a stream through, so no pattern has one.
+        // `build` needs 3 bytes.
+        all.retain(|p| p.len() >= 3 && !p.contains(&b'\n') && !p.contains(&b'\r'));
+        let m = all.len();
+        let mut starts = vec![0];
+        let mut bytes = Vec::new();
+        for p in &all {
+            bytes.extend_from_slice(p);
+            starts.push(bytes.len());
         }
-        Patterns { table }
+        // So many that few places in a text have the hash of a pattern by chance.
+        let slots = (m * 32).next_power_of_two().max(1 << 15);
+        let mut t = Patterns {
+            used: vec![0; slots],
+            heads: vec![0; slots],
+            next: vec![0; m],
+            starts,
+            bytes,
+            stops: (0..=255u8)
+                .map(|c| (c <= b' ' || b"\"'{}[],".contains(&c)) as u8)
+                .collect(),
+            probes: vec![0; m],
+            probes_len: 0,
+            shortest: 0,
+            longest: 0,
+            a: random(),
+            b: random(),
+        };
+        // SAFETY: each array has the length that `build` asks for.
+        (t.probes_len, t.shortest, t.longest) = unsafe {
+            proved::build(
+                t.used.as_mut_ptr(),
+                t.heads.as_mut_ptr(),
+                t.next.as_mut_ptr(),
+                t.starts.as_ptr(),
+                t.bytes.as_ptr(),
+                t.stops.as_mut_ptr(),
+                t.probes.as_mut_ptr(),
+                m,
+                t.a,
+                t.b,
+                slots - 1,
+            )
+        };
+        t
     }
 
     /// These patterns and one more text to mask as it is written, whole or in
     /// pieces. For what a login step makes out of a key.
-    pub fn with(mut self, text: &[u8]) -> Self {
-        for w in text.windows(B64.min(text.len()).max(1)) {
-            self.table.add(w);
-        }
-        self
+    pub fn with(self, text: &[u8]) -> Self {
+        let old = self.starts.windows(2).map(|w| &self.bytes[w[0]..w[1]]);
+        let new = text.windows(B64.min(text.len()).max(1));
+        Self::table(old.chain(new).map(<[_]>::to_vec).collect())
     }
 
     /// Mask everything in a buffer that is complete (a header block, a frame).
     pub fn mask_all(&self, b: &mut [u8]) {
-        self.table.scan(b, 0, true);
+        self.scan(b, 0, true);
     }
+
+    fn scan(&self, b: &mut [u8], carry: usize, last: bool) -> (usize, usize) {
+        let table = Table {
+            used: self.used.as_ptr(),
+            heads: self.heads.as_ptr(),
+            next: self.next.as_ptr(),
+            starts: self.starts.as_ptr(),
+            bytes: self.bytes.as_ptr(),
+            stops: self.stops.as_ptr(),
+            probes: self.probes.as_ptr(),
+            probes_len: self.probes_len,
+            shortest: self.shortest,
+            longest: self.longest,
+            a: self.a,
+            b: self.b,
+            mask: self.heads.len() - 1,
+        };
+        // SAFETY: the arrays are as `build` left them, and `b` is ours alone.
+        unsafe { proved::scan(&table, b.as_mut_ptr(), b.len(), carry, last) }
+    }
+}
+
+/// Below 2^63, as [`proved::scan`] needs it.
+fn random() -> u64 {
+    RandomState::new().build_hasher().finish() >> 1
 }
 
 /// Masks a stream that arrives in pieces. What follows the last delimiter (a
@@ -180,97 +263,10 @@ impl<'p> Scrubber<'p> {
 
     fn run(&mut self, last: bool) -> Vec<u8> {
         let mut b = std::mem::take(&mut self.held);
-        let (done, carry) = self.patterns.table.scan(&mut b, self.carry, last);
+        let (done, carry) = self.patterns.scan(&mut b, self.carry, last);
         self.held = b.split_off(done);
         self.carry = carry;
         b
-    }
-}
-
-/// The patterns, by a number made from their first three bytes.
-#[derive(Clone)]
-struct Table {
-    /// For each such number, 1 + the index of its newest pattern, or 0.
-    heads: Vec<usize>,
-    /// For each pattern, the same for the next older one with that number.
-    next: Vec<usize>,
-    /// Where each pattern starts in `bytes`, and where the last one ends.
-    starts: Vec<usize>,
-    bytes: Vec<u8>,
-    /// For each byte value, whether it is a delimiter: in no pattern.
-    stops: Vec<bool>,
-    longest: usize,
-}
-
-fn number(b: &[u8]) -> usize {
-    (b[0] as usize * 1024 + b[1] as usize * 32 + b[2] as usize) % (1 << 16)
-}
-
-impl Table {
-    fn new() -> Self {
-        Table {
-            heads: vec![0; 1 << 16],
-            next: Vec::new(),
-            starts: vec![0],
-            bytes: Vec::new(),
-            stops: (0..=255u8)
-                .map(|c| c <= b' ' || b"\"'{}[],".contains(&c))
-                .collect(),
-            longest: 0,
-        }
-    }
-
-    fn add(&mut self, p: &[u8]) {
-        if p.len() < 3 {
-            return;
-        }
-        let head = &mut self.heads[number(p)];
-        self.next.push(*head);
-        *head = self.next.len();
-        self.bytes.extend_from_slice(p);
-        self.starts.push(self.bytes.len());
-        for &c in p {
-            self.stops[c as usize] = false;
-        }
-        self.longest = self.longest.max(p.len());
-    }
-
-    /// Length of the longest pattern that `b` starts with, or 0.
-    fn hit(&self, b: &[u8]) -> usize {
-        if b.len() < 3 {
-            return 0;
-        }
-        let mut best = 0;
-        let mut k = self.heads[number(b)];
-        while k != 0 {
-            let p = &self.bytes[self.starts[k - 1]..self.starts[k]];
-            if p.len() > best && b.starts_with(p) {
-                best = p.len();
-            }
-            k = self.next[k - 1];
-        }
-        best
-    }
-
-    /// Mask `b`, whose first `carry` bytes are inside a match already. Unless
-    /// it is the `last` piece, stop where a match could run past its end.
-    /// Returns how many bytes are done and the carry for what follows.
-    fn scan(&self, b: &mut [u8], mut carry: usize, last: bool) -> (usize, usize) {
-        let mut done = b.len();
-        if !last {
-            while done > 0 && b.len() - done + 1 < self.longest && !self.stops[b[done - 1] as usize]
-            {
-                done -= 1;
-            }
-        }
-        for at in 0..done {
-            carry = carry.max(self.hit(&b[at..]));
-            if carry > 0 {
-                b[at] = b'*';
-                carry -= 1;
-            }
-        }
-        (done, carry)
     }
 }
 
@@ -421,7 +417,89 @@ mod tests {
         }
         let long = "x".repeat(500);
         let held = 500 - Scrubber::new(&p).push(long.as_bytes()).len();
-        assert_eq!(held, p.table.longest - 1);
+        assert_eq!(held, p.longest - 1);
+    }
+
+    /// Compare with the rule itself, on small alphabets that make matches,
+    /// overlaps and near misses common.
+    #[test]
+    fn proved_and_ordinary_code_agree() {
+        let mut seed = 5u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (mut masked, mut cut) = (0, 0);
+        for _ in 0..3_000 {
+            let long = below(3) == 0;
+            let patterns: Vec<Vec<u8>> = (0..below(6))
+                .map(|_| {
+                    let n = 3 + below(if long { 30 } else { 5 });
+                    (0..n).map(|_| b"aaaaaaaaab,"[below(11)]).collect()
+                })
+                .collect();
+            let mut text: Vec<u8> = (0..below(60)).map(|_| b"aaaaaab, "[below(9)]).collect();
+            for p in &patterns {
+                text.splice(below(text.len() + 1).., p.iter().copied());
+                text.extend((0..below(9)).map(|_| b"aab "[below(4)]));
+            }
+            let mut want = text.clone();
+            for i in 0..text.len() {
+                for p in patterns.iter().filter(|p| text[i..].starts_with(p)) {
+                    want[i..i + p.len()].fill(b'*');
+                }
+            }
+            masked += (want != text) as usize;
+            let p = Patterns::table(patterns.into_iter().collect());
+            let mut whole = text.clone();
+            p.mask_all(&mut whole);
+            assert_eq!(whole, want);
+            let (mut s, mut got, mut rest) = (Scrubber::new(&p), Vec::new(), &text[..]);
+            while !rest.is_empty() {
+                let (piece, after) = rest.split_at(1 + below(rest.len().min(20)));
+                got.extend(s.push(piece));
+                cut += (s.carry > 0) as usize;
+                rest = after;
+            }
+            got.extend(s.finish());
+            assert_eq!(got, want);
+        }
+        assert!(masked > 1_000 && cut > 100, "{masked} {cut}");
+    }
+
+    /// Run with `cargo test --release -- --ignored --nocapture near_miss`, on a
+    /// quiet machine: as timing goes, it can fail by chance.
+    #[test]
+    #[ignore]
+    fn a_near_miss_takes_as_long_as_any_other_text() {
+        for (key, right) in [(KEY, [3, 7, 11, 15]), (PASSWORD, [1, 3, 5, 6])] {
+            let secret = secret_part(key);
+            // Lines of the same shape, with the first `n` characters of the key.
+            let text = |n: usize| {
+                let line = [&secret[..n], &b"QWERTYUIOPASDFGHJKLZXCVB"[n..], b" "].concat();
+                line.repeat((4 << 20) / line.len())
+            };
+            let texts = [0, right[0], right[1], right[2], right[3]].map(text);
+            let mut best = [f64::MAX; 5];
+            for _ in 0..200 {
+                // New constants each time: with some of them, a line has the hash
+                // of a pattern by chance, whatever the key.
+                let p = Patterns::new([key].into_iter());
+                for (t, best) in texts.iter().zip(&mut best) {
+                    let mut b = t.clone();
+                    let start = std::time::Instant::now();
+                    p.mask_all(&mut b);
+                    *best = best.min(start.elapsed().as_secs_f64() * 1e3);
+                    assert!(b == *t);
+                }
+            }
+            println!("0 and {right:?} characters right: {best:.2?} ms");
+            for t in best {
+                assert!((t / best[0] - 1.0).abs() < 0.1);
+            }
+        }
     }
 
     #[test]
