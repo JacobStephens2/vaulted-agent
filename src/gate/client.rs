@@ -111,7 +111,7 @@ fn trust_hosts(lines: &serde_json::Value) {
     if lines.is_empty() {
         return;
     }
-    let done = crate::privilege::account_home(&crate::privilege::current_user())
+    let done = crate::privilege::account_home(&crate::privilege::launch_user())
         .ok_or(std::io::ErrorKind::NotFound.into())
         .and_then(|home| super::ssh::trust(&home, &lines));
     match done {

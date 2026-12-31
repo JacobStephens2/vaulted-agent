@@ -52,7 +52,7 @@ pub fn harden() -> Result<()> {
         libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0);
         libc::umask(0o077);
     }
-    let home = privilege::account_home(&privilege::current_user());
+    let home = privilege::account_home(&privilege::launch_user());
     std::env::set_var("HOME", home.unwrap_or_else(|| "/nonexistent".into()));
     Ok(())
 }
@@ -901,7 +901,7 @@ pub fn check_agent_account(gate_user: &str) -> Result<()> {
             .status()
             .is_ok_and(|s| s.success())
     };
-    let user = privilege::current_user();
+    let user = privilege::launch_user();
     let launcher = launcher();
     let listing = sudo_listing(None);
     let mut verdict = judge(

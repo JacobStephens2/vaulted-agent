@@ -34,18 +34,8 @@ pub struct ReexecFacts {
     pub orig_argv: Vec<String>,
 }
 
-/// The account this process is running as, empty if nothing can say.
+/// The account this process is running as, empty if `id -un` cannot say.
 pub fn current_user() -> String {
-    // SAFETY: no arguments, cannot fail.
-    match account(Who::Uid(unsafe { libc::geteuid() })) {
-        Some(a) => a.name,
-        None => current_user_by_id(),
-    }
-}
-
-/// The same from `id -un`, the answer an operator would get. Slower, so for
-/// messages about a launch that failed and not for the launch itself.
-pub fn current_user_by_id() -> String {
     Command::new("id")
         .arg("-un")
         .output()
@@ -53,6 +43,12 @@ pub fn current_user_by_id() -> String {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default()
+}
+
+/// [`current_user`] without starting a program, for the way to a launch.
+pub fn launch_user() -> String {
+    // SAFETY: no arguments, cannot fail.
+    account(Who::Uid(unsafe { libc::geteuid() })).map_or_else(current_user, |a| a.name)
 }
 
 /// What the account database says about one account.
@@ -152,7 +148,7 @@ impl ReexecFacts {
     /// Fails when `defaults.conf` does not load: skipping the hop would run
     /// the agent as the caller.
     pub fn from_runtime(paths: &Paths, argv0: &str, orig_argv: &[String]) -> Result<Self> {
-        let current_user = current_user();
+        let current_user = launch_user();
         let service_user = Defaults::load(paths)?.service_user;
         let caller_cwd = env::var("VAULTED_AGENT_CALLER_CWD").unwrap_or_else(|_| {
             env::current_dir()
