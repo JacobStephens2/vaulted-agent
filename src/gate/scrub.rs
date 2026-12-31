@@ -127,12 +127,15 @@ impl Patterns {
                 if key.len() >= *shortest {
                     let chars: Vec<Vec<u8>> = key.iter().map(|&c| way(c)).collect();
                     all.extend(chars.windows(BYTES.min(key.len())).map(<[_]>::concat));
-                    let read = undone(&chars.concat());
-                    all.extend(
-                        read.windows(BYTES.min(read.len()).max(1))
-                            .map(<[_]>::to_vec),
-                    );
                 }
+            }
+            // Not of hex: 16 digits are only 8 characters.
+            for way in [|c| vec![c], json] {
+                let read = undone(&key.iter().flat_map(|&c| way(c)).collect::<Vec<_>>());
+                all.extend(
+                    read.windows(BYTES.min(read.len()).max(1))
+                        .map(<[_]>::to_vec),
+                );
             }
             if key.len() < ENCODED {
                 continue;
@@ -370,6 +373,16 @@ mod tests {
             for w in KEY.windows(n) {
                 assert_eq!(once(w), w);
                 assert_eq!(once(&b64(w)), b64(w));
+                for how in 1..16 {
+                    let w: String = w.iter().map(|&c| escape(c, how)).collect();
+                    assert_eq!(once(w.as_bytes()), w.as_bytes());
+                }
+                for w in [
+                    w.iter().map(|c| format!("{c:02x}")).collect::<String>(),
+                    w.iter().map(|c| format!("{c:02X}")).collect(),
+                ] {
+                    assert_eq!(once(w.as_bytes()), w.as_bytes());
+                }
             }
         }
         // Nor is one that leans on the public part, or on part of a password.
