@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::core::Dest;
-use super::net::{self, Net, TlsUp};
+use super::net::{Net, Proof};
 use super::scrub::Patterns;
 use super::{conf, Ctx};
 
@@ -36,10 +36,10 @@ pub fn accept(listener: TcpListener, each: impl Fn(TcpStream) + Send + Sync + 's
     }
 }
 
-/// The connection to the real server.
-pub enum Up {
+/// A connection to either side.
+pub enum Link {
     Plain(TcpStream),
-    Tls(Box<TlsUp>),
+    Tls(Box<(rustls::Connection, TcpStream)>),
 }
 
 /// Does the way to `host` stay inside this machine?
@@ -76,53 +76,69 @@ pub fn dial(ctx: &Ctx, dest: &Dest) -> Result<TcpStream, String> {
         .map_err(|e| format!("cannot reach {}:{}: {e}", dest.host, dest.port))?;
     let _ = s.set_read_timeout(Some(LOGIN));
     let _ = s.set_write_timeout(Some(LOGIN));
-    keepalive(&s);
     Ok(s)
 }
 
-/// Turn `s` into a connection a key may use: TLS that proved its name.
-pub fn verified(ctx: &Ctx, dest: &Dest, s: TcpStream) -> Result<Up, String> {
+/// Turn `s` into a connection a key may use: TLS to a server that proved its
+/// name. With `or_ours`, one on this machine that is not the agent's will do.
+pub fn secured(ctx: &Ctx, dest: &Dest, s: TcpStream, or_ours: bool) -> Result<Link, String> {
+    let at = format!("{}:{}", dest.host, dest.port);
     // A server that speaks no TLS may just wait for more. Say so while the
     // agent's client is still there to hear it.
     let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
-    match ctx.net.tls(&dest.host, s) {
-        Ok(t) => {
-            let _ = t.sock.set_read_timeout(Some(LOGIN));
-            Ok(Up::Tls(Box::new(t)))
-        }
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ) =>
-        {
-            Err(format!(
-                "{}:{} did not answer in TLS, and it gets no password without. Turn TLS on at the \
-                 server, or name its TLS port",
-                dest.host, dest.port
-            ))
-        }
-        Err(e) => Err(format!(
-            "{}:{} did not prove its name over TLS ({e}), so it gets no password. If its \
-             certificate comes from a private CA, add to gate.conf: ca = /path/to/ca.pem",
-            dest.host, dest.port
-        )),
+    let (t, proof) = ctx.net.tls_judged(&dest.host, s).map_err(|e| {
+        let e = match e.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "no answer in time".into(),
+            _ => e.to_string(),
+        };
+        format!(
+            "{at} did not answer in TLS ({e}), and it gets no password without. Turn TLS on at \
+             the server, or name its TLS port"
+        )
+    })?;
+    let (conn, s) = t.into_parts();
+    let _ = s.set_read_timeout(Some(LOGIN));
+    let why = match proof {
+        Proof::Name => return Ok(Link::Tls(Box::new((conn.into(), s)))),
+        Proof::Chain => "its certificate is for another name".to_string(),
+        Proof::Nothing(why) => format!(
+            "its certificate is not trusted: {why}. If it comes from a CA of your own, name that \
+             in gate.conf: ca = /path/to/ca.pem"
+        ),
+    };
+    if or_ours && ours(ctx, dest, &s).is_ok() {
+        return Ok(Link::Tls(Box::new((conn.into(), s))));
     }
+    Err(format!("{at} gets no password, because {why}"))
 }
 
-/// Or, on this machine only, unencrypted. Then the name proves nothing: while
-/// the real server is down, the agent could listen on its port and be sent the
-/// password. So the other end must belong to an account that is known and is
-/// not the agent's.
-pub fn local(ctx: &Ctx, dest: &Dest, s: TcpStream) -> Result<Up, String> {
+/// The other way: unencrypted, on this machine only.
+pub fn plain(ctx: &Ctx, dest: &Dest, s: TcpStream) -> Result<Link, String> {
+    ours(ctx, dest, &s).map(|()| Link::Plain(s))
+}
+
+/// Is this server on this machine and not the agent's? Its address does not
+/// say: while the real server is down, the agent could listen on its port and
+/// be sent the password. So the account at the other end has to be known.
+fn ours(ctx: &Ctx, dest: &Dest, s: &TcpStream) -> Result<(), String> {
     let at = format!("{}:{}", dest.host, dest.port);
     if !is_here(&ctx.net, &dest.host) {
         return Err(format!(
             "a password for {at} goes over verified TLS only; turn TLS on at the server"
         ));
     }
-    match net::peer_uid(&s) {
-        Some(uid) if uid != ctx.agent_uid => Ok(Up::Plain(s)),
+    // It has no owner until the server picks the connection up.
+    let mut wait = Duration::from_millis(1);
+    let owner = loop {
+        let owner = ctx.net.local_owner(&dest.host, s);
+        if owner.is_some() || !cfg!(target_os = "linux") || wait > Duration::from_secs(2) {
+            break owner;
+        }
+        std::thread::sleep(wait);
+        wait *= 2;
+    };
+    match owner {
+        Some(uid) if uid != ctx.agent_uid => Ok(()),
         Some(_) => Err(format!(
             "the program listening at {at} runs under the agent's own account, so it gets no \
              password. Run the server under another account, or give it TLS"
@@ -134,43 +150,54 @@ pub fn local(ctx: &Ctx, dest: &Dest, s: TcpStream) -> Result<Up, String> {
     }
 }
 
-/// A program can turn this on for its own socket, not for the gate's.
-fn keepalive(s: &TcpStream) {
-    let on: libc::c_int = 1;
-    // SAFETY: an open socket and a pointer to a local integer of the size given.
-    unsafe {
-        libc::setsockopt(
-            s.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_KEEPALIVE,
-            std::ptr::from_ref(&on).cast(),
-            std::mem::size_of_val(&on) as libc::socklen_t,
-        );
-    }
-}
-
-impl Read for Up {
+impl Read for Link {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Up::Plain(s) => s.read(b),
-            Up::Tls(t) => t.read(b),
+        let (conn, sock) = match self {
+            Link::Plain(s) => return s.read(b),
+            Link::Tls(t) => (&mut t.0, &mut t.1),
+        };
+        loop {
+            match conn.reader().read(b) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                r => return r,
+            }
+            let n = conn.read_tls(sock)?;
+            conn.process_new_packets().map_err(io::Error::other)?;
+            if n == 0 {
+                return Ok(0);
+            }
         }
     }
 }
 
-impl Write for Up {
+impl Write for Link {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         match self {
-            Up::Plain(s) => s.write(b),
-            Up::Tls(t) => t.write(b),
+            Link::Plain(s) => s.write(b),
+            Link::Tls(t) => {
+                let n = t.0.writer().write(b)?;
+                self.flush()?;
+                Ok(n)
+            }
         }
     }
     fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Up::Plain(s) => s.flush(),
-            Up::Tls(t) => t.flush(),
+        if let Link::Tls(t) = self {
+            while t.0.wants_write() {
+                t.0.write_tls(&mut t.1)?;
+            }
         }
+        Ok(())
     }
+}
+
+/// The agent's client insists on TLS.
+pub fn tls_for_agent(ctx: &Ctx, mut s: TcpStream) -> io::Result<Link> {
+    let mut c = rustls::ServerConnection::new(ctx.local_tls.clone()).map_err(io::Error::other)?;
+    while c.is_handshaking() {
+        c.complete_io(&mut s)?;
+    }
+    Ok(Link::Tls(Box::new((c.into(), s))))
 }
 
 /// What one round of reading brought.
@@ -182,33 +209,33 @@ enum Got {
     End,
 }
 
-impl Up {
+impl Link {
     pub fn is_tls(&self) -> bool {
-        matches!(self, Up::Tls(_))
+        matches!(self, Link::Tls(_))
     }
 
     fn sock(&self) -> &TcpStream {
         match self {
-            Up::Plain(s) => s,
-            Up::Tls(t) => &t.sock,
+            Link::Plain(s) => s,
+            Link::Tls(t) => &t.1,
         }
     }
 
     fn wants_write(&self) -> bool {
         match self {
-            Up::Plain(_) => false,
-            Up::Tls(t) => t.conn.wants_write(),
+            Link::Plain(_) => false,
+            Link::Tls(t) => t.0.wants_write(),
         }
     }
 
     fn pull(&mut self, scratch: &mut [u8], into: &mut Vec<u8>) -> io::Result<Got> {
-        let t = match self {
-            Up::Plain(s) => return pull(s, scratch, into),
-            Up::Tls(t) => t,
+        let (conn, sock) = match self {
+            Link::Plain(s) => return pull(s, scratch, into),
+            Link::Tls(t) => (&mut t.0, &mut t.1),
         };
         let mut n = 0;
         loop {
-            match t.conn.reader().read(scratch) {
+            match conn.reader().read(scratch) {
                 Ok(0) => return Ok(Got::End),
                 Ok(got) => {
                     into.extend_from_slice(&scratch[..got]);
@@ -222,10 +249,10 @@ impl Up {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => return Err(e),
             }
-            match t.conn.read_tls(&mut t.sock) {
+            match conn.read_tls(sock) {
                 Ok(0) => return Ok(Got::End),
                 Ok(_) => {
-                    t.conn.process_new_packets().map_err(io::Error::other)?;
+                    conn.process_new_packets().map_err(io::Error::other)?;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(Got::Some),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -235,13 +262,13 @@ impl Up {
     }
 
     fn push(&mut self, q: &mut Queue) -> io::Result<()> {
-        let t = match self {
-            Up::Plain(s) => return push(s, q),
-            Up::Tls(t) => t,
+        let (conn, sock) = match self {
+            Link::Plain(s) => return push(s, q),
+            Link::Tls(t) => (&mut t.0, &mut t.1),
         };
         loop {
-            while t.conn.wants_write() {
-                match t.conn.write_tls(&mut t.sock) {
+            while conn.wants_write() {
+                match conn.write_tls(sock) {
                     Ok(_) => {}
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -251,15 +278,15 @@ impl Up {
             if q.is_empty() {
                 return Ok(());
             }
-            let n = t.conn.writer().write(q.rest())?;
+            let n = conn.writer().write(q.rest())?;
             q.skip(n);
         }
     }
 
     fn close_write(&mut self) {
-        if let Up::Tls(t) = self {
-            t.conn.send_close_notify();
-            let _ = t.conn.write_tls(&mut t.sock);
+        if let Link::Tls(t) = self {
+            t.0.send_close_notify();
+            let _ = t.0.write_tls(&mut t.1);
         }
         let _ = self.sock().shutdown(Shutdown::Write);
     }
@@ -351,22 +378,22 @@ pub trait Filter {
 ///
 /// One thread serves both directions, because a TLS connection cannot be split.
 pub fn relay(
-    agent: &TcpStream,
-    up: &mut Up,
+    agent: &mut Link,
+    up: &mut Link,
     f: &mut dyn Filter,
     first: Vec<u8>,
 ) -> io::Result<Option<Vec<u8>>> {
-    agent.set_nonblocking(true)?;
+    agent.sock().set_nonblocking(true)?;
     up.sock().set_nonblocking(true)?;
     let end = carry(agent, up, f, first)?;
-    agent.set_nonblocking(false)?;
+    agent.sock().set_nonblocking(false)?;
     up.sock().set_nonblocking(false)?;
     Ok(end)
 }
 
 fn carry(
-    agent: &TcpStream,
-    up: &mut Up,
+    agent: &mut Link,
+    up: &mut Link,
     f: &mut dyn Filter,
     mut from_agent: Vec<u8>,
 ) -> io::Result<Option<Vec<u8>>> {
@@ -375,7 +402,7 @@ fn carry(
     let (mut to_agent, mut to_up) = (Queue::default(), Queue::default());
     let (mut agent_open, mut told_up, mut up_open) = (true, false, true);
     // TLS may already hold decrypted bytes that `poll` knows nothing about.
-    let mut more = true;
+    let (mut more, mut agent_more) = (true, true);
     loop {
         if !from_agent.is_empty() && !to_up.full() {
             f.up(&mut from_agent, &mut to_up.buf)?;
@@ -383,13 +410,14 @@ fn carry(
         if up_open {
             up.push(&mut to_up)?;
         }
-        push(agent, &mut to_agent)?;
-        if !up_open && to_agent.is_empty() {
-            let _ = agent.shutdown(Shutdown::Both);
+        agent.push(&mut to_agent)?;
+        let told = to_agent.is_empty() && !agent.wants_write();
+        if !up_open && told {
+            agent.close_write();
             return Ok(None);
         }
         let sent = to_up.is_empty() && !up.wants_write();
-        if f.paused() && sent && to_agent.is_empty() {
+        if f.paused() && sent && told {
             return Ok(Some(from_agent));
         }
         if !agent_open && !told_up && sent {
@@ -401,17 +429,12 @@ fn carry(
             (if r { libc::POLLIN } else { 0 }) | (if w { libc::POLLOUT } else { 0 })
         };
         let read_up = up_open && !to_agent.full();
+        let read_agent = agent_open && !f.paused() && !to_up.full();
         let mut fds = [
-            poll_fd(
-                agent,
-                want(
-                    agent_open && !f.paused() && !to_up.full(),
-                    !to_agent.is_empty(),
-                ),
-            ),
+            poll_fd(agent.sock(), want(read_agent, !told)),
             poll_fd(up.sock(), want(read_up, up_open && !sent)),
         ];
-        let wait = if more && read_up {
+        let wait = if more && read_up || agent_more && read_agent {
             0
         } else if f.holding() {
             20
@@ -428,13 +451,13 @@ fn carry(
             return Err(e);
         }
         let [a, u] = fds.map(|p| p.revents);
-        if n == 0 && !more {
+        if n == 0 && wait > 0 {
             f.settle(&mut to_agent.buf);
         }
-        if a & libc::POLLIN != 0 {
-            if let Got::End = pull(agent, &mut scratch, &mut from_agent)? {
-                agent_open = false;
-            }
+        if read_agent && (agent_more || a & libc::POLLIN != 0) {
+            let got = agent.pull(&mut scratch, &mut from_agent)?;
+            agent_more = matches!(got, Got::More);
+            agent_open = !matches!(got, Got::End);
         } else if a & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
             return Ok(None);
         }
@@ -559,6 +582,10 @@ pub mod tests {
             patterns: ring.scrubber(),
             ring,
             net: Net::new(GateConf::default()).unwrap(),
+            local_tls: super::super::http::Ca::new()
+                .unwrap()
+                .local_config()
+                .unwrap(),
             agent_uid,
         };
         let local = Local {
@@ -595,17 +622,17 @@ pub mod tests {
     fn an_unencrypted_server_must_be_here_and_not_the_agents() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        let dial = || TcpStream::connect(("127.0.0.1", port)).unwrap();
-
-        let (ctx, b) = session(&format!("redis://127.0.0.1:{port}"), me());
-        let e = local(&ctx, &b.bind.dest, dial()).err().unwrap();
+        let url = format!("redis://127.0.0.1:{port}");
+        let try_as = |url: &str, agent: u32| {
+            let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let _picked_up = l.accept().unwrap();
+            let (ctx, b) = session(url, agent);
+            plain(&ctx, &b.bind.dest, s).map(|_| ())
+        };
+        let e = try_as(&url, me()).unwrap_err();
         assert!(e.contains("account"), "{e}");
-        if cfg!(target_os = "linux") {
-            let (ctx, b) = session(&format!("redis://127.0.0.1:{port}"), me() + 1);
-            assert!(local(&ctx, &b.bind.dest, dial()).is_ok());
-        }
-        let (ctx, b) = session("redis://cache.example", me() + 1);
-        let e = local(&ctx, &b.bind.dest, dial()).err().unwrap();
+        assert_eq!(try_as(&url, me() + 1).is_ok(), cfg!(target_os = "linux"));
+        let e = try_as("redis://cache.example", me() + 1).unwrap_err();
         assert!(e.contains("verified TLS only"), "{e}");
     }
 

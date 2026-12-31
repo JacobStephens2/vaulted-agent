@@ -1,22 +1,26 @@
 //! `gate serve`: the process that holds the keys, under the gate account.
 
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::TcpListener;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use super::conf::GateConf;
 use super::core::Scheme;
 use super::{account, http, mysql, net, plan, postgres, redis, ssh, Ctx, Shared};
-use crate::auth::{TokenCache, TokenSource};
+use crate::auth::{TokenCache, TokenKind, TokenSource};
 use crate::backend::{self, ResolveInput};
 use crate::config::{Backend, Harness, Paths};
 use crate::defaults::Defaults;
 use crate::error::{Error, Result};
-use crate::inventory::Binding;
+use crate::inventory::{Binding, Inventory};
 use crate::secret::SecretValue;
+
+/// The only configuration a gate reads: never the caller's idea of one.
+pub const MACHINE_DIR: &str = "/etc/vaulted-agent";
 
 /// Entry point for `gate serve NAME [-m M]` and `gate serve --backend B -m M`.
 ///
@@ -26,12 +30,14 @@ pub fn cmd(args: &[String]) -> Result<()> {
     let Some((first, args)) = args.split_first() else {
         return Err(usage());
     };
-    if first != "serve" {
-        return Err(usage());
+    match first.as_str() {
+        "serve" => {}
+        // What `setup gate` launches as the agent of its self-test.
+        "probe" => return super::setup::probe(),
+        _ => return Err(usage()),
     }
     account::harden()?;
-    // Never the caller's idea of a config directory: always the machine's.
-    let paths = Paths::from_config_dir("/etc/vaulted-agent");
+    let paths = Paths::from_config_dir(MACHINE_DIR);
     let agent_uid = account::agent_uid()?;
     account::detach(|| session(&paths, args, agent_uid))
 }
@@ -52,6 +58,7 @@ fn read_ask() -> Result<Ask> {
     let mut line = String::new();
     std::io::stdin()
         .lock()
+        .take(1 << 16)
         .read_line(&mut line)
         .map_err(|e| Error::Message(format!("gate: {e}")))?;
     let v: serde_json::Value = serde_json::from_str(&line)
@@ -61,7 +68,7 @@ fn read_ask() -> Result<Ask> {
         .and_then(|p| u32::try_from(p).ok())
         .ok_or_else(|| Error::Message("gate: no launcher pid".into()))?;
     // auth_mode = prompt: the person typed the Manager token at the launcher.
-    for name in crate::env_scrub::MANAGER_TOKEN_VARS {
+    for name in [TokenKind::Bws, TokenKind::Op].map(TokenKind::env_var) {
         if let Some(t) = v["token"][name].as_str() {
             std::env::set_var(name, t);
         }
@@ -69,13 +76,15 @@ fn read_ask() -> Result<Ask> {
     Ok(Ask { pid })
 }
 
-/// Set up one session and serve it until the agent is gone. `ready` tells the
-/// waiting parent that the answer has been written.
+/// Set up one session. What it returns serves until the agent is gone.
 fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Serving> {
     let ask = read_ask()?;
     let agent = account::Watch::new(ask.pid, agent_uid)?;
     account::trusted(&paths.defaults_file, agent_uid)?;
     let defaults = Defaults::load(paths)?;
+    for keys in [&paths.op_env_file, &paths.bws_env_file, &paths.age_key_file] {
+        account::closed(keys)?;
+    }
     let (binding, aliases) = select(paths, &defaults, args, agent_uid)?;
     let conf_file = paths.config_dir.join("gate.conf");
     let conf = match std::fs::read_to_string(&conf_file) {
@@ -91,7 +100,7 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
             })
         }
     };
-    let secrets = resolve(paths, &defaults, &binding)?;
+    let secrets = resolve(paths, &defaults, &binding, agent_uid)?;
     let literals = literals(&binding);
 
     let mut random = |n: usize| hex(n);
@@ -110,6 +119,7 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
         patterns: p.ring.scrubber(),
         ring: std::mem::take(&mut p.ring),
         net,
+        local_tls: ca.local_config()?,
         agent_uid,
     });
 
@@ -144,7 +154,8 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
         let ctx = ctx.clone();
         std::thread::spawn(move || http::serve(ctx, listener, ca));
     }
-    web_env(&mut p.env, port, &own, &bundle);
+    let direct = http::no_proxy(ctx.net.conf());
+    web_env(&mut p.env, port, &direct, &own, &bundle);
 
     let answer = serde_json::json!({ "env": p.env, "notes": p.notes, "known_hosts": known_hosts });
     let mut out = std::io::stdout().lock();
@@ -153,15 +164,15 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
         .map_err(|e| Error::Message(format!("gate: {e}")))?;
     drop(out);
     Ok(account::Serving::new(move || {
-        while agent.alive() {
-            std::thread::sleep(Duration::from_millis(500));
-        }
+        agent.wait();
         drop(dir);
     }))
 }
 
 /// Which Manifest, resolved by which Backend. Everything it depends on has to
 /// be out of the agent's reach, because a Manifest decides which keys are read.
+/// The agent's account can run this with any arguments, so the rules the
+/// launcher applies are applied here again.
 fn select(
     paths: &Paths,
     defaults: &Defaults,
@@ -178,41 +189,110 @@ fn select(
             s => name = Some(s.to_string()),
         }
     }
+    let run_allowed = defaults.allow_run || defaults.service_user.is_none();
     let (backend, manifest, aliases) = match (name, backend, manifest) {
-        (Some(name), None, m) => {
+        (Some(name), None, chosen) => {
+            // The name is checked before it becomes part of a path.
             let h = Harness::load(paths, &name)?;
             account::trusted(&paths.harness_conf(&name), agent_uid)?;
-            (h.backend, m.unwrap_or(h.manifest), h.aliases)
+            let backend = h.backend.unwrap_or(defaults.default_backend);
+            if chosen.is_some() && backend.manifest_holds_secret_values() && !run_allowed {
+                return Err(Error::Message(format!(
+                    "gate: -m is refused on {backend} harness '{name}' while run is disabled"
+                )));
+            }
+            if let Some(m) = &chosen {
+                on_offer(paths, m)?;
+            }
+            (backend, chosen.unwrap_or(h.manifest), h.aliases)
         }
-        (None, Some(b), Some(m)) if defaults.allow_run || defaults.service_user.is_none() => {
-            (Some(b), m, Vec::new())
+        (None, Some(b), Some(m)) if run_allowed => {
+            on_offer(paths, &m)?;
+            (b, m, Vec::new())
         }
         _ => return Err(usage()),
     };
-    let manifest = paths.resolve_manifest(manifest);
-    account::trusted(&manifest, agent_uid)?;
-    Ok((
-        Binding {
-            backend: backend.unwrap_or(defaults.default_backend),
-            manifest,
-        },
-        aliases,
-    ))
+    let binding = Binding {
+        backend,
+        manifest: paths.resolve_manifest(manifest),
+    };
+    account::trusted(&binding.manifest, agent_uid)?;
+    let mode = std::fs::metadata(&binding.manifest)
+        .map_err(|e| Error::Io {
+            path: binding.manifest.clone(),
+            source: e,
+        })?
+        .permissions()
+        .mode();
+    // References are quoted in error messages, and plain text in a refs file
+    // goes to the agent as it is. So a file that is closed to others, because
+    // it holds keys, is never read as one.
+    if !backend.manifest_holds_secret_values() && mode & 0o004 == 0 {
+        return Err(Error::Message(format!(
+            "gate: {} is closed to other accounts, so it is taken to hold keys, not references. \
+             If it holds references only: sudo chmod 644 {0}",
+            binding.manifest.display()
+        )));
+    }
+    Ok((binding, aliases))
+}
+
+/// May the caller choose this Manifest? One in the manifest directory, or one
+/// that the configuration names itself. Any other file the gate can read (its
+/// token file, say) is not a Manifest.
+fn on_offer(paths: &Paths, manifest: &str) -> Result<()> {
+    let path = paths.resolve_manifest(manifest);
+    let inside = path.strip_prefix(&paths.manifest_dir).is_ok_and(|rest| {
+        rest.components().count() > 0
+            && rest
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+    });
+    if inside || !Inventory::load(paths)?.backends_reading(&path).is_empty() {
+        return Ok(());
+    }
+    Err(Error::Message(format!(
+        "gate: a manifest chosen at launch must be in {} or be named by a harness or \
+         extra_manifest in the configuration, and {} is not",
+        paths.manifest_dir.display(),
+        path.display()
+    )))
 }
 
 fn resolve(
     paths: &Paths,
     defaults: &Defaults,
     binding: &Binding,
+    agent_uid: u32,
 ) -> Result<HashMap<String, SecretValue>> {
+    // SAFETY: no arguments, cannot fail.
+    let path = account::gate_path(agent_uid, unsafe { libc::geteuid() });
+    if let Some(cli) = binding.backend.required_cli() {
+        // SAFETY: as above.
+        account::gate_tool(cli.executable, &path, agent_uid, unsafe { libc::geteuid() })?;
+    }
+    std::env::set_var("PATH", path);
     let source = TokenSource::from_configured_mode(defaults.auth_mode, false);
     let got = backend::resolve_with(
         ResolveInput::Launch(binding),
         paths,
-        &mut TokenCache::for_launch(paths, source, defaults.gate_user.as_deref()),
+        &mut TokenCache::new(paths, source),
     );
     for name in crate::env_scrub::MANAGER_TOKEN_VARS {
         std::env::remove_var(name);
+    }
+    if binding.backend == Backend::Plainfile {
+        // Its errors quote the file, and this goes to the agent's terminal.
+        let got = got.map_err(|_| {
+            Error::Message(format!(
+                "gate: {} does not parse. To see why: sudo vaulted-agent secrets validate",
+                binding.manifest.display()
+            ))
+        })?;
+        if !got.is_empty() {
+            account::closed(&binding.manifest)?;
+        }
+        return Ok(got);
     }
     got.inspect_err(|e| {
         if let Error::Resolve(failure) = e {
@@ -256,6 +336,7 @@ fn listen() -> Result<(TcpListener, u16)> {
 fn web_env(
     env: &mut std::collections::BTreeMap<String, String>,
     port: u16,
+    direct: &str,
     own: &Path,
     bundle: &Path,
 ) {
@@ -264,7 +345,7 @@ fn web_env(
         env.insert(k.into(), proxy.clone());
     }
     for k in ["NO_PROXY", "no_proxy"] {
-        env.insert(k.into(), "localhost,127.0.0.1,::1".into());
+        env.insert(k.into(), direct.into());
     }
     let bundle = bundle.display().to_string();
     for k in [
@@ -286,7 +367,6 @@ fn web_env(
 }
 
 fn write_public(path: &Path, text: &str) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::write(path, text)
         .and_then(|()| std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)))
         .map_err(|e| Error::Io {
@@ -296,26 +376,57 @@ fn write_public(path: &Path, text: &str) -> Result<()> {
 }
 
 /// Holds the session's certificate and ssh socket. Removed at the end.
-struct SessionDir(PathBuf);
+struct SessionDir(PathBuf, #[allow(dead_code)] std::fs::File);
+
+const SESSION_DIR: &str = "va-gate-";
 
 impl SessionDir {
     fn new() -> Result<Self> {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::Builder::new()
-            .prefix("va-gate-")
-            .tempdir_in("/tmp")
-            .and_then(|d| {
-                std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755))?;
-                Ok(d.keep())
-            })
-            .map_err(|e| Error::Message(format!("gate: cannot make a session directory: {e}")))?;
-        Ok(Self(dir))
+        let tmp = Path::new("/tmp");
+        sweep(tmp);
+        let made = || -> std::io::Result<Self> {
+            let dir = tempfile::Builder::new()
+                .prefix(&format!("{SESSION_DIR}{}-", std::process::id()))
+                .tempdir_in(tmp)?;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))?;
+            // systemd-tmpfiles leaves a locked directory alone however old it
+            // gets, so a session may last longer than /tmp's cleaning interval.
+            let lock = std::fs::File::open(dir.path())?;
+            // SAFETY: a descriptor that is open for the whole call.
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            Ok(Self(dir.keep(), lock))
+        };
+        made().map_err(|e| Error::Message(format!("gate: cannot make a session directory: {e}")))
     }
 }
 
 impl Drop for SessionDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Remove what gates that were killed left behind: directories of this account
+/// whose process is gone. They hold no key.
+fn sweep(tmp: &Path) {
+    // SAFETY: no arguments, cannot fail.
+    let own = unsafe { libc::geteuid() };
+    for entry in std::fs::read_dir(tmp).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(SESSION_DIR))
+            .and_then(|n| n.split_once('-'))
+            .and_then(|(pid, _)| pid.parse::<i32>().ok())
+            .filter(|p| *p > 0)
+        else {
+            continue;
+        };
+        let ours = entry.metadata().is_ok_and(|m| m.is_dir() && m.uid() == own);
+        // SAFETY: signal 0 only asks; a live gate of this account answers 0.
+        if ours && unsafe { libc::kill(pid, 0) } != 0 {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
     }
 }
 
@@ -331,4 +442,55 @@ pub fn hex(n: usize) -> String {
     let mut s: String = b.iter().map(|x| format!("{x:02x}")).collect();
     s.truncate(n);
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_configured_manifests_can_be_chosen_at_launch() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths::from_config_dir(t.path().join("etc"));
+        std::fs::create_dir_all(&paths.manifest_dir).unwrap();
+        std::fs::create_dir_all(&paths.harness_dir).unwrap();
+        std::fs::write(
+            &paths.defaults_file,
+            "extra_manifest = /srv/a.env = plainfile\n",
+        )
+        .unwrap();
+        std::fs::write(
+            paths.harness_conf("claude"),
+            "manifest = /srv/b.env\ncommand = claude\n",
+        )
+        .unwrap();
+        let inside = paths.manifest_dir.join("x.env").display().to_string();
+        for ok in ["x.env", "team/x.env", &inside, "/srv/a.env", "/srv/b.env"] {
+            assert!(on_offer(&paths, ok).is_ok(), "{ok}");
+        }
+        let token = paths.op_env_file.display().to_string();
+        let sneaky = format!("{}/../op.env", paths.manifest_dir.display());
+        for no in ["../op.env", &token, &sneaky, "/etc/shadow", ""] {
+            assert!(on_offer(&paths, no).is_err(), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_dead_gates_directory_is_swept_and_a_live_ones_is_not() {
+        let t = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        let dir = |n: String| {
+            let d = t.path().join(n);
+            std::fs::create_dir(&d).unwrap();
+            std::fs::write(d.join("ca.pem"), "x").unwrap();
+            d
+        };
+        let dead = dir(format!("va-gate-{}-abc", child.id()));
+        let live = dir(format!("va-gate-{}-abc", std::process::id()));
+        let other = dir("va-gate-notes".into());
+        sweep(t.path());
+        assert!(!dead.exists());
+        assert!(live.exists() && other.exists());
+    }
 }

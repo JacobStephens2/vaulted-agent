@@ -1,7 +1,7 @@
 //! The launcher's side: ask the gate for a session, get stand-ins back.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 
 use crate::error::{Error, Result};
@@ -43,7 +43,7 @@ pub fn open(
     want: &Want<'_>,
     manager_token: Option<(&str, &str)>,
 ) -> Result<HashMap<String, SecretValue>> {
-    let launcher = crate::privilege::bin_dir().join("vaulted-agent");
+    let launcher = super::account::launcher();
     // A group of its own, so Ctrl-C meant for the agent never reaches it.
     let mut child = {
         use std::os::unix::process::CommandExt;
@@ -68,7 +68,7 @@ pub fn open(
     }
     let mut line = String::new();
     if let Some(out) = child.stdout.take() {
-        let _ = BufReader::new(out).read_line(&mut line);
+        let _ = BufReader::new(out.take(1 << 24)).read_line(&mut line);
     }
     let status = child
         .wait()

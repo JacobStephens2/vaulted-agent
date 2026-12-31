@@ -134,6 +134,15 @@ impl Patterns {
         Patterns { table }
     }
 
+    /// These patterns and one more text to mask as it is written, whole or in
+    /// pieces. For what a login step makes out of a key.
+    pub fn with(mut self, text: &[u8]) -> Self {
+        for w in text.windows(B64.min(text.len()).max(1)) {
+            self.table.add(w);
+        }
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         self.table.next.is_empty()
     }

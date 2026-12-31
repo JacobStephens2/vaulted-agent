@@ -7,7 +7,7 @@ use std::env;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
-use crate::auth::{TokenCache, TokenKind, TokenSource};
+use crate::auth::{TokenCache, TokenKind, TokenRoute, TokenSource};
 use crate::backend::{self, ResolveInput};
 use crate::config::{Backend, Harness, Paths};
 use crate::defaults::Defaults;
@@ -316,8 +316,21 @@ fn through_gate(
         Backend::OnePassword => Some(TokenKind::Op),
         _ => None,
     };
+    if let Some(k) = kind.filter(|k| env::var(k.env_var()).is_ok_and(|v| !v.is_empty())) {
+        eprintln!(
+            "vaulted-agent: WARNING: {} is exported in this shell, where every program of \
+             this account can read it, the agent included. The gate has its own copy: \
+             unset {0} and rotate it.",
+            k.env_var()
+        );
+    }
     let typed = match kind {
-        Some(k) if source.forces_prompt() || env::var_os(k.env_var()).is_some() => {
+        // Anything but the token file is this side's to ask for: the gate has
+        // no terminal, and its environment starts empty.
+        Some(k)
+            if source.route(env::var(k.env_var()).is_ok_and(|v| !v.is_empty()))
+                != TokenRoute::File =>
+        {
             let mut tokens =
                 TokenCache::for_launch(paths, source, defaults.service_user.as_deref());
             Some((k.env_var(), tokens.get(k)?.clone()))

@@ -21,7 +21,7 @@ use std::net::{TcpListener, TcpStream};
 use ring::digest;
 
 use super::plan::Local;
-use super::relay::{self, Filter, Masker, Up};
+use super::relay::{self, Filter, Link, Masker};
 use super::scrub::Patterns;
 use super::{Ctx, Shared};
 
@@ -35,7 +35,7 @@ const CONNECT_ATTRS: u32 = 1 << 20;
 const LENENC_AUTH: u32 = 1 << 21;
 
 /// Options that pass between the two sides: bits 0 to 25 and 27 (query
-/// attributes). Not among them are TLS, which ends at the gate; both kinds of
+/// attributes). Not among them are TLS, which each side has or has not; both kinds of
 /// compression, which would hide a key in a reply; and logins with several
 /// factors. An option newer than this list is not offered.
 const CARRIED: u32 = (((1 << 26) - 1) | (1 << 27)) & !(1 << 5) & !SSL;
@@ -235,7 +235,8 @@ impl Greeting {
 
     /// The same greeting for the agent: another challenge, fewer options.
     fn show(&self, challenge: &[u8], plugin: &str) -> Vec<u8> {
-        let caps = self.offered().to_le_bytes();
+        // For clients that insist on it: TLS with the gate, on this last step.
+        let caps = (self.offered() | SSL).to_le_bytes();
         let mut b = vec![10];
         b.extend_from_slice(&self.version);
         b.push(0);
@@ -413,7 +414,10 @@ struct Session<'a> {
 }
 
 fn session(ctx: &Ctx, patterns: &Patterns, local: &Local, s: TcpStream) -> io::Result<()> {
-    let mut agent = Chan { s, seq: 0 };
+    let mut agent = Chan {
+        s: Link::Plain(s),
+        seq: 0,
+    };
     let dest = &local.bind.dest;
     let greeted = relay::dial(ctx, dest).and_then(|s| {
         let mut up = Chan { s, seq: 0 };
@@ -440,12 +444,21 @@ fn session(ctx: &Ctx, patterns: &Patterns, local: &Local, s: TcpStream) -> io::R
     let plugin = hello.agent_plugin();
     let mine = challenge()?;
     agent.write(&hello.show(&mine, plugin))?;
-    let b = agent.read()?;
+    let mut b = agent.read()?;
+    if let ([a, b, c, d, ..], 32) = (b.as_slice(), b.len()) {
+        // Only the start of a login: the client goes on in TLS.
+        if u32::from_le_bytes([*a, *b, *c, *d]) & SSL != 0 {
+            let Link::Plain(s) = agent.s else {
+                return Ok(());
+            };
+            agent.s = relay::tls_for_agent(ctx, s)?;
+        }
+    }
+    if matches!(agent.s, Link::Tls(_)) {
+        b = agent.read()?;
+    }
     let Some(mut ask) = Ask::parse(&b) else {
-        return agent.fail(
-            "the client sent a login this cannot read. The way to the gate is loopback without \
-             TLS: turn TLS off in the client",
-        );
+        return agent.fail("the client sent a login the gate cannot read");
     };
     // The first bit is no option but says which family the client is of.
     ask.caps &= hello.offered() | LONG_PASSWORD;
@@ -479,7 +492,7 @@ fn session(ctx: &Ctx, patterns: &Patterns, local: &Local, s: TcpStream) -> io::R
         mask: Masker::new(patterns),
     };
     let mut first = Vec::new();
-    while let Some(rest) = relay::relay(&agent.s, &mut up.s, &mut f, first)? {
+    while let Some(rest) = relay::relay(&mut agent.s, &mut up.s, &mut f, first)? {
         first = rest;
         let Some(b) = f.change.take() else {
             return Ok(());
@@ -496,7 +509,7 @@ fn session(ctx: &Ctx, patterns: &Patterns, local: &Local, s: TcpStream) -> io::R
 /// final OK. If not, it has been told and the connection is over. Without a
 /// `challenge` that it has answered it is sent one.
 fn check(
-    agent: &mut Chan<TcpStream>,
+    agent: &mut Chan<Link>,
     local: &Local,
     ask: &Ask,
     challenge: Option<&[u8]>,
@@ -552,14 +565,14 @@ impl Session<'_> {
         up: Chan<TcpStream>,
         hello: Greeting,
         ask: &Ask,
-    ) -> Result<(Chan<Up>, Vec<u8>), String> {
+    ) -> Result<(Chan<Link>, Vec<u8>), String> {
         let dest = &self.local.bind.dest;
         let tls = relay::tls_option(&self.local.bind.query);
         if tls == Some(true) || (tls.is_none() && !relay::is_here(&self.ctx.net, &dest.host)) {
             return self.over_tls(up, &hello, ask);
         }
         let mut up = Chan {
-            s: relay::local(self.ctx, dest, up.s)?,
+            s: relay::plain(self.ctx, dest, up.s)?,
             seq: up.seq,
         };
         match self.sign_in(&mut up, &hello, ask) {
@@ -567,9 +580,10 @@ impl Session<'_> {
             Err(Stop::Said(e)) => return Err(e),
             Err(Stop::NeedsTls) => {}
         }
-        // MySQL 8 wants this the first time an account logs in after a start;
-        // later logins need no second try. The agent was shown the thread of
-        // the first connection, so it cannot cancel a query on this one.
+        // MySQL 8 wants the password itself the first time an account logs in
+        // after a start, and takes it in TLS only. Later logins need no second
+        // try. The agent was shown the thread of the first connection, so it
+        // cannot cancel a query on this one.
         relay::dial(self.ctx, dest)
             .and_then(|s| {
                 let mut up = Chan { s, seq: 0 };
@@ -580,9 +594,8 @@ impl Session<'_> {
             .map_err(|e| {
                 format!(
                     "{}:{} asks for the password itself, not for a proof of it, and the gate \
-                     sends that over verified TLS only. Give the server a certificate that names \
-                     the host and put its CA in gate.conf (ca = /path/to/ca.pem), or use an \
-                     account with mysql_native_password. ({e})",
+                     sends that in TLS only. Turn TLS on at the server, or use an account with \
+                     mysql_native_password. ({e})",
                     dest.host, dest.port
                 )
             })
@@ -593,7 +606,7 @@ impl Session<'_> {
         mut up: Chan<TcpStream>,
         hello: &Greeting,
         ask: &Ask,
-    ) -> Result<(Chan<Up>, Vec<u8>), String> {
+    ) -> Result<(Chan<Link>, Vec<u8>), String> {
         let dest = &self.local.bind.dest;
         if hello.caps & SSL == 0 {
             return Err(format!(
@@ -601,11 +614,15 @@ impl Session<'_> {
                 dest.host, dest.port
             ));
         }
+        // MySQL makes its own certificate at the first start, which proves
+        // nothing. On this machine that will do, unless the URL asks for more.
+        let query = self.local.bind.query.to_ascii_lowercase();
+        let strict = query.contains("=verify");
         // The first 32 bytes of a login, without a name: go on in TLS.
         up.write(&self.login(hello, ask, SSL, &[], "")[..32])
             .map_err(|e| e.to_string())?;
         let mut up = Chan {
-            s: relay::verified(self.ctx, dest, up.s)?,
+            s: relay::secured(self.ctx, dest, up.s, !strict)?,
             seq: up.seq,
         };
         match self.sign_in(&mut up, hello, ask) {
@@ -615,7 +632,7 @@ impl Session<'_> {
         }
     }
 
-    fn sign_in(&self, up: &mut Chan<Up>, hello: &Greeting, ask: &Ask) -> Result<Vec<u8>, Stop> {
+    fn sign_in(&self, up: &mut Chan<Link>, hello: &Greeting, ask: &Ask) -> Result<Vec<u8>, Stop> {
         let tls = if up.s.is_tls() { SSL } else { 0 };
         let plugin = hello.agent_plugin();
         let proof = prove(plugin, self.key, &hello.challenge).unwrap_or_default();
@@ -668,7 +685,7 @@ impl Session<'_> {
     }
 
     /// Answer what the server asks until it says yes or no.
-    fn finish(&self, up: &mut Chan<Up>, plugin: &str) -> Result<Vec<u8>, Stop> {
+    fn finish(&self, up: &mut Chan<Link>, plugin: &str) -> Result<Vec<u8>, Stop> {
         let tls = up.s.is_tls();
         let mut plugin = plugin.to_string();
         // An honest server needs three rounds at most.
@@ -714,7 +731,7 @@ impl Session<'_> {
     /// Hand the server's answer to the agent. Was it a yes?
     fn pass_answer(
         &self,
-        agent: &mut Chan<TcpStream>,
+        agent: &mut Chan<Link>,
         answer: &[u8],
         before: &[u8],
     ) -> io::Result<bool> {
@@ -733,8 +750,8 @@ impl Session<'_> {
     /// each time it takes a persistent connection up again.
     fn change_user(
         &self,
-        agent: &mut Chan<TcpStream>,
-        up: &mut Chan<Up>,
+        agent: &mut Chan<Link>,
+        up: &mut Chan<Link>,
         b: &[u8],
         caps: u32,
     ) -> io::Result<bool> {
@@ -954,7 +971,8 @@ mod tests {
         let g = Greeting::parse(&all).unwrap();
         assert_eq!((g.challenge.as_slice(), g.caps), (&THEIRS[..], u32::MAX));
         let shown = Greeting::parse(&g.show(&[b'x'; CHALLENGE], SHA2)).unwrap();
-        for bit in [5, 11, 26, 28, 29] {
+        assert_eq!(g.offered() & SSL, 0);
+        for bit in [5, 26, 28, 29] {
             assert_eq!(shown.caps & 1 << bit, 0, "bit {bit}");
         }
         assert_ne!(shown.caps & 1 << 24, 0);

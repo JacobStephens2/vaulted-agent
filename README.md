@@ -22,7 +22,7 @@ Latest: [v0.4.26](https://github.com/JacobStephens2/vaulted-agent/releases/tag/v
 
 - [Quick start](#quick-start) · [Everyday commands](#everyday-commands)
 - [How it works](#how-it-works) · [Honest claim](#the-honest-claim)
-- [Install details](#install-details) · [Configuration](#configuration) · [Backends](#backends)
+- **[The gate](#the-gate-agents-use-keys-and-never-hold-them)** · [Install details](#install-details) · [Configuration](#configuration) · [Backends](#backends)
 - [Uninstall](#uninstall) · [MIGRATION.md](MIGRATION.md) · **[AGENTS.md](AGENTS.md)** (agent-oriented contract)
 
 ## Quick start
@@ -264,6 +264,10 @@ Latest: [v0.4.26](https://github.com/JacobStephens2/vaulted-agent/releases/tag/v
 
 ## The honest claim
 
+This section describes a machine **without** the
+[gate](#the-gate-agents-use-keys-and-never-hold-them). With it, the agent holds
+no key and cannot read the vault token.
+
 This is **not** automatically "no secrets on disk." With `auth_mode=file`, one
 credential stays on disk: the vault service-account token in `op.env` or
 `bws.env` (mode `0640`, readable by the service account). With
@@ -301,7 +305,7 @@ credential handling should not leave you to discover these:
   accidents and casual reuse by tools that read `OP_SERVICE_ACCOUNT_TOKEN` or
   `BWS_ACCESS_TOKEN` on sight - but it is not a wall against an agent that goes
   looking. Treat manifests as blast radius control, not as containment. Making
-  them containment needs privilege separation; see below. Prompt auth removes
+  them containment needs privilege separation, which is what the gate is. Prompt auth removes
   the on-disk token file but does not stop an agent that already holds resolved
   secrets.
 - **No TTY for a token prompt** when one agent shells out to another. Use
@@ -932,34 +936,67 @@ Rotating a secret’s **value** in SM needs no refresh - the next launch fetches
 it live. Placeholder values (`REPLACE_…`, all-zero UUIDs, …) are rejected by
 `secrets validate`, `doctor`, and every launch before talking to the vault.
 
-## Making the manifest a real boundary
+## The gate: agents use keys and never hold them
 
-As shipped, the launcher runs as the service account, reads the backend
-credential as that account, and `exec`s the agent as that same account. The
-agent can therefore read the credential file itself. Manifests bound what each
-harness is *handed*, not what it can *obtain*.
-
-If you need the stronger property, separate the two roles:
-
-```
-  you  --sudo-->  root  reads the token (0600 root:root)
-                        resolves the manifest into its own environment
-                        drops the token, scrubs the environment
-                        setpriv --reuid=agent --regid=agent --init-groups
-                          --> exec the agent, which now cannot read the token
+```bash
+sudo vaulted-agent setup gate     # says what it will change, asks, then tests itself
+va claude                         # as before
+sudo vaulted-agent setup gate --off
 ```
 
-`setpriv` from util-linux preserves the environment across the privilege drop,
-which is what makes this work: the resolved secrets survive, the credential
-that produced them does not, and `agent` never had permission to read it in
-the first place.
+Without a gate, the agent's account can read every key it was given, and the
+vault token too. With it, a third account (`va-gate`) owns the token files and
+holds the keys. Each launch starts one gate, which gives the agent
+**stand-ins**: values that look like the keys and work only through the gate,
+which puts the real key in on the way to the service it belongs to. The gate
+ends with its agent. There is no daemon.
 
-The cost is that the launcher briefly runs as root, so a bug in it is worth
-more. That is the usual privilege-separation trade, and it is why the launcher
-is small enough to read in one sitting.
+`setup gate` creates the account, adds one narrow sudo rule
+(`AGENT ALL=(va-gate) NOPASSWD: /usr/local/bin/vaulted-agent gate serve *`),
+closes the files that hold keys, writes a commented `gate.conf` and sets
+`gate_user` in `defaults.conf`. It then launches a small program with a planted
+key and reports whether the key could be used and could not be read. Run it
+again at any time: it repairs what has drifted and changes nothing else.
 
-This is not wired up here yet. If you adopt the pattern and need containment
-rather than blast-radius control, this is the shape to build.
+**Where a key may go.** Well-known variables (`OPENAI_API_KEY`, `GITHUB_TOKEN`,
+...) and database URLs that carry their own password need no configuration.
+Name the rest in `/etc/vaulted-agent/gate.conf`:
+
+```ini
+bind = CORP_API_KEY = https://api.example.com
+bind = DB_PASSWORD = postgres://app@db.internal:5432/app?sslmode=verify-full
+open = AWS_REGION
+```
+
+`va doctor` lists each variable and where its key may go. A key with no known
+service gets a stand-in that works nowhere, and the launch says so.
+
+**Which account agents run as.** It must not be able to become root without a
+password, so passwordless `sudo` and the `docker`, `lxd`, `libvirt` and `disk`
+groups are refused, at set-up and at each launch. Your own account with
+password-protected `sudo` is accepted, with one thing to know: an agent running
+as you could wait for you to type that password. Do not type it in the agent's
+terminal, or give agents an account of their own, which rules this out:
+
+```bash
+sudo vaulted-agent setup gate --agent-user va-agent   # created if missing
+```
+
+**Commands that need the vault token** run as root now, because your account
+can no longer read it: `sudo vaulted-agent secrets validate`, `refresh`,
+`secrets which`, `setup <backend> --set-token`, and `edit-manifest` for a file
+that holds keys. Run without `sudo`, they print the exact command.
+`sudo -u va-gate -H vaulted-agent secrets validate` checks as the gate itself.
+That matters for `pass`, whose store and GPG key must be in the gate account's
+home.
+
+**What it does not do.** It stops theft, not misuse: while it runs, an agent can
+ask a service for anything its key allows. Every process of the agent's account
+can start a session for any Harness on the machine. A job that outlives its
+agent (`nohup`) loses its keys when the agent ends. With `auth_mode = prompt`
+the token passes through a process of the agent's account, before the agent
+starts. A key exported in your shell's start-up files is outside all of this.
+The design is in [docs/adr/0007-the-gate.md](docs/adr/0007-the-gate.md).
 
 ## Seven, actually
 

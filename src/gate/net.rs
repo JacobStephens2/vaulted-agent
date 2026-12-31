@@ -2,13 +2,22 @@
 //! proxy, and TLS that is always verified against the name it was asked for.
 
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::net::{IpAddr, SocketAddr};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::os::fd::AsRawFd;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{verify_server_name, WebPkiServerVerifier};
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::ParsedCertificate;
+use rustls::{
+    CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore,
+    SignatureScheme, StreamOwned,
+};
 
 use super::conf::GateConf;
 use crate::error::{Error, Result};
@@ -19,6 +28,22 @@ pub struct Net {
     conf: GateConf,
     tls: Arc<ClientConfig>,
     roots_pem: String,
+    /// For [`Net::tls_judged`]. `None` when there is no trusted root at all.
+    judge: Option<Arc<WebPkiServerVerifier>>,
+    unjudged: Arc<ClientConfig>,
+    /// The certificates in the `ca =` files.
+    own: Vec<CertificateDer<'static>>,
+}
+
+/// What a server's certificate shows.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Proof {
+    /// Issued by a trusted root, for the name that was asked for.
+    Name,
+    /// Issued by a trusted root, for another name.
+    Chain,
+    /// Nothing: anyone could have made it. The text says what is wrong.
+    Nothing(String),
 }
 
 /// The one crypto library both sides of the gate use. `ring` has no
@@ -37,6 +62,7 @@ impl Net {
     pub fn new(conf: GateConf) -> Result<Self> {
         let mut roots = RootCertStore::empty();
         let mut pem = String::new();
+        let mut own = Vec::new();
         let system = rustls_native_certs::load_native_certs().certs;
         for c in &system {
             pem.push_str(&to_pem(c));
@@ -51,6 +77,7 @@ impl Net {
             for c in CertificateDer::pem_slice_iter(&text) {
                 let c = c.map_err(|e| Error::Message(format!("{file}: {e}")))?;
                 pem.push_str(&to_pem(&c));
+                own.push(c.clone());
                 roots
                     .add(c)
                     .map_err(|e| Error::Message(format!("{file}: {e}")))?;
@@ -63,14 +90,28 @@ impl Net {
         let mut tls = ClientConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
             .map_err(|e| Error::Message(format!("gate: {e}")))?
-            .with_root_certificates(roots)
+            .with_root_certificates(roots.clone())
             .with_no_client_auth();
+        let judge = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider())
+            .build()
+            .ok();
+        let mut unjudged = ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| Error::Message(format!("gate: {e}")))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(KeyOnly(provider())))
+            .with_no_client_auth();
+        // A resumed session shows no certificate to judge.
+        unjudged.resumption = rustls::client::Resumption::disabled();
         // Session tickets are per host in rustls, so resumption is safe here.
         tls.alpn_protocols = Vec::new();
         Ok(Self {
             conf,
             tls: Arc::new(tls),
             roots_pem: pem,
+            judge,
+            unjudged: Arc::new(unjudged),
+            own,
         })
     }
 
@@ -104,6 +145,7 @@ impl Net {
             match TcpStream::connect_timeout(&a, CONNECT) {
                 Ok(s) => {
                     let _ = s.set_nodelay(true);
+                    keepalive(&s);
                     return Ok(s);
                 }
                 Err(e) => last = e,
@@ -118,18 +160,371 @@ impl Net {
     pub fn tls(&self, host: &str, tcp: TcpStream) -> io::Result<TlsUp> {
         let name = ServerName::try_from(host.to_string())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad server name"))?;
-        let conn = ClientConnection::new(self.tls.clone(), name).map_err(io::Error::other)?;
-        let mut s = StreamOwned::new(conn, tcp);
-        while s.conn.is_handshaking() {
-            s.conn.complete_io(&mut s.sock)?;
+        handshake(self.tls.clone(), name, tcp)
+    }
+
+    /// Like [`Net::tls`], for database protocols, whose `sslmode` can ask for
+    /// less than a full check. The connection comes up in any case, together
+    /// with what the certificate proves: the caller must look at it before it
+    /// sends anything. `ca =` files matter most here, because databases often
+    /// have a CA of their own, so this also takes what `libpq` takes: a
+    /// certificate that is listed itself, and one that carries its name only in
+    /// the old place (CN).
+    pub fn tls_judged(&self, host: &str, tcp: TcpStream) -> io::Result<(TlsUp, Proof)> {
+        let name = ServerName::try_from(host.to_string())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad server name"))?;
+        let s = handshake(self.unjudged.clone(), name.clone(), tcp)?;
+        let proof = match s.conn.peer_certificates() {
+            Some([cert, rest @ ..]) => self.judge(host, &name, cert, rest),
+            _ => Proof::Nothing("no certificate".into()),
+        };
+        Ok((s, proof))
+    }
+
+    fn judge(
+        &self,
+        host: &str,
+        name: &ServerName<'_>,
+        cert: &CertificateDer<'_>,
+        rest: &[CertificateDer<'_>],
+    ) -> Proof {
+        let by_cn = || {
+            if common_name(cert).is_some_and(|cn| cn.eq_ignore_ascii_case(host.as_bytes())) {
+                Proof::Name
+            } else {
+                Proof::Chain
+            }
+        };
+        let Some(judge) = &self.judge else {
+            return Proof::Nothing("no trusted roots on this machine".into());
+        };
+        match judge.verify_server_cert(cert, rest, name, &[], UnixTime::now()) {
+            Ok(_) => Proof::Name,
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+            )) => by_cn(),
+            Err(e) => {
+                // A self-signed certificate is no CA to webpki, even if listed.
+                if !self.own.iter().any(|c| c.as_ref() == cert.as_ref()) {
+                    let why = match e.to_string() {
+                        w if w.contains("UnsupportedCertVersion") => {
+                            "it is of X.509 version 1; sign it again with a subjectAltName".into()
+                        }
+                        w if w.contains("CaUsedAsEndEntity") => "it is self-signed".into(),
+                        w => w,
+                    };
+                    return Proof::Nothing(why);
+                }
+                match ParsedCertificate::try_from(cert).map(|c| verify_server_name(&c, name)) {
+                    Ok(Ok(())) => Proof::Name,
+                    _ => by_cn(),
+                }
+            }
         }
-        Ok(s)
+    }
+
+    /// The account at the other end of `tcp`, if that end is on this machine
+    /// and the system tells (Linux). `host` is the name `tcp` was opened for.
+    ///
+    /// A loopback address alone proves nothing: when the real server is down,
+    /// any account, the agent's too, can listen on its port. A login step that
+    /// shows the key to the server needs an answer from here that is not the
+    /// agent's account.
+    pub fn local_owner(&self, host: &str, tcp: &TcpStream) -> Option<u32> {
+        // Through the proxy, the other end is the proxy.
+        if self.conf.upstream_proxy.is_some()
+            && !super::conf::is_loopback(host)
+            && !self.conf.resolve.contains_key(host)
+        {
+            return None;
+        }
+        peer_uid(tcp)
+    }
+}
+
+fn handshake(
+    tls: Arc<ClientConfig>,
+    name: ServerName<'static>,
+    tcp: TcpStream,
+) -> io::Result<TlsUp> {
+    let conn = ClientConnection::new(tls, name).map_err(io::Error::other)?;
+    let mut s = StreamOwned::new(conn, tcp);
+    // A caller in a hurry has set a limit already.
+    let most = s.sock.read_timeout()?.unwrap_or(CONNECT);
+    s.sock.set_read_timeout(Some(most))?;
+    s.sock.set_write_timeout(Some(most))?;
+    while s.conn.is_handshaking() {
+        s.conn.complete_io(&mut s.sock)?;
+    }
+    s.sock.set_read_timeout(None)?;
+    s.sock.set_write_timeout(None)?;
+    Ok(s)
+}
+
+/// Checks that the server holds the key of its certificate and leaves the
+/// certificate itself to [`Net::judge`].
+#[derive(Debug)]
+struct KeyOnly(Arc<rustls::crypto::CryptoProvider>);
+
+impl ServerCertVerifier for KeyOnly {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        let algs = &self.0.signature_verification_algorithms;
+        rustls::crypto::verify_tls12_signature(message, cert, dss, algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        // By its bare key, because webpki does not read version 1 certificates,
+        // which plain `openssl x509 -req` makes.
+        let key = cert_parts(cert).ok_or(CertificateError::BadEncoding)?.key;
+        let algs = &self.0.signature_verification_algorithms;
+        rustls::crypto::verify_tls13_signature_with_raw_key(message, &key.into(), dss, algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// One DER element at the front of `b`: its tag, its content, and what follows.
+fn der(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&[tag, len], b) = b.split_first_chunk()?;
+    let (len, b) = if len < 0x80 {
+        (len as usize, b)
+    } else {
+        let (size, b) = b.split_at_checked((len & 0x7f) as usize)?;
+        if size.len() > 4 {
+            return None;
+        }
+        (size.iter().fold(0, |n, &x| n << 8 | x as usize), b)
+    };
+    let (content, rest) = b.split_at_checked(len)?;
+    Some((tag, content, rest))
+}
+
+struct CertParts<'a> {
+    subject: &'a [u8],
+    /// The public key, as a whole DER element.
+    key: &'a [u8],
+    /// Object identifier of the algorithm it is signed with.
+    signed_with: &'a [u8],
+}
+
+fn cert_parts(cert: &[u8]) -> Option<CertParts<'_>> {
+    let (_, body, _) = der(cert)?;
+    let (_, tbs, rest) = der(body)?;
+    let (_, signed_with, _) = der(der(rest)?.1)?;
+    // [version], serial, algorithm, issuer, validity, subject, key
+    let mut at = match der(tbs)? {
+        (0xa0, _, rest) => rest,
+        _ => tbs,
+    };
+    for _ in 0..4 {
+        at = der(at)?.2;
+    }
+    let (_, subject, at) = der(at)?;
+    let after = der(at)?.2;
+    Some(CertParts {
+        subject,
+        key: &at[..at.len() - after.len()],
+        signed_with,
+    })
+}
+
+/// The name in the old place (CN), for a certificate with no list of names.
+fn common_name(cert: &[u8]) -> Option<&[u8]> {
+    // The identifier of subjectAltName. Anywhere at all counts as a list.
+    if cert.windows(5).any(|w| w == b"\x06\x03\x55\x1d\x11") {
+        return None;
+    }
+    let mut names = cert_parts(cert)?.subject;
+    while let Some((_, set, rest)) = der(names) {
+        let (_, pair, _) = der(set)?;
+        let (_, id, value) = der(pair)?;
+        if id == b"\x55\x04\x03" {
+            return Some(der(value)?.1);
+        }
+        names = rest;
+    }
+    None
+}
+
+/// The hash of `cert` that ties a login to this TLS connection
+/// (`tls-server-end-point`, RFC 5929). `None` for algorithms it leaves open.
+pub fn end_point(cert: &[u8]) -> Option<Vec<u8>> {
+    use ring::digest::{digest, SHA256, SHA384, SHA512};
+    const RSA: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x01";
+    const ECDSA: &[u8] = b"\x2a\x86\x48\xce\x3d\x04";
+    let id = cert_parts(cert)?.signed_with;
+    let alg = match (id.strip_prefix(RSA), id.strip_prefix(ECDSA)) {
+        (Some([4 | 5 | 11]), _) | (_, Some([1] | [3, 2])) => &SHA256,
+        (Some([12]), _) | (_, Some([3, 3])) => &SHA384,
+        (Some([13]), _) | (_, Some([3, 4])) => &SHA512,
+        _ => return None,
+    };
+    Some(digest(alg, cert).as_ref().to_vec())
+}
+
+type Conn = Arc<Mutex<ClientConnection>>;
+
+/// The receiving half of a connection to a service, plain or TLS, for a thread
+/// of its own.
+pub struct UpRead {
+    tls: Option<Conn>,
+    sock: TcpStream,
+    raw: Vec<u8>,
+    at: usize,
+    end: usize,
+}
+
+/// The sending half. One thread only: records must leave in the order they
+/// were made.
+pub struct UpWrite {
+    tls: Option<Conn>,
+    sock: TcpStream,
+    raw: Vec<u8>,
+}
+
+/// Split a plain connection for two threads.
+pub fn split_tcp(sock: TcpStream) -> io::Result<(UpRead, UpWrite)> {
+    halves(None, sock)
+}
+
+/// Split a TLS connection for two threads.
+pub fn split_tls(up: TlsUp) -> io::Result<(UpRead, UpWrite)> {
+    let StreamOwned { conn, sock } = up;
+    halves(Some(Arc::new(Mutex::new(conn))), sock)
+}
+
+fn halves(tls: Option<Conn>, sock: TcpStream) -> io::Result<(UpRead, UpWrite)> {
+    let read = UpRead {
+        raw: vec![0; if tls.is_some() { 1 << 16 } else { 0 }],
+        tls: tls.clone(),
+        sock: sock.try_clone()?,
+        at: 0,
+        end: 0,
+    };
+    let raw = Vec::new();
+    Ok((read, UpWrite { tls, sock, raw }))
+}
+
+fn lock(c: &Conn) -> MutexGuard<'_, ClientConnection> {
+    c.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Read for UpRead {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let Some(tls) = &self.tls else {
+            return self.sock.read(out);
+        };
+        if out.is_empty() {
+            return Ok(0);
+        }
+        // The lock is never held while waiting for the network, so the other
+        // half can send.
+        loop {
+            let mut got = 0;
+            let mut conn = lock(tls);
+            loop {
+                match conn.reader().read(&mut out[got..]) {
+                    Ok(0) => return Ok(got),
+                    Ok(n) => got += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if self.at == self.end {
+                            break;
+                        }
+                        self.at += conn.read_tls(&mut &self.raw[self.at..self.end])?;
+                        if let Err(e) = conn.process_new_packets() {
+                            // It fails again next time. First what came before.
+                            return if got > 0 {
+                                Ok(got)
+                            } else {
+                                Err(io::Error::other(e))
+                            };
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            drop(conn);
+            if got > 0 {
+                return Ok(got);
+            }
+            self.end = self.sock.read(&mut self.raw)?;
+            self.at = 0;
+            if self.end == 0 {
+                return Ok(0);
+            }
+        }
+    }
+}
+
+impl Write for UpWrite {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let Some(tls) = &self.tls else {
+            return self.sock.write(b);
+        };
+        self.raw.clear();
+        let mut conn = lock(tls);
+        let n = conn.writer().write(b)?;
+        while conn.wants_write() {
+            conn.write_tls(&mut self.raw)?;
+        }
+        drop(conn);
+        self.sock.write_all(&self.raw)?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl UpWrite {
+    /// Say that nothing more will be sent. The other direction stays open.
+    pub fn close(&mut self) {
+        if let Some(tls) = &self.tls {
+            self.raw.clear();
+            let mut conn = lock(tls);
+            conn.send_close_notify();
+            while conn.wants_write() && conn.write_tls(&mut self.raw).is_ok() {}
+            drop(conn);
+            let _ = self.sock.write_all(&self.raw);
+        }
+        let _ = self.sock.shutdown(Shutdown::Write);
+    }
+
+    /// The socket, for timeouts and for closing both directions at once.
+    pub fn socket(&self) -> &TcpStream {
+        &self.sock
     }
 }
 
 fn via_proxy(proxy: &str, host: &str, port: u16) -> io::Result<TcpStream> {
     let mut s = TcpStream::connect(proxy)?;
     let _ = s.set_nodelay(true);
+    keepalive(&s);
+    s.set_read_timeout(Some(CONNECT))?;
     let h = if host.contains(':') {
         format!("[{host}]")
     } else {
@@ -149,77 +544,172 @@ fn via_proxy(proxy: &str, host: &str, port: u16) -> io::Result<TcpStream> {
     if line.split(' ').nth(1) != Some("200") {
         return Err(io::Error::other(format!("upstream proxy said: {line}")));
     }
+    s.set_read_timeout(None)?;
     Ok(s)
 }
 
-/// The account that owns the other end of a connection within this machine, or
-/// `None` if that cannot be told (always so on macOS, where one ordinary
-/// account may not look at another's sockets).
-#[cfg(target_os = "linux")]
-pub fn peer_uid(s: &TcpStream) -> Option<u32> {
-    use std::net::SocketAddr;
-    let plain = |a: SocketAddr| (a.ip().to_canonical(), a.port());
-    let (here, there) = (plain(s.local_addr().ok()?), plain(s.peer_addr().ok()?));
-    if !there.0.is_loopback() {
-        return None;
-    }
-    // Listeners come before connections in these files. So one that was closed
-    // before we looked had already accepted us, and the connection has an owner.
-    let (mut listener, mut exact, mut waiting) = (None, false, false);
-    // There can be thousands of rows, and this runs for every connection.
-    let port = format!(":{:04X} ", there.1);
-    for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let text = std::fs::read_to_string(file).unwrap_or_default();
-        for row in text.lines().filter(|r| r.contains(&port)) {
-            let w: Vec<&str> = row.split_whitespace().collect();
-            let (Some(local), Some(remote)) = (
-                w.get(1).and_then(|a| proc_addr(a)),
-                w.get(2).and_then(|a| proc_addr(a)),
-            ) else {
-                continue;
-            };
-            let (Some(state), Some(uid), Some(inode)) = (w.get(3), w.get(7), w.get(9)) else {
-                continue;
-            };
-            let uid = uid.parse().ok();
-            // In whatever state: one that is half closed can still read.
-            if local == there && remote == here {
-                if *inode != "0" {
-                    return uid;
-                }
-                // Not accepted yet: the listener's owner is the one who will.
-                waiting = true;
-            } else if *state == "0A" && local.1 == there.1 {
-                if local.0 == there.0 {
-                    (listener, exact) = (uid, true);
-                } else if local.0.is_unspecified() && !exact {
-                    listener = uid;
-                }
-            }
+/// Notice a dead service also when nothing is sent for long, as in event
+/// streams and websockets.
+fn keepalive(s: &TcpStream) {
+    #[cfg(target_os = "linux")]
+    let idle = libc::TCP_KEEPIDLE;
+    #[cfg(target_os = "macos")]
+    let idle = libc::TCP_KEEPALIVE;
+    for (level, name, value) in [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, idle, 60),
+    ] {
+        let value: libc::c_int = value;
+        // SAFETY: a live socket, and a pointer to an integer of the size given.
+        unsafe {
+            libc::setsockopt(
+                s.as_raw_fd(),
+                level,
+                name,
+                std::ptr::from_ref(&value).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
         }
     }
-    listener.filter(|_| waiting)
+}
+
+/// Every connection takes two files, and the usual limit is low.
+pub fn allow_many_files() {
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls get a valid struct.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 {
+            l.rlim_cur = l.rlim_max.min(65536);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &l);
+        }
+    }
+}
+
+/// Does this loopback connection come from a program of account `uid`? A second
+/// fence: what protects a key is that nobody else knows its stand-in. So where
+/// the system does not say, the answer is yes.
+pub fn is_from(s: &TcpStream, uid: u32) -> bool {
+    peer_uid(s).is_none_or(|u| u == uid)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn peer_uid(_: &TcpStream) -> Option<u32> {
+fn peer_uid(_: &TcpStream) -> Option<u32> {
     None
 }
 
-/// `0100007F:1F90`: address in 32-bit words of this machine's byte order.
+/// The account that holds the other end of `s`, both on this machine. `None` as
+/// long as no program has accepted the connection, and where the system does
+/// not tell (always so on macOS).
 #[cfg(target_os = "linux")]
-fn proc_addr(s: &str) -> Option<(std::net::IpAddr, u16)> {
+fn peer_uid(s: &TcpStream) -> Option<u32> {
+    let plain = |a: SocketAddr| SocketAddr::new(a.ip().to_canonical(), a.port());
+    let peer = plain(s.peer_addr().ok()?);
+    let own = plain(s.local_addr().ok()?);
+    ask_kernel(peer, own).unwrap_or_else(|| look_up(peer, own))
+}
+
+/// Ask the kernel for this one socket (`sock_diag(7)`). The outer `None` means
+/// that it did not answer, the inner one that nobody owns the socket.
+#[cfg(target_os = "linux")]
+fn ask_kernel(peer: SocketAddr, own: SocketAddr) -> Option<Option<u32>> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    const SOCK_DIAG_BY_FAMILY: u16 = 20;
+    const LISTEN: u8 = 10;
+    let family = if peer.is_ipv4() {
+        libc::AF_INET
+    } else {
+        libc::AF_INET6
+    };
+    let address = |a: SocketAddr| {
+        let mut b = match a.ip() {
+            IpAddr::V4(ip) => ip.octets().to_vec(),
+            IpAddr::V6(ip) => ip.octets().to_vec(),
+        };
+        b.resize(16, 0);
+        b
+    };
+    let mut ask = Vec::with_capacity(72);
+    // nlmsghdr: length, type, flags, sequence, sender.
+    ask.extend(72u32.to_ne_bytes());
+    ask.extend(SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+    ask.extend((libc::NLM_F_REQUEST as u16).to_ne_bytes());
+    ask.extend([0; 8]);
+    // inet_diag_req_v2: family, protocol, extensions, padding, states.
+    ask.extend([family as u8, libc::IPPROTO_TCP as u8, 0, 0]);
+    ask.extend(u32::MAX.to_ne_bytes());
+    // inet_diag_sockid, seen from the peer: ports, addresses, interface, cookie.
+    ask.extend(peer.port().to_be_bytes());
+    ask.extend(own.port().to_be_bytes());
+    ask.extend(address(peer));
+    ask.extend(address(own));
+    ask.extend([0; 4]);
+    ask.extend([0xff; 8]);
+    let mut got = [0u8; 512];
+    // SAFETY: the descriptor is new and owned here, and both buffers are valid
+    // for the lengths given. The kernel answers before `send` returns.
+    let n = unsafe {
+        let fd = libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_SOCK_DIAG,
+        );
+        if fd < 0 {
+            return None;
+        }
+        let fd = OwnedFd::from_raw_fd(fd);
+        if libc::send(fd.as_raw_fd(), ask.as_ptr().cast(), ask.len(), 0) != ask.len() as isize {
+            return None;
+        }
+        libc::recv(
+            fd.as_raw_fd(),
+            got.as_mut_ptr().cast(),
+            got.len(),
+            libc::MSG_DONTWAIT,
+        )
+    };
+    if n < 88 || u16::from_ne_bytes([got[4], got[5]]) != SOCK_DIAG_BY_FAMILY {
+        return None;
+    }
+    // inet_diag_msg, after 16 bytes of nlmsghdr: state at 1, uid at 64, inode
+    // at 68. A connection that is gone is answered with the listener on that
+    // port, which says nothing. Inode 0: not accepted yet.
+    let word = |at: usize| u32::from_ne_bytes([got[at], got[at + 1], got[at + 2], got[at + 3]]);
+    Some((got[17] != LISTEN && word(84) != 0).then(|| word(80)))
+}
+
+/// The same from the list of all sockets, where the kernel lacks `sock_diag`.
+#[cfg(target_os = "linux")]
+fn look_up(peer: SocketAddr, own: SocketAddr) -> Option<u32> {
+    let is = |a: &str, want: SocketAddr| {
+        proc_addr(a).is_some_and(|a| (a.ip().to_canonical(), a.port()) == (want.ip(), want.port()))
+    };
+    ["/proc/net/tcp", "/proc/net/tcp6"].iter().find_map(|file| {
+        std::fs::read_to_string(file).ok()?.lines().find_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let (uid, inode) = (f.get(7)?.parse().ok()?, *f.get(9)?);
+            (inode != "0" && is(f[1], peer) && is(f[2], own)).then_some(uid)
+        })
+    })
+}
+
+/// `0100007F:1538`: an address as the kernel prints it, in 32-bit words of the
+/// machine's own byte order.
+#[cfg(target_os = "linux")]
+fn proc_addr(s: &str) -> Option<SocketAddr> {
     let (ip, port) = s.split_once(':')?;
     let mut b = Vec::new();
-    for w in ip.as_bytes().chunks(8) {
-        let w = std::str::from_utf8(w).ok()?;
-        b.extend(u32::from_str_radix(w, 16).ok()?.to_ne_bytes());
+    for i in (0..ip.len()).step_by(8) {
+        let word = u32::from_str_radix(ip.get(i..i + 8)?, 16).ok()?;
+        b.extend(word.to_ne_bytes());
     }
-    let ip: std::net::IpAddr = match <[u8; 4]>::try_from(b.as_slice()) {
+    let ip: IpAddr = match <[u8; 4]>::try_from(b.as_slice()) {
         Ok(v4) => v4.into(),
         Err(_) => <[u8; 16]>::try_from(b.as_slice()).ok()?.into(),
     };
-    Some((ip.to_canonical(), u16::from_str_radix(port, 16).ok()?))
+    Some((ip, u16::from_str_radix(port, 16).ok()?).into())
 }
 
 pub fn to_pem(der: &[u8]) -> String {
@@ -233,28 +723,91 @@ pub fn to_pem(der: &[u8]) -> String {
     out
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use rcgen::{CertificateParams, DnType, IsCa, KeyPair};
+    #[cfg(target_os = "linux")]
     use std::net::TcpListener;
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn the_owner_of_the_other_end() {
+    fn a_local_connection_has_an_owner_once_it_is_accepted() {
+        let net = Net::new(GateConf::default()).unwrap();
         // SAFETY: no arguments, cannot fail.
         let me = unsafe { libc::geteuid() };
-        for at in ["127.0.0.1:0", "0.0.0.0:0", "[::]:0"] {
+        for at in ["127.0.0.1:0", "[::]:0"] {
             let Ok(l) = TcpListener::bind(at) else {
                 continue; // no IPv6 here
             };
             let port = l.local_addr().unwrap().port();
-            let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            assert_eq!(peer_uid(&s), Some(me), "{at}, waiting");
-            let (other, _) = l.accept().unwrap();
-            drop(l);
-            other.shutdown(std::net::Shutdown::Write).unwrap();
-            assert_eq!(peer_uid(&s), Some(me), "{at}, accepted, half closed");
-            drop(other);
-            assert_eq!(peer_uid(&s), None, "{at}, gone");
+            let c = net.tcp("127.0.0.1", port).unwrap();
+            assert_eq!(net.local_owner("127.0.0.1", &c), None, "not accepted yet");
+            let (s, _) = l.accept().unwrap();
+            let (peer, own) = (c.peer_addr().unwrap(), c.local_addr().unwrap());
+            assert_eq!(look_up(peer, own), Some(me), "{at}");
+            // Half closed, it can still read. And whoever listens there by now
+            // is not the one who holds this connection.
+            s.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(net.local_owner("127.0.0.1", &c), Some(me), "{at}");
+            drop(s);
+            assert_eq!(net.local_owner("127.0.0.1", &c), None, "{at}, gone");
         }
+        let proxied = GateConf::parse("upstream_proxy = http://127.0.0.1:1").unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let _s = l.accept().unwrap();
+        let net = Net::new(proxied).unwrap();
+        assert_eq!(net.local_owner("db.internal", &c), None);
+    }
+
+    #[test]
+    fn a_certificate_proves_what_a_listed_root_vouches_for() {
+        let key = KeyPair::generate().unwrap();
+        let make = |names: &[&str], cn: &str| {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            let mut p = CertificateParams::new(names).unwrap();
+            p.distinguished_name.push(DnType::CommonName, cn);
+            p
+        };
+        let mut ca = make(&[], "CA");
+        ca.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = ca.self_signed(&key).unwrap();
+        let by_ca = |names: &[&str], cn: &str| {
+            let c = make(names, cn).signed_by(&key, &ca, &key).unwrap();
+            c.der().clone()
+        };
+        // As in the PostgreSQL manual: self-signed, its own CA, only a CN.
+        let mut own = make(&[], "db.internal");
+        own.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let own = own.self_signed(&key).unwrap();
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), to_pem(ca.der()) + &to_pem(own.der())).unwrap();
+        let conf = GateConf::parse(&format!("ca = {}", file.path().display())).unwrap();
+        let listed = Net::new(conf).unwrap();
+        let none = Net::new(GateConf::default()).unwrap();
+        let judge = |net: &Net, host: &str, cert: &CertificateDer<'_>| {
+            let name = ServerName::try_from(host.to_string()).unwrap();
+            net.judge(host, &name, cert, &[])
+        };
+        for (cert, host, want) in [
+            (by_ca(&["db.internal"], "x"), "db.internal", Proof::Name),
+            (by_ca(&["db.internal"], "x"), "db2.internal", Proof::Chain),
+            (by_ca(&[], "DB.internal"), "db.internal", Proof::Name),
+            (by_ca(&[], "db.internal"), "db2.internal", Proof::Chain),
+            // With a list of names, the old place does not count.
+            (
+                by_ca(&["other"], "db.internal"),
+                "db.internal",
+                Proof::Chain,
+            ),
+            (own.der().clone(), "db.internal", Proof::Name),
+            (own.der().clone(), "db2.internal", Proof::Chain),
+        ] {
+            assert_eq!(judge(&listed, host, &cert), want, "{host}");
+            assert!(matches!(judge(&none, host, &cert), Proof::Nothing(_)));
+        }
+        assert_eq!(end_point(own.der()).unwrap().len(), 32);
     }
 }

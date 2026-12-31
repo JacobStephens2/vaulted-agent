@@ -30,7 +30,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 
 use super::plan::Local;
-use super::relay::{self, Filter, Masker, Up};
+use super::relay::{self, Filter, Link, Masker};
 use super::scrub::Patterns;
 use super::{Ctx, Shared};
 
@@ -67,7 +67,13 @@ pub fn serve(ctx: Shared, listener: TcpListener, local: Local) {
 }
 
 impl Port {
-    fn session(&self, mut agent: TcpStream) -> io::Result<()> {
+    fn session(&self, agent: TcpStream) -> io::Result<()> {
+        // The first byte of a TLS connection, and of no command.
+        let mut first = [0u8; 1];
+        let mut agent = match agent.peek(&mut first)? {
+            1 if first == [0x16] => relay::tls_for_agent(&self.ctx, agent)?,
+            _ => Link::Plain(agent),
+        };
         let Some(first) = self.wait_for_login(&mut agent)? else {
             return Ok(());
         };
@@ -91,19 +97,19 @@ impl Port {
             secret_next: false,
             mask: Masker::new(&self.patterns),
         };
-        relay::relay(&agent, &mut up, &mut f, first).map(|_| ())
+        relay::relay(&mut agent, &mut up, &mut f, first).map(|_| ())
     }
 
-    fn connect(&self) -> Result<Up, String> {
+    fn connect(&self) -> Result<Link, String> {
         let (ctx, dest): (&Ctx, _) = (&self.ctx, &self.local.bind.dest);
         let tls = relay::tls_option(&self.local.bind.query);
         // An AUTH is the password itself, so a server elsewhere gets it over
         // TLS or not at all, also when the URL says redis://.
         let s = relay::dial(ctx, dest)?;
         if tls == Some(true) || (tls.is_none() && !relay::is_here(&ctx.net, &dest.host)) {
-            relay::verified(ctx, dest, s)
+            relay::secured(ctx, dest, s, false)
         } else {
-            relay::local(ctx, dest, s)
+            relay::plain(ctx, dest, s)
         }
     }
 
@@ -116,7 +122,7 @@ impl Port {
     /// Answer as a Redis with a password does, until a command carries the
     /// stand-in. Returns everything from that command on, or `None` if the
     /// agent went away.
-    fn wait_for_login(&self, agent: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
+    fn wait_for_login(&self, agent: &mut Link) -> io::Result<Option<Vec<u8>>> {
         let mut buf = Vec::new();
         let mut scratch = [0u8; 4096];
         loop {
@@ -902,6 +908,36 @@ mod tests {
             assert_eq!(fake.join().unwrap(), cmd(&["AUTH", KEY]));
         } else {
             assert!(ask(&mut c, &cmd(&["AUTH", STAND_IN])).contains("TLS"));
+        }
+    }
+
+    /// Some programs are set to use TLS and nothing else.
+    #[test]
+    fn an_agent_that_insists_on_tls_gets_it() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("redis://127.0.0.1:{}", server.local_addr().unwrap().port());
+        let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = gate.local_addr().unwrap();
+        let (ctx, local) = session(&url, me() + 1);
+        let net = ctx.clone();
+        std::thread::spawn(move || serve(ctx, gate, local));
+        let s = TcpStream::connect(at).unwrap();
+        let (mut c, _) = net.net.tls_judged("localhost", s).unwrap();
+        let mut b = [0u8; 9];
+        c.write_all(b"PING\r\n").unwrap();
+        c.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"-NOAUTH A");
+        if cfg!(target_os = "linux") {
+            std::thread::spawn(move || {
+                let mut s = server.accept().unwrap().0;
+                let mut got = vec![0u8; cmd(&["AUTH", KEY]).len()];
+                s.read_exact(&mut got).unwrap();
+                s.write_all(b"+OK from the server\r\n").unwrap();
+            });
+            c.write_all(&cmd(&["AUTH", STAND_IN])).unwrap();
+            let mut rest = Vec::new();
+            let _ = c.read_to_end(&mut rest);
+            assert!(rest.ends_with(b"+OK from the server\r\n"));
         }
     }
 }

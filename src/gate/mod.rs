@@ -15,6 +15,7 @@
 //! - `plan`: secrets in, keyring and child environment out.
 //! - `serve`: the process under the gate account.
 //! - `client`: the launcher's side of the conversation.
+//! - `setup`, `doctor`: turning it on and off, and checking that it is right.
 //! - `account`: what must be true of the two accounts.
 
 pub mod account;
@@ -22,6 +23,7 @@ mod aws;
 pub mod client;
 mod conf;
 mod core;
+pub mod doctor;
 mod http;
 mod known;
 mod mysql;
@@ -45,6 +47,8 @@ pub(crate) struct Ctx {
     pub ring: core::Keyring,
     pub patterns: scrub::Patterns,
     pub net: net::Net,
+    /// For being the server on loopback, with a certificate the agent trusts.
+    pub local_tls: Arc<rustls::ServerConfig>,
     /// The account the agent runs as.
     pub agent_uid: u32,
 }

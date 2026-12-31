@@ -43,7 +43,10 @@ the last step, towards the service it is bound to, and ends with the agent.
 2. Everything that decides where a key goes (`defaults.conf`, `gate.conf`, the
    Harness, the Manifest) must be unwritable by the agent account. The gate
    checks this itself, each launch.
-3. The gate connects a key to a host only after TLS has verified that host.
+3. The gate sends a key only to a host that TLS has verified, or over loopback to
+   a listener it knows not to be the agent's. Over a link that is not verified it
+   will at most prove knowledge of a password (Postgres SCRAM, 4096 rounds or
+   more, server signature checked), which does not hand it over.
 4. An account that can become root or the gate account is refused as an agent.
 
 ## What this does not do
