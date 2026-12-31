@@ -61,13 +61,17 @@ const OVERRIDES: &[&str] = &[
     "x-method-override",
 ];
 
+fn bracketed(host: &str) -> String {
+    if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
 /// How `to` is written in a `Host` header.
 pub fn authority(to: &Dest) -> String {
-    let host = if to.host.contains(':') {
-        format!("[{}]", to.host)
-    } else {
-        to.host.clone()
-    };
+    let host = bracketed(&to.host);
     if to.port == 443 {
         host
     } else {
@@ -185,13 +189,12 @@ fn check_host(to: &Dest, h: &Headers) -> Result<(), Refusal> {
     let (Some(host), None) = (hosts.next(), hosts.next()) else {
         return Err(refuse(400, "a request needs exactly one Host header"));
     };
+    // With the port or without: the service gets it written in one way.
     let mut got = String::from_utf8_lossy(host).to_ascii_lowercase();
-    if to.port == 443 {
-        if let Some(h) = got.strip_suffix(":443") {
-            got = h.to_string();
-        }
+    if let Some(h) = got.strip_suffix(&format!(":{}", to.port)) {
+        got = h.to_string();
     }
-    if got != authority(to) {
+    if got != bracketed(&to.host) {
         return Err(refuse(
             421,
             format!(
