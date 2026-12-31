@@ -601,3 +601,99 @@ fn only_amazons_own_replies_pass_unread() {
         assert!(!is_amazons_own(host), "{host}");
     }
 }
+
+const RDS: &str = "db1.x.eu-west-1.rds.amazonaws.com";
+
+#[test]
+fn a_database_login_is_made_as_the_aws_tools_make_it() {
+    let conf = format!("bind = AWS_SECRET_ACCESS_KEY = postgres://app@{RDS}/shop?iam=eu-west-1");
+    let to = GateConf::parse(&conf).unwrap().binds["AWS_SECRET_ACCESS_KEY"][0]
+        .dest
+        .clone();
+    // 2028-02-29T03:04:05Z. The tokens are from botocore 1.45.
+    let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_835_406_245);
+    let make = |ctx: &Ctx, var| rds::password(ctx, &to, var, "app+ro", "eu-west-1", now);
+    let start = format!(
+        "{RDS}:5432/?Action=connect&DBUser=app%2Bro&X-Amz-Algorithm=AWS4-HMAC-SHA256\
+         &X-Amz-Credential=ASIAIOSFODNN7EXAMPLE%2F20280229%2Feu-west-1%2Frds-db%2Faws4_request\
+         &X-Amz-Date=20280229T030405Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host"
+    );
+    let with_token = format!(
+        "{start}&X-Amz-Security-Token=FwoGZXIvYXdzEXAMPLE%2F%2Btoken%3D%3D&X-Amz-Signature=\
+         3edff46811ef75c93a585896d0699f56c2712bddafce20ea40f2efa1000fb92a"
+    );
+    let without = format!(
+        "{start}&X-Amz-Signature=135ffec0debbc62d948c80bcaee8c54a9bcfb515b3ee51d633d4b37699999c31"
+    );
+    assert_eq!(make(&ctx(&conf), "AWS_SECRET_ACCESS_KEY"), Ok(with_token));
+    let open = format!("{conf}\nopen = AWS_SESSION_TOKEN");
+    assert_eq!(make(&ctx(&open), "AWS_SECRET_ACCESS_KEY"), Ok(without));
+    let open = format!("{conf}\nopen = AWS_ACCESS_KEY_ID");
+    let e = make(&ctx(&open), "AWS_SECRET_ACCESS_KEY").unwrap_err();
+    assert!(e.contains("needs AWS_ACCESS_KEY_ID"), "{e}");
+    assert!(make(&ctx(&conf), "AWS_ACCESS_KEY_ID").is_err());
+}
+
+#[test]
+fn a_database_with_aws_logins_is_one_more_place_with_one_listener() {
+    let conf = |var: &str, url: &str| GateConf::parse(&format!("bind = {var} = {url}")).unwrap();
+    let url = format!("postgres://app@{RDS}/shop?iam=eu-west-1");
+    let mut p = planned(&REAL, &conf("AWS_SECRET_ACCESS_KEY", &url));
+    assert_eq!(p.locals.len(), 1);
+    assert_eq!(p.locals[0].var, "AWS_SECRET_ACCESS_KEY");
+    let s3 = Dest {
+        scheme: Scheme::Aws,
+        ..https("s3.amazonaws.com")
+    };
+    assert!(p.ring.unlock_var(&s3, "AWS_SECRET_ACCESS_KEY").is_some());
+    crate::gate::plan::finish(&mut p, &[4242], &[]);
+    let env = |k: &str| p.env[k].as_str();
+    assert_eq!(env("PGPASSWORD"), env("AWS_SECRET_ACCESS_KEY"));
+    assert_eq!(
+        [
+            env("PGHOST"),
+            env("PGPORT"),
+            env("PGUSER"),
+            env("PGDATABASE")
+        ],
+        ["127.0.0.1", "4242", "app", "shop"]
+    );
+
+    let secrets = |var: &str| HashMap::from([(var.to_string(), SecretValue::new("k".repeat(40)))]);
+    let go = |var: &str, url: &str| {
+        plan(&secrets(var), &[], &[], &conf(var, url), &mut |n| {
+            "0".repeat(n)
+        })
+        .map(|p| p.locals.len())
+        .map_err(|e| e.to_string())
+    };
+    for (var, url, want) in [
+        (
+            "AWS_SECRET_ACCESS_KEY",
+            "postgres://app@h/d",
+            "not a database password",
+        ),
+        ("AWS_ACCESS_KEY_ID", "redis://h", "not a database password"),
+        (
+            "AWS_SECRET_ACCESS_KEY",
+            "mysql://app@h/d?iam=eu-west-1",
+            "postgres:// only",
+        ),
+        (
+            "AWS_SECRET_ACCESS_KEY",
+            "postgres://app@h/d?iam=",
+            "a region",
+        ),
+        (
+            "DB_PASSWORD",
+            "postgres://app@h/d?iam=eu-west-1",
+            "for an AWS secret",
+        ),
+    ] {
+        let e = go(var, url).unwrap_err();
+        assert!(e.contains(want), "{e}");
+    }
+    // Others call a plain password an access key.
+    assert_eq!(go("REDIS_ACCESS_KEY", "redis://h"), Ok(1));
+    assert_eq!(go("DB_SECRET_KEY", "postgres://app@h/d"), Ok(1));
+}

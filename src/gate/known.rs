@@ -1,7 +1,9 @@
 //! Well-known variables, the service each belongs to, and the calls on those
 //! services that make or reveal a key.
 
-use super::conf::{parse_bind, Bind};
+use std::sync::LazyLock;
+
+use super::conf::{covers, parse_bind, Bind};
 use super::core::Slot;
 
 /// Header names that exist to carry a key. A stand-in in any other header, in
@@ -176,6 +178,18 @@ const TABLE: &[(&[&str], &[&str])] = &[
     (&["NEWS_API_KEY", "NEWSAPI_KEY"], &["https://newsapi.org query:apiKey"]),
     (&["SHODAN_API_KEY"], &["https://api.shodan.io query:key"]),
 ];
+
+/// Is `host` one of the services above? Those have certificates from public CAs.
+pub fn is_public(host: &str) -> bool {
+    static HOSTS: LazyLock<Vec<Bind>> = LazyLock::new(|| {
+        let table = TABLE.iter().flat_map(|(_, dests)| dests.iter());
+        table
+            .chain(super::aws::HOSTS)
+            .filter_map(|d| parse_bind(d).ok())
+            .collect()
+    });
+    HOSTS.iter().any(|b| covers(&b.dest.host, host))
+}
 
 /// The built-in bindings for `var`, empty when the name says nothing.
 pub fn binds(var: &str) -> Vec<Bind> {

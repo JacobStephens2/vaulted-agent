@@ -1,6 +1,7 @@
 //! How the gate itself reaches a service: name lookup, the optional upstream
 //! proxy, and TLS that is always verified against the name it was asked for.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 #[cfg(target_os = "linux")]
 use std::net::{IpAddr, SocketAddr};
@@ -26,12 +27,19 @@ pub type TlsUp = StreamOwned<ClientConnection, TcpStream>;
 
 pub struct Net {
     conf: GateConf,
-    tls: Arc<ClientConfig>,
+    system: RootCertStore,
+    /// The certificates in each `ca =` file, in the order of the file names.
+    own: Vec<Vec<CertificateDer<'static>>>,
     roots_pem: String,
+    /// What to trust, by which of the `ca =` files count for a host.
+    trust: Mutex<HashMap<Vec<bool>, Arc<Trust>>>,
+    unjudged: Arc<ClientConfig>,
+}
+
+struct Trust {
+    tls: Arc<ClientConfig>,
     /// For [`Net::tls_judged`]. `None` when there is no trusted root at all.
     judge: Option<Arc<WebPkiServerVerifier>>,
-    unjudged: Arc<ClientConfig>,
-    /// The certificates in the `ca =` files.
     own: Vec<CertificateDer<'static>>,
 }
 
@@ -72,52 +80,73 @@ impl Net {
             pem.push_str(&to_pem(c));
         }
         roots.add_parsable_certificates(system);
-        for file in &conf.ca {
+        for ca in &conf.ca {
+            let file = &ca.path;
             let text = std::fs::read(file).map_err(|e| Error::Io {
                 path: file.into(),
                 source: e,
             })?;
-            let mut found = 0;
+            let mut found = Vec::new();
             for c in CertificateDer::pem_slice_iter(&text) {
                 let c = c.map_err(|e| Error::Message(format!("{file}: {e}")))?;
-                pem.push_str(&to_pem(&c));
-                own.push(c.clone());
-                roots
-                    .add(c)
+                if !ca.is_limited() {
+                    pem.push_str(&to_pem(&c));
+                }
+                RootCertStore::empty()
+                    .add(c.clone())
                     .map_err(|e| Error::Message(format!("{file}: {e}")))?;
-                found += 1;
+                found.push(c);
             }
-            if found == 0 {
+            if found.is_empty() {
                 return Err(Error::Message(format!("{file}: no certificate in it")));
             }
+            own.push(found);
         }
-        let mut tls = ClientConfig::builder_with_provider(provider())
+        Ok(Self {
+            conf,
+            system: roots,
+            own,
+            roots_pem: pem,
+            trust: Mutex::default(),
+            unjudged: Arc::new(unjudged()?),
+        })
+    }
+
+    /// The roots that may vouch for `host`. The few combinations there are get
+    /// kept, because making one takes a while.
+    fn trust(&self, host: &str) -> io::Result<Arc<Trust>> {
+        let which: Vec<bool> = self.conf.ca.iter().map(|c| c.vouches_for(host)).collect();
+        let mut known = self.trust.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(t) = known.get(&which) {
+            return Ok(t.clone());
+        }
+        let files = self.own.iter().zip(&which).filter(|(_, yes)| **yes);
+        let own: Vec<_> = files.flat_map(|(certs, _)| certs.clone()).collect();
+        let mut roots = self.system.clone();
+        roots.add_parsable_certificates(own.clone());
+        // Session tickets are per host in rustls, so resumption is safe here.
+        let tls = ClientConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
-            .map_err(|e| Error::Message(format!("gate: {e}")))?
+            .map_err(io::Error::other)?
             .with_root_certificates(roots.clone())
             .with_no_client_auth();
         let judge = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider())
             .build()
             .ok();
-        let unjudged = unjudged()?;
-        // Session tickets are per host in rustls, so resumption is safe here.
-        tls.alpn_protocols = Vec::new();
-        Ok(Self {
-            conf,
-            tls: Arc::new(tls),
-            roots_pem: pem,
-            judge,
-            unjudged: Arc::new(unjudged),
-            own,
-        })
+        let tls = Arc::new(tls);
+        let t = Arc::new(Trust { tls, judge, own });
+        known.insert(which, t.clone());
+        Ok(t)
     }
 
     pub fn conf(&self) -> &GateConf {
         &self.conf
     }
 
-    /// The roots the gate trusts, for the CA bundle the agent gets: hosts that
-    /// are tunnelled untouched still have to verify.
+    /// Roots for the CA bundle the agent gets: hosts that are tunnelled
+    /// untouched still have to verify. A `ca =` file that is only `for` some
+    /// hosts is not among them, as a bundle cannot say that. The agent reaches
+    /// those hosts through the gate, if they are bound.
     pub fn roots_pem(&self) -> &str {
         &self.roots_pem
     }
@@ -157,7 +186,7 @@ impl Net {
     pub fn tls(&self, host: &str, tcp: TcpStream) -> io::Result<TlsUp> {
         let name = ServerName::try_from(host.to_string())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad server name"))?;
-        handshake(self.tls.clone(), name, tcp)
+        handshake(self.trust(host)?.tls.clone(), name, tcp)
     }
 
     /// Like [`Net::tls`], for database protocols, whose `sslmode` can ask for
@@ -172,12 +201,32 @@ impl Net {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad server name"))?;
         let s = handshake(self.unjudged.clone(), name.clone(), tcp)?;
         let proof = match s.conn.peer_certificates() {
-            Some([cert, rest @ ..]) => self.judge(host, &name, cert, rest),
+            Some([cert, rest @ ..]) => self.trust(host)?.judge(host, &name, cert, rest),
             _ => Proof::Nothing("no certificate".into()),
         };
         Ok((s, proof))
     }
 
+    /// The account at the other end of `tcp`, if that end is on this machine
+    /// and the system tells (Linux). `host` is the name `tcp` was opened for.
+    ///
+    /// A loopback address alone proves nothing: when the real server is down,
+    /// any account, the agent's too, can listen on its port. A login step that
+    /// shows the key to the server needs an answer from here that is not the
+    /// agent's account.
+    pub fn local_owner(&self, host: &str, tcp: &TcpStream) -> Option<u32> {
+        // Through the proxy, the other end is the proxy.
+        if self.conf.upstream_proxy.is_some()
+            && !super::conf::is_loopback(host)
+            && !self.conf.resolve.contains_key(host)
+        {
+            return None;
+        }
+        peer_uid(tcp)
+    }
+}
+
+impl Trust {
     fn judge(
         &self,
         host: &str,
@@ -219,27 +268,9 @@ impl Net {
             }
         }
     }
-
-    /// The account at the other end of `tcp`, if that end is on this machine
-    /// and the system tells (Linux). `host` is the name `tcp` was opened for.
-    ///
-    /// A loopback address alone proves nothing: when the real server is down,
-    /// any account, the agent's too, can listen on its port. A login step that
-    /// shows the key to the server needs an answer from here that is not the
-    /// agent's account.
-    pub fn local_owner(&self, host: &str, tcp: &TcpStream) -> Option<u32> {
-        // Through the proxy, the other end is the proxy.
-        if self.conf.upstream_proxy.is_some()
-            && !super::conf::is_loopback(host)
-            && !self.conf.resolve.contains_key(host)
-        {
-            return None;
-        }
-        peer_uid(tcp)
-    }
 }
 
-/// A client that takes any certificate and leaves it to [`Net::judge`].
+/// A client that takes any certificate and leaves it to [`Trust::judge`].
 fn unjudged() -> Result<ClientConfig> {
     let mut tls = ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
@@ -272,7 +303,7 @@ fn handshake(
 }
 
 /// Checks that the server holds the key of its certificate and leaves the
-/// certificate itself to [`Net::judge`].
+/// certificate itself to [`Trust::judge`].
 #[derive(Debug)]
 struct KeyOnly(Arc<rustls::crypto::CryptoProvider>);
 
@@ -829,7 +860,7 @@ mod tests {
         let none = Net::new(GateConf::default()).unwrap();
         let judge = |net: &Net, host: &str, cert: &CertificateDer<'_>| {
             let name = ServerName::try_from(host.to_string()).unwrap();
-            net.judge(host, &name, cert, &[])
+            net.trust(host).unwrap().judge(host, &name, cert, &[])
         };
         for (cert, host, want) in [
             (by_ca(&["db.internal"], "x"), "db.internal", Proof::Name),
@@ -849,5 +880,31 @@ mod tests {
             assert!(matches!(judge(&none, host, &cert), Proof::Nothing(_)));
         }
         assert_eq!(end_point(own.der()).unwrap().len(), 32);
+
+        // A CA, and a certificate that is listed itself, count for the hosts
+        // they are listed for.
+        let mut names = vec!["db.internal", "api.openai.com", "db.rds.amazonaws.com"];
+        let all = by_ca(&names, "x");
+        names.push("db2.internal");
+        for (scope, proved, in_bundle) in [
+            ("", &["db.internal", "db2.internal"][..], true),
+            (" for db.internal", &["db.internal"], false),
+            (
+                " for DB.internal, *.rds.amazonaws.com",
+                &["db.internal", "db.rds.amazonaws.com"],
+                false,
+            ),
+            (" for *", &names, true),
+        ] {
+            let line = format!("ca = {}{scope}", file.path().display());
+            let net = Net::new(GateConf::parse(&line).unwrap()).unwrap();
+            for host in &names {
+                let known = !matches!(judge(&net, host, &all), Proof::Nothing(_));
+                assert_eq!(known, proved.contains(host), "{host}{scope}");
+                let known = !matches!(judge(&net, host, own.der()), Proof::Nothing(_));
+                assert_eq!(known, proved.contains(host), "{host}{scope}");
+            }
+            assert_eq!(net.roots_pem().contains(&to_pem(ca.der())), in_bundle);
+        }
     }
 }

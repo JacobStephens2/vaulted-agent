@@ -153,8 +153,12 @@ impl Gate {
             Err(e) => self.error(&e.to_string()),
         }
         if let Some((a, g)) = self.uids {
-            if let Err(e) = account::trusted_by(&file, a, g) {
-                self.error(&e.to_string());
+            let cas = self.conf.iter().flat_map(|c| &c.ca);
+            let files: Vec<_> = cas.map(|c| c.path.clone().into()).chain([file]).collect();
+            for f in files {
+                if let Err(e) = account::trusted_by(&f, a, g) {
+                    self.error(&e.to_string());
+                }
             }
         }
     }

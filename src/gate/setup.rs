@@ -52,6 +52,7 @@ const STARTER_CONF: &str = "\
 # bind = CORP_API_KEY = https://api.example.com
 # bind = CORP_API_KEY = https://api.example.com header:X-Corp-Key
 # bind = DB_PASSWORD = postgres://app@db.internal:5432/app?sslmode=verify-full
+# bind = AWS_SECRET_ACCESS_KEY = postgres://app@db1.x.eu-west-1.rds.amazonaws.com/app?iam=eu-west-1
 # bind = CACHE_PASSWORD = redis://default@cache.internal:6379
 # bind = DEPLOY_KEY = ssh://git@github.com
 # known_host = github.com ssh-ed25519 AAAA...
@@ -60,7 +61,13 @@ const STARTER_CONF: &str = "\
 # open = AWS_REGION
 #
 # The gate's own way out:
-# ca = /etc/vaulted-agent/extra-ca.pem
+# Extra roots. A plain line counts for all hosts but the public services the
+# gate knows by itself (api.openai.com, github.com, *.amazonaws.com, ...); behind
+# a proxy that opens TLS, say `for *`. A file named `for` some hosts counts for
+# those only, and only when the gate connects: the agent's own programs do not
+# trust it.
+# ca = /etc/vaulted-agent/corp-ca.pem
+# ca = /etc/vaulted-agent/rds.pem for *.rds.amazonaws.com
 # upstream_proxy = http://proxy.internal:3128
 ";
 
