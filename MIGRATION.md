@@ -22,7 +22,7 @@
 
 `sudo vaulted-agent setup gate --off` puts file ownership and `service_user` back.
 
-# Migration: a Bitwarden reference with a newline is rejected (unreleased)
+# Migration: a Bitwarden reference with a newline is rejected (v0.4.27)
 
 **Behaviour change.** A Bitwarden reference containing a newline or a carriage
 return used to parse. `name:` and `project:` kept the whole tail, including
@@ -33,7 +33,7 @@ Parsing now rejects it. The fault names the accepted forms (`UUID`,
 reference. The Manifest check fails before lookup. `secrets get` prints the
 same fault without a variable.
 
-# Migration: a malformed Bitwarden reference no longer echoes its text (unreleased)
+# Migration: a malformed Bitwarden reference no longer echoes its text (v0.4.27)
 
 **Behaviour change.** A malformed Bitwarden reference used to be printed back
 in the fault. `bad bitwarden ref <text>` was the usual shape, and a
@@ -292,7 +292,7 @@ refresh. `va update` (or a reinstall) is the way off that writer.
 `va update` downloads a GitHub release asset for this OS/arch and overwrites
 the running launcher (`current_exe`, usually `/usr/local/bin/vaulted-agent`).
 Default target is `VAULTED_AGENT_VERSION`, else the latest GitHub release.
-`va update v0.4.26` pins. `--check` and `--dry-run` write nothing.
+`va update v0.4.27` pins. `--check` and `--dry-run` write nothing.
 
 This is not `install.sh`. Existing Harnesses, manifests, and token files stay
 put; newer updaters add missing Harnesses as described above. If the binary

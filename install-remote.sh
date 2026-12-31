@@ -43,13 +43,13 @@ REPO="${VAULTED_AGENT_REPO:-$DEFAULT_REPO}"
 # Default pin. Overridden by VAULTED_AGENT_VERSION=... or "latest".
 # scripts/release.sh prepare bumps it. Must match a published GitHub release
 # tag (and Cargo.toml version).
-DEFAULT_VERSION="v0.4.26"
+DEFAULT_VERSION="v0.4.27"
 # sha256 of the GitHub tag archive for DEFAULT_VERSION:
 #   ${DEFAULT_REPO}/archive/refs/tags/${DEFAULT_VERSION}.tar.gz
 # The tag's own copy of this file cannot know its archive's digest, so prepare
 # empties it and deploy-site records it once the tag exists. Empty refuses the
 # default archive. Caller-supplied versions are not checked against it.
-DEFAULT_ARCHIVE_SHA256="51f43756cbb7bbad6f0eb74c74f0f2ea22dea6928e89147fa405a04ff36c4ad7"
+DEFAULT_ARCHIVE_SHA256="4081837555ef4ed585fa2ce87316d1276fcb40675821a3271a31a1f13d77468b"
 VERSION="${VAULTED_AGENT_VERSION:-$DEFAULT_VERSION}"
 GITHUB_API="${GITHUB_API:-https://api.github.com}"
 GITHUB="${GITHUB:-https://github.com}"
