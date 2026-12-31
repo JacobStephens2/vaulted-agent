@@ -42,6 +42,11 @@ pub type Headers = Vec<(String, Vec<u8>)>;
 /// inline, 50 MB before base64.
 pub const LARGEST_BODY: usize = 80 << 20;
 
+/// How long after now a signature may be good, in seconds. An agent can date a
+/// request as it likes, and somewhere a service may repeat or log it. It goes
+/// out at once, so it needs no more than what clocks may differ by.
+const LONGEST: u64 = 3600;
+
 /// What the proxy does with the body.
 pub enum BodyMode {
     AsIs,
@@ -116,6 +121,13 @@ fn sign_v4(
     // What the signature may have taken the body to be.
     const UNSIGNED: &str = "UNSIGNED-PAYLOAD";
     let payloads = match header(headers, "x-amz-content-sha256")? {
+        // Whether the call makes a key is judged by the body that is sent. The
+        // signature must not be good for another one.
+        Some(h)
+            if h.len() == 64 && body.is_some_and(|b| !h.eq_ignore_ascii_case(&v4::sha256(b))) =>
+        {
+            return Err("x-amz-content-sha256 is the hash of another body".into());
+        }
         Some(h) => vec![h],
         None => {
             let mut p: Vec<String> = v4::param(query, "X-Amz-Content-Sha256")?
@@ -158,6 +170,7 @@ fn sign_v4(
         may_make_keys(ctx, to, &call)?;
     }
 
+    limit_time(&claim, target)?;
     let id = real_id(ctx, &at, &claim.id)?;
     put_token(ctx, to, target, headers)?;
     claim.drop_unsteady();
@@ -212,13 +225,32 @@ fn sign_v4(
     }
 }
 
+/// Let nothing be signed that is good for long after the session, see [`LONGEST`].
+fn limit_time(claim: &v4::Claim, target: &mut String) -> Result<(), String> {
+    let latest = v4::now() + LONGEST;
+    let date = v4::seconds(&claim.date).ok_or("the date of the AWS signature is not valid")?;
+    if date > latest {
+        return Err(format!(
+            "the request is dated {}, which is in the future. Is the clock right?",
+            claim.date
+        ));
+    }
+    let query = target.split_once('?').map_or("", |(_, q)| q);
+    if let Some(asked) = v4::param(query, "X-Amz-Expires")? {
+        if claim.presigned && asked.parse().map_or(true, |s: u64| s > latest - date) {
+            set_params(target, &[("X-Amz-Expires", &(latest - date).to_string())]);
+        }
+    }
+    Ok(())
+}
+
 fn sign_v2(
     ctx: &Ctx,
     to: &Dest,
     method: &str,
     target: &mut String,
     headers: &mut Headers,
-    claim: v2::Claim,
+    mut claim: v2::Claim,
 ) -> Result<BodyMode, String> {
     let at = aws(to);
     let found = claim
@@ -240,6 +272,7 @@ fn sign_v2(
         .ok_or_else(|| not_known(&claim.id))?;
     let id = real_id(ctx, &at, &claim.id)?;
     put_token(ctx, to, target, headers)?;
+    claim.end_by(v4::now() + LONGEST);
     let text = claim
         .readings(method, target, headers, &to.host)?
         .swap_remove(reading);
@@ -341,6 +374,19 @@ fn somebodys_code(host: &str) -> bool {
         || host
             .split('.')
             .any(|l| l == "execute-api" || l.starts_with("appsync"))
+}
+
+/// Is this a name Amazon gives out, for itself or for a customer?
+fn amazons(host: &str) -> bool {
+    [
+        ".amazonaws.com",
+        ".amazonaws.com.cn",
+        ".amazonaws.eu",
+        ".api.aws",
+        ".on.aws",
+    ]
+    .iter()
+    .any(|s| host.ends_with(s))
 }
 
 /// Is this one of Amazon's own services? None of them repeats a login, so a

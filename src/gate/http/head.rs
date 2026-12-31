@@ -166,9 +166,11 @@ pub fn set(h: &mut Headers, name: &str, value: impl Into<Vec<u8>>) {
 }
 
 /// Remove what is meant for this hop only, including what `Connection` names.
-/// `Transfer-Encoding` goes too: each side is framed anew.
+/// `Transfer-Encoding` goes too: each side is framed anew. `Content-Length` and
+/// `Host` stay even if named: without them the message would be another one.
 pub fn strip_hop(h: &mut Headers) {
-    let named = words(h, "connection");
+    let mut named = words(h, "connection");
+    named.retain(|n| !["content-length", "host"].contains(&n.as_str()));
     h.retain(|(n, _)| {
         let n = n.to_ascii_lowercase();
         !named.contains(&n)

@@ -496,6 +496,120 @@ fn calls_that_answer_with_a_key_are_refused() {
     }
 }
 
+/// A request with a version 2 signature that ends at `expires`.
+fn signed_v2(host: &str, target: &str, expires: u64) -> Req {
+    let text = format!("GET\n\n\n{expires}\n{target}");
+    let signature = v4::encode(v2::signature(SECRET.as_bytes(), &text).as_bytes(), false);
+    Req {
+        host: host.into(),
+        method: "GET".into(),
+        target: format!("{target}?AWSAccessKeyId={ID}&Signature={signature}&Expires={expires}"),
+        headers: vec![("host".into(), host.into())],
+        body: Vec::new(),
+    }
+}
+
+#[test]
+fn a_version_2_signature_goes_only_where_it_says() {
+    // It does not cover the host. Whoever sees it can use it at S3, so it must
+    // not reach a stranger, nor S3 for another bucket: the error repeats it.
+    let ctx = ctx("bind = AWS_SECRET_ACCESS_KEY = aws://*.amazonaws.com\n\
+                   bind = AWS_SECRET_ACCESS_KEY = aws://minio.internal\n");
+    for host in [
+        "abc.execute-api.us-east-1.amazonaws.com",
+        "s3.execute-api.us-east-1.amazonaws.com",
+        "dynamodb.us-east-1.amazonaws.com",
+        "mine.s3.amazonaws.com",
+        "mine.s3.dualstack.us-east-1.amazonaws.com",
+    ] {
+        refused(&mut signed_v2(host, "/victim/x", 1767323105), &ctx);
+    }
+    for host in [
+        "s3.amazonaws.com",
+        "s3-eu-west-1.amazonaws.com",
+        "s3.eu-west-1.amazonaws.com",
+        "minio.internal",
+    ] {
+        signed_v2(host, "/buck/x", 1767323105).sign(&ctx).unwrap();
+    }
+}
+
+#[test]
+fn no_signature_outlives_the_session_for_long() {
+    let ctx = ctx("");
+    let now = v4::now();
+    let mut r = signed_v2("s3.amazonaws.com", "/buck/x", 4102444800);
+    r.sign(&ctx).unwrap();
+    let (_, query) = r.target.split_once('?').unwrap();
+    let until: u64 = v4::param(query, "Expires")
+        .unwrap()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((now + 3600..now + 3660).contains(&until), "{until}");
+
+    // Presigned an age ago for an age: what is over already stays over.
+    let long = |date: &str, seconds: &str| {
+        let query = format!(
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={ID}%2F{}%2Fus-east-1%2Fs3%2F\
+             aws4_request&X-Amz-Date={date}&X-Amz-Expires={seconds}&X-Amz-SignedHeaders=host",
+            &date[..8]
+        );
+        let headers = vec![("host".to_string(), b"b.s3.amazonaws.com".to_vec())];
+        let mut target = format!("/x?{query}&X-Amz-Signature={}", "0".repeat(64));
+        let c = v4::Claim::read(&target[3..], &headers).unwrap().unwrap();
+        let how = v4::readings().next().unwrap();
+        let signed = ["host".to_string()];
+        let hash =
+            v4::canonical_hash(how, "GET", &target, &headers, &signed, "UNSIGNED-PAYLOAD").unwrap();
+        let signature = c.signature(&c.signing_key(SECRET.as_bytes()), &hash);
+        target = format!("/x?{query}&X-Amz-Signature={signature}");
+        Req {
+            host: "b.s3.amazonaws.com".into(),
+            method: "GET".into(),
+            target,
+            headers,
+            body: Vec::new(),
+        }
+    };
+    let mut r = long("20260102T030405Z", "604800000");
+    r.sign(&ctx).unwrap();
+    let got = v4::param(r.target.split_once('?').unwrap().1, "X-Amz-Expires").unwrap();
+    let until = v4::seconds("20260102T030405Z").unwrap() + got.unwrap().parse::<u64>().unwrap();
+    assert!((now + 3600..now + 3660).contains(&until), "{until}");
+
+    // One made for later would be good at any time the agent likes.
+    let e = refused(&mut long("20990102T030405Z", "60"), &ctx);
+    assert!(e.contains("in the future"), "{e}");
+    assert_eq!(v4::seconds("20240229T235959Z"), Some(1709251199));
+    assert_eq!(v4::seconds("20260102T0304zzZ"), None);
+}
+
+#[test]
+fn the_body_that_is_checked_is_the_one_that_is_signed() {
+    // At an address of the agent's own, a program would take the signature for
+    // the other body to STS.
+    let host = "abc.execute-api.us-east-1.amazonaws.com";
+    let other = v4::sha256(b"Action=AssumeRole&RoleArn=x");
+    let form = ("content-type", "application/x-www-form-urlencoded");
+    let hash = [form, ("x-amz-content-sha256", other.as_str())];
+    let body = "Action=GetCallerIdentity";
+    let mut r = signed_by_agent("sts", host, "/", &hash, body);
+    // Sign it for the hash in the header.
+    let claim = v4::Claim::read("", &r.headers).unwrap().unwrap();
+    let how = v4::readings().next().unwrap();
+    let text = v4::canonical_hash(how, "POST", "/", &r.headers, &claim.signed, &other).unwrap();
+    let signature = claim.signature(&claim.signing_key(SECRET.as_bytes()), &text);
+    let auth = String::from_utf8_lossy(&r.headers.last().unwrap().1).into_owned();
+    set_header(
+        &mut r.headers,
+        "authorization",
+        auth.replace(&claim.signature, &signature),
+    );
+    let e = refused(&mut r, &ctx(""));
+    assert!(e.contains("another body"), "{e}");
+}
+
 #[test]
 fn a_session_token_does_not_go_to_somebodys_code() {
     let host = "abc.execute-api.us-east-1.amazonaws.com";

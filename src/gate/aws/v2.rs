@@ -4,7 +4,7 @@
 use ring::hmac;
 
 use super::v4::{decode, param, set_param};
-use super::{has, header, params, Headers};
+use super::{amazons, has, header, params, somebodys_code, Headers};
 use crate::gate::scrub::b64;
 
 /// Query parameters that are part of what is signed.
@@ -79,9 +79,17 @@ impl Claim {
         )
     }
 
-    /// Every string this request may stand for. The bucket belongs in front of
-    /// the path when it is part of the host name, and only the service knows
-    /// where in the name it ends, so each possible bucket is one reading.
+    /// A presigned address may be good for years, and works from anywhere once
+    /// signed with the key. Make it end at `latest`.
+    pub fn end_by(&mut self, latest: u64) {
+        if let Some(e) = &mut self.expires {
+            if e.parse().map_or(true, |e: u64| e > latest) {
+                *e = latest.to_string();
+            }
+        }
+    }
+
+    /// Every string this request may stand for, see [`buckets`].
     pub fn readings(
         &self,
         method: &str,
@@ -139,15 +147,13 @@ impl Claim {
             0 => String::new(),
             _ => format!("?{}", sub.join("&")),
         };
+        let buckets = buckets(host)?;
         // boto3 asks for /bucket and signs /bucket/.
-        let slash = format!("{head}{path}/{sub}");
-        Ok(std::iter::once(String::new())
-            .chain(
-                host.match_indices('.')
-                    .map(|(i, _)| format!("/{}", &host[..i])),
-            )
+        let slash = buckets[0].is_empty().then(|| format!("{head}{path}/{sub}"));
+        Ok(buckets
+            .iter()
             .map(|bucket| format!("{head}{bucket}{path}{sub}"))
-            .chain([slash])
+            .chain(slash)
             .collect())
     }
 
@@ -157,8 +163,37 @@ impl Claim {
             super::set_header(headers, "authorization", format!("AWS {id}:{signature}"));
         } else if let Some((path, query)) = target.split_once('?') {
             let query = set_param(query, "AWSAccessKeyId", id);
+            let query = set_param(
+                &query,
+                "Expires",
+                self.expires.as_deref().unwrap_or_default(),
+            );
             *target = format!("{path}?{}", set_param(&query, "Signature", signature));
         }
+    }
+}
+
+/// What belongs in front of the path, because the bucket is in the host name:
+/// `/bucket`, or nothing.
+///
+/// The host is not signed, so a signature that reaches anyone but S3, or S3 for
+/// another bucket, which repeats it in its error, can be used elsewhere. At
+/// Amazon the name says which bucket it is. Other hosts are there because
+/// `gate.conf` names them, and only they know where the bucket ends.
+fn buckets(host: &str) -> Result<Vec<String>, String> {
+    if !amazons(host) {
+        let ends = host.match_indices('.').map(|(i, _)| i);
+        let named = ends.map(|i| format!("/{}", &host[..i]));
+        return Ok(std::iter::once(String::new()).chain(named).collect());
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let s3 = |l: &&str| *l == "s3" || l.starts_with("s3-");
+    match labels.iter().rposition(s3) {
+        Some(0) if !somebodys_code(host) => Ok(vec![String::new()]),
+        Some(n) if !somebodys_code(host) => Ok(vec![format!("/{}", labels[..n].join("."))]),
+        _ => Err(format!(
+            "AWS signature version 2 is for S3 only, and {host} is not S3"
+        )),
     }
 }
 

@@ -322,7 +322,9 @@ const KEY_MAKING: &[(&str, &str, &str)] = &[
     ("slack.com", "*", "/api/apps.manifest.create"),
     ("*.sendgrid.com", "W", "/v3/api_keys/**"),
     ("api.resend.com", "W", "/api-keys"),
-    ("*.twilio.com", "W", "/2010-04-01/accounts"),
+    // An account is shown with its token, a subaccount too.
+    ("*.twilio.com", "*", "/2010-04-01/accounts"),
+    ("*.twilio.com", "*", "/2010-04-01/accounts/*"),
     ("*.twilio.com", "W", "/2010-04-01/accounts/*/keys"),
     ("*.twilio.com", "W", "/2010-04-01/accounts/*/signingkeys"),
     ("*.twilio.com", "W", "/2010-04-01/accounts/*/tokens"),
@@ -351,6 +353,15 @@ pub fn makes_a_key(host: &str, method: &str, target: &str) -> bool {
         };
         host_ok && (write || *m == "*") && paths.iter().any(|path| matches(p, path))
     })
+}
+
+/// Can a stranger read the address of this request? Whoever owns a bucket on
+/// Google Cloud Storage can have the addresses it is asked for written down,
+/// query and all, and has only to name it in the path.
+pub fn logs_addresses(host: &str, target: &str) -> bool {
+    host.ends_with(".googleapis.com")
+        && (host.split('.').any(|l| l.contains("storage"))
+            || readings(target).iter().flatten().any(|s| s == "storage"))
 }
 
 fn matches(pattern: &str, path: &[String]) -> bool {
@@ -511,6 +522,8 @@ mod tests {
             ),
             ("registry.npmjs.org", "PUT", "/-/user/org.couchdb.user:me"),
             ("api.stripe.com", "POST", "/v1/ephemeral_keys"),
+            ("api.twilio.com", "GET", "/2010-04-01/Accounts.json"),
+            ("api.twilio.com", "GET", "/2010-04-01/Accounts/AC1.json"),
         ] {
             assert!(makes_a_key(host, method, target), "{method} {host}{target}");
         }
@@ -531,6 +544,11 @@ mod tests {
             ("gitlab.com", "GET", "/api/v4/projects/7/access_tokens"),
             ("registry.npmjs.org", "PUT", "/my-package"),
             ("slack.com", "POST", "/api/chat.postMessage"),
+            (
+                "api.twilio.com",
+                "POST",
+                "/2010-04-01/Accounts/AC1/Messages.json",
+            ),
         ] {
             assert!(
                 !makes_a_key(host, method, target),
