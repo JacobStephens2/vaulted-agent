@@ -5,6 +5,9 @@
 //! log in with the key, and pass everything on, masking the key in what the
 //! server says.
 //!
+//! The way from the client is loopback and needs no TLS, but many programs insist
+//! on it, so it is there for those that ask, with the session's certificate.
+//!
 //! What the server learns about the key depends on how sure the gate is of it:
 //!
 //! | login          | shows the server           | used                          |
@@ -37,7 +40,7 @@ use std::time::Duration;
 
 use ring::{digest, hmac, pbkdf2};
 
-use super::net::{self, Proof, UpRead, UpWrite};
+use super::net::{self, Proof, ReadHalf, WriteHalf};
 use super::plan::Local;
 use super::scrub::{b64, unb64, Patterns, Scrubber};
 use super::Shared;
@@ -58,8 +61,15 @@ const MAX_ROUNDS: u32 = 5_000_000;
 pub fn serve(ctx: Shared, listener: TcpListener, local: Local) {
     let salt = random::<16>();
     let patterns = ctx.ring.scrubber_for(&local.bind.dest);
+    let mut tls = (*ctx.local_tls).clone();
+    // What clients that start with TLS at once (version 17) insist on.
+    tls.alpn_protocols = vec![b"postgresql".to_vec()];
+    tls.send_tls13_tickets = 0;
+    let tls = Arc::new(tls);
     let door = Arc::new(Door {
         patterns,
+        tied: net::certificate_of(&tls).and_then(|c| net::end_point(&c)),
+        tls,
         stand_in: Keys::new(&salted(local.stand_in.as_bytes(), &salt, ROUNDS)),
         salt,
         ctx,
@@ -89,6 +99,9 @@ struct Door {
     patterns: Patterns,
     salt: [u8; 16],
     stand_in: Keys,
+    /// For clients that want TLS even here, and what ties a login to it.
+    tls: Arc<rustls::ServerConfig>,
+    tied: Option<Vec<u8>>,
     /// The last login, kept because deriving it takes thousands of rounds.
     login: Mutex<Option<Arc<Login>>>,
     /// Cancel keys of the sessions now open.
@@ -117,9 +130,16 @@ impl From<io::Error> for Fail {
     }
 }
 
+/// A client, plain or TLS.
+struct Agent {
+    r: ReadHalf,
+    w: WriteHalf,
+    tls: bool,
+}
+
 struct Upstream {
-    r: UpRead,
-    w: UpWrite,
+    r: ReadHalf,
+    w: WriteHalf,
     /// What is wrong with the link, if its other end is not proven to be the
     /// right server.
     doubt: Option<String>,
@@ -143,12 +163,17 @@ enum Opening {
 }
 
 impl Door {
-    fn session(&self, mut agent: TcpStream) -> io::Result<()> {
+    fn session(&self, agent: TcpStream) -> io::Result<()> {
         agent.set_nodelay(true)?;
         agent.set_read_timeout(Some(LOGIN))?;
-        let params = match opening(&mut agent)? {
+        let (mut agent, opening) = self.open(agent)?;
+        let params = match opening {
             Opening::Start(p) => p,
-            Opening::Cancel(key) => return self.cancel(key),
+            Opening::Cancel(key) => {
+                let done = self.cancel(key);
+                agent.w.close();
+                return done;
+            }
         };
         if !self.admit(&mut agent)? {
             let text = format!(
@@ -175,10 +200,48 @@ impl Door {
         self.relay(agent, up, patterns)
     }
 
+    /// Answer the client up to its startup packet, with TLS if it wants that.
+    fn open(&self, sock: TcpStream) -> io::Result<(Agent, Opening)> {
+        // TLS at once: its first byte could only start an impossibly long packet.
+        let mut first = [0];
+        sock.peek(&mut first)?;
+        let mut tls = first == [0x16];
+        let plain = |s| net::split_tcp(s);
+        let secure = |s| net::accept_tls(self.tls.clone(), s);
+        let (mut r, mut w) = if tls { secure(sock)? } else { plain(sock)? };
+        // One request each for TLS and Kerberos, then the real one.
+        for _ in 0..3 {
+            let (code, rest) = first_packet(&mut r)?;
+            match code {
+                SSL_REQUEST if !tls => {
+                    w.write_all(b"S")?;
+                    // Nothing is buffered here: what was sent too early is not TLS.
+                    (r, w) = secure(w.socket().try_clone()?)?;
+                    tls = true;
+                }
+                GSS_REQUEST if !tls => w.write_all(b"N")?,
+                CANCEL_REQUEST => {
+                    let key = rest.as_slice().try_into().map_err(|_| broken())?;
+                    return Ok((Agent { r, w, tls }, Opening::Cancel(key)));
+                }
+                version => {
+                    let params = start_packet(&mut w, version, &rest)?;
+                    return Ok((Agent { r, w, tls }, Opening::Start(params)));
+                }
+            }
+        }
+        Err(broken())
+    }
+
     /// Does the client know the stand-in? Nothing goes to the server before.
-    fn admit(&self, agent: &mut TcpStream) -> io::Result<bool> {
-        agent.write_all(&auth(10, b"SCRAM-SHA-256\0\0"))?;
-        let Some(first) = sasl_first(&password_message(agent)?) else {
+    fn admit(&self, agent: &mut Agent) -> io::Result<bool> {
+        let tied = self.tied.as_deref().filter(|_| agent.tls);
+        let offer: &[u8] = match tied {
+            Some(_) => b"SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0",
+            None => b"SCRAM-SHA-256\0\0",
+        };
+        agent.w.write_all(&auth(10, offer))?;
+        let Some(first) = sasl_first(&password_message(&mut agent.r)?, tied) else {
             return Ok(false);
         };
         let nonce = format!("{}{}", first.nonce, nonce());
@@ -186,18 +249,19 @@ impl Door {
             "r={nonce},s={},i={ROUNDS}",
             String::from_utf8_lossy(&b64(&self.salt))
         );
-        agent.write_all(&auth(11, ask.as_bytes()))?;
-        let last = password_message(agent)?;
+        agent.w.write_all(&auth(11, ask.as_bytes()))?;
+        let last = password_message(&mut agent.r)?;
         let Some((bare, proof)) = split_proof(&last) else {
             return Ok(false);
         };
-        let flag = String::from_utf8_lossy(&b64(first.flag.as_bytes())).into_owned();
         let all = format!("{},{ask},{bare}", first.bare);
-        if bare != format!("c={flag},r={nonce}") || !self.stand_in.check(&all, &proof) {
+        if bare != format!("c={},r={nonce}", first.tied) || !self.stand_in.check(&all, &proof) {
             return Ok(false);
         }
         let signed = b64(&self.stand_in.server_signature(&all));
-        agent.write_all(&auth(12, &[b"v=", &signed[..]].concat()))?;
+        agent
+            .w
+            .write_all(&auth(12, &[b"v=", &signed[..]].concat()))?;
         Ok(true)
     }
 
@@ -307,7 +371,7 @@ impl Door {
     /// Connect and log in with the key. Returns when the server has said yes.
     fn log_in(
         &self,
-        agent: &mut TcpStream,
+        agent: &mut Agent,
         params: Params,
     ) -> Result<(Upstream, Option<Arc<Login>>), Fail> {
         let own = get(&params, b"user").unwrap_or_default().to_vec();
@@ -325,7 +389,7 @@ impl Door {
                     if login.is_none() && self.option("require_auth").is_some() {
                         self.need("none", &up, false)?;
                     }
-                    agent.write_all(&auth(0, b""))?;
+                    agent.w.write_all(&auth(0, b""))?;
                     return Ok((up, login));
                 }
                 (3, None) => {
@@ -363,7 +427,7 @@ impl Door {
     fn scram(
         &self,
         up: &mut Upstream,
-        agent: &mut TcpStream,
+        agent: &mut Agent,
         role: &[u8],
         offered: &[u8],
     ) -> Result<Arc<Login>, Fail> {
@@ -424,7 +488,7 @@ impl Door {
     }
 
     /// The next login request from the server: its code and data.
-    fn next_step(&self, up: &mut Upstream, agent: &mut TcpStream) -> Result<(u32, Vec<u8>), Fail> {
+    fn next_step(&self, up: &mut Upstream, agent: &mut Agent) -> Result<(u32, Vec<u8>), Fail> {
         loop {
             let (kind, mut body) = read_message(&mut up.r)?;
             match kind {
@@ -436,7 +500,7 @@ impl Door {
                 b'E' => return Err(Fail::Server(self.explain(body))),
                 b'N' => {
                     self.patterns.mask_all(&mut body);
-                    agent.write_all(&message(b'N', &body))?;
+                    agent.w.write_all(&message(b'N', &body))?;
                 }
                 _ => return Err(protocol("it sent an unexpected message during the login")),
             }
@@ -562,21 +626,22 @@ impl Door {
     }
 
     /// Pass everything on until either side ends.
-    fn relay(&self, agent: TcpStream, up: Upstream, patterns: &Patterns) -> io::Result<()> {
+    fn relay(&self, agent: Agent, up: Upstream, patterns: &Patterns) -> io::Result<()> {
+        let (mut from, mut to) = (agent.r, agent.w);
         let Upstream { r, mut w, .. } = up;
-        for s in [&agent, w.socket()] {
+        for s in [to.socket(), w.socket()] {
             s.set_read_timeout(None)?;
             s.set_write_timeout(None)?;
         }
         let server = w.socket().try_clone()?;
-        let mut from = agent.try_clone()?;
+        let client = to.socket().try_clone()?;
         std::thread::Builder::new().spawn(move || {
             let mut buf = vec![0; 1 << 16];
             loop {
                 match from.read(&mut buf) {
                     Ok(n) if n > 0 => {
                         if w.write_all(&buf[..n]).is_err() {
-                            let _ = from.shutdown(Shutdown::Both);
+                            let _ = client.shutdown(Shutdown::Both);
                             return;
                         }
                     }
@@ -589,10 +654,11 @@ impl Door {
             door: self,
             key: None,
         };
-        if to_agent(r, &agent, patterns, &mut live).is_err() {
+        if to_agent(r, &mut to, patterns, &mut live).is_err() {
             let _ = server.shutdown(Shutdown::Both);
         }
-        agent.shutdown(Shutdown::Write)
+        to.close();
+        Ok(())
     }
 
     /// Someone wants to stop a query. Like the server, ask for the session's
@@ -636,8 +702,8 @@ impl Drop for Live<'_> {
 /// Pass on what the server sends, with keys masked inside each message, never
 /// across the border of one: the framing must stay whole.
 fn to_agent(
-    mut from: UpRead,
-    mut agent: &TcpStream,
+    mut from: ReadHalf,
+    agent: &mut WriteHalf,
     patterns: &Patterns,
     live: &mut Live,
 ) -> io::Result<()> {
@@ -709,58 +775,52 @@ fn protocol(what: &str) -> Fail {
 
 // Messages.
 
-/// Read up to the client's startup packet, declining encryption: this is
-/// loopback, and the way to the server has its own.
-fn opening(agent: &mut TcpStream) -> io::Result<Opening> {
-    let bad = || io::Error::from(io::ErrorKind::InvalidData);
-    // One request each for TLS and Kerberos, then the real one.
-    for _ in 0..3 {
-        let mut len = [0; 4];
-        agent.read_exact(&mut len)?;
-        let len = u32::from_be_bytes(len) as usize;
-        if !(8..=10_000).contains(&len) {
-            return Err(bad());
-        }
-        let mut body = vec![0; len - 4];
-        agent.read_exact(&mut body)?;
-        let (code, rest) = body.split_first_chunk::<4>().ok_or_else(bad)?;
-        let version = match u32::from_be_bytes(*code) {
-            SSL_REQUEST | GSS_REQUEST => {
-                agent.write_all(b"N")?;
-                continue;
-            }
-            CANCEL_REQUEST => return Ok(Opening::Cancel(rest.try_into().map_err(|_| bad())?)),
-            v => v,
-        };
-        if version >> 16 != 3 {
-            agent.write_all(&error_response(
-                "0A000",
-                "vaulted-agent gate: this client speaks an unknown version of the protocol",
-                "",
-            ))?;
-            return Err(bad());
-        }
-        let mut words = rest.split(|&c| c == 0).map(<[u8]>::to_vec);
-        let mut params = Params::new();
-        while let (Some(k), Some(v)) = (words.next().filter(|k| !k.is_empty()), words.next()) {
-            params.push((k, v));
-        }
-        // Newer clients can ask for more than 3.0 and must be told.
-        let extra: Vec<_> = params
-            .iter()
-            .filter(|(k, _)| k.starts_with(b"_pq_."))
-            .collect();
-        if version != V3_0 || !extra.is_empty() {
-            let mut body = [V3_0.to_be_bytes(), (extra.len() as u32).to_be_bytes()].concat();
-            for (k, _) in extra {
-                body.extend(k);
-                body.push(0);
-            }
-            agent.write_all(&message(b'v', &body))?;
-        }
-        return Ok(Opening::Start(params));
+fn broken() -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}
+
+/// One packet from before the startup, which has no type: its code and data.
+fn first_packet(r: &mut ReadHalf) -> io::Result<(u32, Vec<u8>)> {
+    let mut head = [0; 8];
+    r.read_exact(&mut head)?;
+    let [a, b, c, d, code @ ..] = head;
+    let len = u32::from_be_bytes([a, b, c, d]) as usize;
+    if !(8..=10_000).contains(&len) {
+        return Err(broken());
     }
-    Err(bad())
+    let mut rest = vec![0; len - 8];
+    r.read_exact(&mut rest)?;
+    Ok((u32::from_be_bytes(code), rest))
+}
+
+fn start_packet(agent: &mut WriteHalf, version: u32, rest: &[u8]) -> io::Result<Params> {
+    if version >> 16 != 3 {
+        agent.write_all(&error_response(
+            "0A000",
+            "vaulted-agent gate: this client speaks an unknown version of the protocol",
+            "",
+        ))?;
+        return Err(broken());
+    }
+    let mut words = rest.split(|&c| c == 0).map(<[u8]>::to_vec);
+    let mut params = Params::new();
+    while let (Some(k), Some(v)) = (words.next().filter(|k| !k.is_empty()), words.next()) {
+        params.push((k, v));
+    }
+    // Newer clients can ask for more than 3.0 and must be told.
+    let extra: Vec<_> = params
+        .iter()
+        .filter(|(k, _)| k.starts_with(b"_pq_."))
+        .collect();
+    if version != V3_0 || !extra.is_empty() {
+        let mut body = [V3_0.to_be_bytes(), (extra.len() as u32).to_be_bytes()].concat();
+        for (k, _) in extra {
+            body.extend(k);
+            body.push(0);
+        }
+        agent.write_all(&message(b'v', &body))?;
+    }
+    Ok(params)
 }
 
 fn get<'a>(params: &'a Params, name: &[u8]) -> Option<&'a [u8]> {
@@ -813,7 +873,7 @@ fn read_message(r: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
     Ok((head[0], body))
 }
 
-fn password_message(agent: &mut TcpStream) -> io::Result<Vec<u8>> {
+fn password_message(agent: &mut ReadHalf) -> io::Result<Vec<u8>> {
     match read_message(agent)? {
         (b'p', body) => Ok(body),
         _ => Err(io::ErrorKind::InvalidData.into()),
@@ -822,11 +882,12 @@ fn password_message(agent: &mut TcpStream) -> io::Result<Vec<u8>> {
 
 /// Say why, and wait a moment for the client to read it: closing on data that
 /// is still under way would throw the message away.
-fn refuse(mut agent: TcpStream, why: &[u8]) -> io::Result<()> {
-    agent.write_all(why)?;
-    agent.shutdown(Shutdown::Write)?;
-    agent.set_read_timeout(Some(Duration::from_secs(1)))?;
-    let _ = agent.read(&mut [0; 1024]);
+fn refuse(mut agent: Agent, why: &[u8]) -> io::Result<()> {
+    agent.w.write_all(why)?;
+    agent.w.close();
+    let wait = Some(Duration::from_secs(1));
+    agent.w.socket().set_read_timeout(wait)?;
+    let _ = agent.r.read(&mut [0; 1024]);
     Ok(())
 }
 
@@ -891,25 +952,31 @@ impl Keys {
 }
 
 struct SaslFirst {
-    /// `n,,` or `y,,`: no channel binding.
-    flag: String,
     bare: String,
     nonce: String,
+    /// What the client must repeat at the end about the connection it is on.
+    tied: String,
 }
 
-fn sasl_first(body: &[u8]) -> Option<SaslFirst> {
-    let rest = body.strip_prefix(b"SCRAM-SHA-256\0")?.get(4..)?;
-    let text = std::str::from_utf8(rest).ok()?;
+/// The client's first step. `tied` is the hash of the certificate if the client
+/// was offered to tie the login to it. One that could and says it was not
+/// offered is refused: someone in between has changed the offer.
+fn sasl_first(body: &[u8], tied: Option<&[u8]>) -> Option<SaslFirst> {
+    let end = body.iter().position(|&c| c == 0)?;
+    let text = std::str::from_utf8(body.get(end + 5..)?).ok()?;
     let mut parts = text.splitn(3, ',');
     let (flag, name, bare) = (parts.next()?, parts.next()?, parts.next()?);
-    if !matches!(flag, "n" | "y") {
-        return None;
-    }
+    let hash = match (&body[..end], flag, tied) {
+        (b"SCRAM-SHA-256", "n", _) | (b"SCRAM-SHA-256", "y", None) => &[],
+        (b"SCRAM-SHA-256-PLUS", "p=tls-server-end-point", Some(hash)) => hash,
+        _ => return None,
+    };
     let nonce = bare.split(',').nth(1)?.strip_prefix("r=")?;
+    let all = [format!("{flag},{name},").as_bytes(), hash].concat();
     Some(SaslFirst {
-        flag: format!("{flag},{name},"),
         bare: bare.to_string(),
         nonce: nonce.to_string(),
+        tied: String::from_utf8_lossy(&b64(&all)).into_owned(),
     })
 }
 
@@ -1078,7 +1145,7 @@ mod tests {
                 let rounds = if let How::Scram(n) = how { n } else { ROUNDS };
                 let keys = Keys::new(&salted(KEY.as_bytes(), b"salt", rounds));
                 s.write_all(&auth(10, b"SCRAM-SHA-256\0\0")).ok()?;
-                let first = sasl_first(&hear(&mut s)?).unwrap();
+                let first = sasl_first(&hear(&mut s)?, None).unwrap();
                 let ask = format!("r={}more,s=c2FsdA==,i={rounds}", first.nonce);
                 s.write_all(&auth(11, ask.as_bytes())).ok()?;
                 let (bare, proof) = split_proof(&hear(&mut s)?).unwrap();
@@ -1149,7 +1216,7 @@ mod tests {
     fn client(port: u16, password: &str) -> Result<TcpStream, String> {
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        s.write_all(&packet(&SSL_REQUEST.to_be_bytes())).unwrap();
+        s.write_all(&packet(&GSS_REQUEST.to_be_bytes())).unwrap();
         let mut no = [0];
         s.read_exact(&mut no).unwrap();
         assert_eq!(&no, b"N");
@@ -1317,6 +1384,67 @@ mod tests {
             let e = client(port, &stand_in).unwrap_err();
             assert!(e.contains(want), "{e}");
         }
+    }
+
+    #[test]
+    fn a_client_that_wants_tls_gets_it_and_can_tie_its_login_to_it() {
+        let (port, _told) = fake(How::Scram(4096), None);
+        let (port, stand_in) = gate("postgres://app@db.internal:PORT/shop", port, "", me());
+        let net = Net::new(conf::GateConf::default()).unwrap();
+        for (ask_first, plus, flag) in [
+            (true, true, "p=tls-server-end-point,,"),
+            (false, true, "p=tls-server-end-point,,"),
+            (true, false, "n,,"),
+            // Says that it was not offered PLUS. It was.
+            (true, false, "y,,"),
+        ] {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            if ask_first {
+                s.write_all(&packet(&SSL_REQUEST.to_be_bytes())).unwrap();
+                let mut yes = [0];
+                s.read_exact(&mut yes).unwrap();
+                assert_eq!(&yes, b"S");
+            }
+            let (mut s, _) = net.tls_judged("127.0.0.1", s).unwrap();
+            let hash = net::end_point(&s.conn.peer_certificates().unwrap()[0]).unwrap();
+            s.write_all(&startup(&vec![(b"user".to_vec(), b"me".to_vec())]))
+                .unwrap();
+            let offer = read_message(&mut s).unwrap().1;
+            assert!(offer[4..].starts_with(b"SCRAM-SHA-256-PLUS\0"));
+            let first = format!("{flag}n=,r=mine");
+            let name = if plus {
+                "SCRAM-SHA-256-PLUS\0"
+            } else {
+                "SCRAM-SHA-256\0"
+            };
+            let len = (first.len() as u32).to_be_bytes();
+            let body = [name.as_bytes(), &len[..], first.as_bytes()].concat();
+            s.write_all(&message(b'p', &body)).unwrap();
+            let (kind, body) = read_message(&mut s).unwrap();
+            if flag == "y,," {
+                assert_eq!(kind, b'E');
+                continue;
+            }
+            let (ask, nonce, salt, rounds) = server_first(&body[4..]).unwrap();
+            let keys = Keys::new(&salted(stand_in.as_bytes(), &salt, rounds));
+            let tied = if plus { &hash[..] } else { &[] };
+            let tied = b64(&[flag.as_bytes(), tied].concat());
+            let bare = format!("c={},r={nonce}", String::from_utf8(tied).unwrap());
+            let proof = b64(&keys.proof(&format!("n=,r=mine,{ask},{bare}")));
+            s.write_all(&message(b'p', &[bare.as_bytes(), b",p=", &proof].concat()))
+                .unwrap();
+            for _ in 0..4 {
+                assert_ne!(read_message(&mut s).unwrap().0, b'E');
+            }
+            s.write_all(&message(b'Q', b"select 1")).unwrap();
+            assert_eq!(read_message(&mut s).unwrap().1, b"select 1");
+        }
+        // Without a proper goodbye, clients report that cancelling failed.
+        let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (mut s, _) = net.tls_judged("127.0.0.1", s).unwrap();
+        let ask = [&CANCEL_REQUEST.to_be_bytes()[..], b"unknown!"].concat();
+        s.write_all(&packet(&ask)).unwrap();
+        assert_eq!(s.read(&mut [0]).unwrap(), 0);
     }
 
     #[test]

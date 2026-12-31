@@ -128,6 +128,19 @@ pub fn makes_key(
     None
 }
 
+/// What the answer to `call` holds, for the message that refuses it.
+pub fn holds(call: &str) -> &'static str {
+    match call.to_ascii_lowercase().as_str() {
+        "getauthorizationtoken" => {
+            "a registry password that works for hours on any machine (docker login keeps it)"
+        }
+        "getsecretvalue" | "batchgetsecretvalue" => "the stored secret itself",
+        c if c.starts_with("getparameter") => "a stored secret, decrypted",
+        c if c.starts_with("assumerole") => "keys for that role, good on any machine",
+        _ => "a new key or login, good on any machine",
+    }
+}
+
 /// The signature names the service and AWS checks that it is the right one, but
 /// a look at the host costs nothing. In an S3 host a label can be a bucket.
 fn is(host: &str, service: &str, name: &str) -> bool {

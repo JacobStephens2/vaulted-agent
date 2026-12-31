@@ -11,13 +11,19 @@
 //! bucket needs no signature, and a login the agent made itself is its own.
 //!
 //! Presigned URLs the agent makes work through the gate and nowhere else.
-//! Not covered, because the signature travels where the gate cannot see it as
-//! one: browser upload forms (`generate_presigned_post`), and login tokens made
-//! on the spot (`rds generate-db-auth-token`, `eks get-token`, CodeCommit's git
-//! helper). They fail with AWS's own error.
+//! Logins for EKS clusters and CodeCommit are signed again too (`logins`).
+//!
+//! Not covered, and failing with the service's own error:
+//! - `rds generate-db-auth-token`. The token is a database password, which only
+//!   the database listeners see, and has to reach the server in clear. It wants
+//!   a binding of its own there, where the gate makes the token itself.
+//! - `generate_presigned_post`. The signature covers a policy inside a form that
+//!   names the key ID and token, so the whole upload would have to be written
+//!   anew. Such forms are made for browsers, which do not go through the gate.
 
 mod chunked;
 mod env;
+mod logins;
 mod making;
 #[cfg(test)]
 mod tests;
@@ -46,7 +52,7 @@ pub enum BodyMode {
 
 /// Is there an AWS key for this host?
 pub fn handles(ctx: &Ctx, to: &Dest) -> bool {
-    to.scheme == Scheme::Https && ctx.ring.guards(&aws(to))
+    to.scheme == Scheme::Https && ctx.ring.guards(&aws(to)) && !logins::unnamed_cluster(ctx, to)
 }
 
 /// Must the whole body be read before [`sign`]? Then this is the most to accept.
@@ -81,6 +87,7 @@ pub fn sign(
     if let Some(claim) = v2::Claim::read(query, headers)? {
         return sign_v2(ctx, to, method, target, headers, claim);
     }
+    logins::sign(ctx, to, target, headers)?;
     // Version 4A has a key pair made from the secret. Say so, rather than let
     // AWS answer that it does not know the key.
     let auth = header(headers, "authorization")?.unwrap_or_default();
@@ -123,20 +130,13 @@ fn sign_v4(
         }
     };
 
-    let candidates: Vec<(&[u8], _)> = ctx
-        .ring
-        .stand_ins(&at)
-        .map(|s| (s, claim.signing_key(s)))
-        .collect();
     let mut found = None;
     'search: for payload in payloads {
         for how in v4::readings() {
             let hash = v4::canonical_hash(how, method, target, headers, &claim.signed, &payload)?;
-            for (stand_in, key) in &candidates {
-                if claim.signature(key, &hash) == claim.signature {
-                    found = Some((*stand_in, key.clone(), how, payload));
-                    break 'search;
-                }
+            if let Some((stand_in, key)) = signer_of(ctx, &at, &claim, &hash) {
+                found = Some((stand_in, key, how, payload));
+                break 'search;
             }
         }
     }
@@ -248,6 +248,19 @@ fn sign_v2(
     Ok(BodyMode::AsIs)
 }
 
+/// The stand-in that made this signature, and the key AWS derives from it.
+fn signer_of<'a>(
+    ctx: &'a Ctx,
+    at: &'a Dest,
+    claim: &v4::Claim,
+    hash: &str,
+) -> Option<(&'a [u8], ring::hmac::Key)> {
+    ctx.ring
+        .stand_ins(at)
+        .map(|s| (s, claim.signing_key(s)))
+        .find(|(_, key)| claim.signature(key, hash) == claim.signature)
+}
+
 /// No stand-in made this signature. With a key ID of ours that is a mistake or
 /// a stranger; with any other it is somebody's own login.
 fn not_ours(ctx: &Ctx, at: &Dest, id: &str) -> Result<BodyMode, String> {
@@ -331,6 +344,13 @@ fn somebodys_code(host: &str) -> bool {
             .any(|l| l == "execute-api" || l.starts_with("appsync"))
 }
 
+/// Is this one of Amazon's own services? None of them repeats a login, so a
+/// compressed object may pass although the gate cannot look into it.
+pub fn is_amazons_own(host: &str) -> bool {
+    (host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn"))
+        && !somebodys_code(host)
+}
+
 /// Does `gate.conf` name exactly this host?
 fn named(ctx: &Ctx, to: &Dest) -> bool {
     let at = aws(to);
@@ -348,8 +368,10 @@ fn may_make_keys(ctx: &Ctx, to: &Dest, call: &str) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "refused {call}: its answer could put a key or secret in the agent's hands. If that is \
-         intended, the operator can add to /etc/vaulted-agent/gate.conf: allow_key_making = {}",
+        "{call} is blocked, because the answer could hand the agent {}. If it should have that, \
+         the operator can add this line to /etc/vaulted-agent/gate.conf and start the agent \
+         again: allow_key_making = {}",
+        making::holds(call),
         to.host
     ))
 }

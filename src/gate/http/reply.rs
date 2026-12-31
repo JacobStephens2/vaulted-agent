@@ -21,7 +21,10 @@ pub enum Then {
     Websocket,
     Body {
         body: Body,
+        /// How it goes out; it may have come in otherwise.
         chunked: bool,
+        /// It is compressed, and has to be read, scrubbed and packed again.
+        gzip: bool,
         cut: Option<Cut>,
     },
 }
@@ -85,16 +88,25 @@ pub fn read(raw: &[u8], asked: &Expected, close: bool) -> Result<Reply, &'static
         Body::until_close()
     };
     let has_body = !body.done();
+    let mut gzip = false;
     if has_body {
-        let plain = ["identity", "aws-chunked", "utf-8", "none"];
-        if head::words(&h, "content-encoding")
-            .iter()
-            .any(|e| !plain.contains(&e.as_str()))
-        {
-            return Err(
-                "it is compressed although an uncompressed one was asked for, \
-                 so it cannot be checked for keys",
-            );
+        let coded: Vec<String> = head::words(&h, "content-encoding")
+            .into_iter()
+            .filter(|e| !["identity", "aws-chunked", "utf-8", "none"].contains(&e.as_str()))
+            .collect();
+        match &coded[..] {
+            _ if asked.exact => {}
+            [] => {}
+            // A part of something compressed cannot be read by itself.
+            [one] if ["gzip", "x-gzip"].contains(&one.as_str()) && status != 206 => {
+                gzip = true;
+                chunked = true;
+                head::remove(&mut h, &["content-length", "content-md5", "digest"]);
+            }
+            _ => {
+                return Err("it is compressed in a way that was not asked for, \
+                     so it cannot be checked for keys")
+            }
         }
         if chunked {
             head::remove(&mut h, &["content-length"]);
@@ -134,7 +146,12 @@ pub fn read(raw: &[u8], asked: &Expected, close: bool) -> Result<Reply, &'static
     }
     Ok(Reply {
         head: write(status, &reason, &h),
-        then: Then::Body { body, chunked, cut },
+        then: Then::Body {
+            body,
+            chunked,
+            gzip,
+            cut,
+        },
         close,
     })
 }

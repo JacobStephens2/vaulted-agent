@@ -5,17 +5,19 @@ use ring::{digest, hmac};
 
 use super::{header, params, Headers};
 
-/// Headers a proxy may drop or change on the way. AWS does not require them to
+/// Headers a proxy may drop or change on the way; the gate widens ranges. AWS does not require them to
 /// be signed, so a new signature never covers them.
 const NOT_SIGNED: &[&str] = &[
     "accept-encoding",
     "authorization",
     "connection",
     "expect",
+    "if-range",
     "keep-alive",
     "proxy-authenticate",
     "proxy-authorization",
     "proxy-connection",
+    "range",
     "te",
     "trailer",
     "transfer-encoding",

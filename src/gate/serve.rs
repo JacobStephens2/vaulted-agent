@@ -135,6 +135,7 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
         });
     }
     plan::finish(&mut p, &ports, &aliases);
+    plan::trust_locals(&mut p, &bundle.display().to_string());
 
     let mut known_hosts = Vec::new();
     if !p.ssh.is_empty() {

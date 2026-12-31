@@ -261,7 +261,6 @@ pub fn finish(p: &mut Plan, ports: &[u16], aliases: &[(String, String)]) {
                 ("PGPORT".into(), port.to_string()),
                 ("PGUSER".into(), user),
                 ("PGDATABASE".into(), l.bind.path.clone()),
-                ("PGSSLMODE".into(), "disable".into()),
             ],
             Scheme::Mysql if l.var == "MYSQL_PWD" => vec![
                 ("MYSQL_HOST".into(), "127.0.0.1".into()),
@@ -288,6 +287,28 @@ pub fn finish(p: &mut Plan, ports: &[u16], aliases: &[(String, String)]) {
     }
 }
 
+/// If the Manifest has PostgreSQL clients check certificates, have them accept
+/// the gate's, which is in `bundle` along with all roots the gate trusts.
+/// Otherwise leave it: with this variable set, `sslmode=require` checks too,
+/// and the agent's other databases may not pass.
+pub fn trust_locals(p: &mut Plan, bundle: &str) {
+    let local = |l: &Local| l.bind.dest.scheme == Scheme::Postgres;
+    if !p.locals.iter().any(local) {
+        return;
+    }
+    let mut checks = false;
+    for (k, v) in &mut p.env {
+        if k.ends_with("SSLROOTCERT") {
+            *v = bundle.into();
+            checks = true;
+        }
+        checks |= k.ends_with("SSLMODE") && v.starts_with("verify");
+    }
+    if checks {
+        p.env.insert("PGSSLROOTCERT".into(), bundle.into());
+    }
+}
+
 /// Query options that describe TLS to the server are the gate's business now.
 fn local_query(scheme: Scheme, query: &str) -> String {
     let mut keep: Vec<&str> = query
@@ -305,7 +326,9 @@ fn local_query(scheme: Scheme, query: &str) -> String {
                 && k != "require_auth"
         })
         .collect();
-    if scheme == Scheme::Postgres {
+    // Only in place of another: not every client knows this option, and the
+    // variable PGSSLMODE would change the agent's other databases as well.
+    if scheme == Scheme::Postgres && query.to_ascii_lowercase().contains("sslmode=") {
         keep.push("sslmode=disable");
     }
     if keep.is_empty() {
@@ -471,6 +494,37 @@ mod tests {
         assert_eq!(p.env["REGION"], "eu-west-1");
         assert_eq!(p.env["EMPTY"], "");
         assert!(p.notes.is_empty());
+    }
+
+    #[test]
+    fn postgres_clients_check_the_gate_only_if_they_were_to_check() {
+        let bind = "bind = PGPASSWORD = postgres://app@db.internal/app";
+        let after = |pairs: &[(&str, &str)]| {
+            let mut p = run(pairs, bind, &[]);
+            trust_locals(&mut p, "/bundle");
+            let get = |k: &str| p.env.get(k).cloned().unwrap_or_default();
+            (get("PGSSLMODE"), get("PGSSLROOTCERT"))
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let pw = ("PGPASSWORD", "R3al-pw");
+        assert_eq!(after(&[pw]), pair("", ""));
+        assert_eq!(after(&[pw, ("PGSSLMODE", "require")]), pair("require", ""));
+        assert_eq!(
+            after(&[pw, ("PGSSLMODE", "verify-full")]),
+            pair("verify-full", "/bundle")
+        );
+        let own = [
+            pw,
+            ("DB_SSLMODE", "verify-ca"),
+            ("PGSSLROOTCERT", "/rds.pem"),
+        ];
+        assert_eq!(after(&own), pair("", "/bundle"));
+        // Without a database behind the gate this is someone else's setting.
+        assert_eq!(
+            after(&[("PGSSLMODE", "verify-full")]),
+            pair("verify-full", "")
+        );
+        assert_eq!(local_query(Scheme::Postgres, "x=1"), "?x=1");
     }
 
     #[test]

@@ -1,1 +1,495 @@
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::Duration;
 
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConnection, StreamOwned};
+
+use super::range::{narrow, widen, Cut, Part};
+use super::ws::Frames;
+use super::*;
+use crate::gate::conf::parse_bind;
+use crate::gate::core::Keyring;
+use crate::gate::scrub::{b64, Scrubber};
+use crate::gate::{net::Net, Ctx};
+
+const KEY: &str = "sk-proj-Zq8Lw3Xn5Rt7Vb9Kd2Mf4Hg6Js1Pc0Ty";
+const STAND_IN: &str = "sk-proj-0000000000111111111122222222223333333333";
+const SECRET: &str = "Zq8Lw3Xn5Rt7Vb9Kd2Mf4Hg6Js1Pc0Ty";
+
+type Tls<C> = StreamOwned<C, TcpStream>;
+/// What a fake service does with one request: its head, and the connection.
+type Act = fn(&str, &mut Tls<ServerConnection>);
+
+/// A gate in front of a fake service, both in this process.
+struct Rig {
+    gate: u16,
+    service: u16,
+    ca: String,
+    heads: Receiver<String>,
+}
+
+fn context(conf: &str, binds: &[&str]) -> Ctx {
+    let mut ring = Keyring::default();
+    for b in binds {
+        let b = parse_bind(b).unwrap();
+        let (stand_in, key) = (STAND_IN.into(), KEY.into());
+        ring.add("API_KEY", stand_in, key, vec![b.dest], b.slots);
+    }
+    Ctx {
+        patterns: ring.scrubber(),
+        ring,
+        net: Net::new(GateConf::parse(conf).unwrap()).unwrap(),
+        local_tls: Ca::new().unwrap().local_config().unwrap(),
+        // SAFETY: no arguments, cannot fail.
+        agent_uid: unsafe { libc::getuid() },
+    }
+}
+
+fn rig(act: Act) -> Rig {
+    let ca = Ca::new().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let service = listener.local_addr().unwrap().port();
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(ca.pem().as_bytes()).unwrap();
+    let conf = format!(
+        "ca = {}\nresolve = api.test = 127.0.0.1\nresolve = other.test = 127.0.0.1\n",
+        file.path().display()
+    );
+    let ctx = context(&conf, &[&format!("https://api.test:{service} query:key")]);
+    let cert = ca.server("api.test").unwrap();
+    let (tell, heads) = channel();
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let (tell, cert) = (tell.clone(), cert.clone());
+            std::thread::spawn(move || {
+                let mut s = StreamOwned::new(ServerConnection::new(cert).unwrap(), s.unwrap());
+                while let Some(h) = read_head(&mut s) {
+                    let _ = tell.send(h.clone());
+                    act(&h, &mut s);
+                    let _ = s.flush();
+                }
+            });
+        }
+    });
+    let own = Ca::new().unwrap();
+    let pem = own.pem();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gate = l.local_addr().unwrap().port();
+    std::thread::spawn(move || serve(Arc::new(ctx), l, own));
+    Rig {
+        gate,
+        service,
+        ca: pem,
+        heads,
+    }
+}
+
+fn read_head(s: &mut impl Read) -> Option<String> {
+    let mut head = Vec::new();
+    let mut one = [0];
+    while !head.ends_with(b"\r\n\r\n") {
+        if s.read(&mut one).ok()? == 0 {
+            return None;
+        }
+        head.push(one[0]);
+    }
+    String::from_utf8(head).ok()
+}
+
+fn ok(_: &str, s: &mut Tls<ServerConnection>) {
+    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+}
+
+/// Repeats the head it got, as a header and as the body.
+fn echo(head: &str, s: &mut Tls<ServerConnection>) {
+    let auth = field(head, "authorization").unwrap_or_default();
+    let _ = write!(
+        s,
+        "HTTP/1.1 200 OK\r\nX-Seen: {auth}\r\nContent-Length: {}\r\n\r\n{head}",
+        head.len()
+    );
+}
+
+fn field(head: &str, name: &str) -> Option<String> {
+    head.lines()
+        .filter_map(|l| l.split_once(": "))
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.to_string())
+}
+
+impl Rig {
+    fn tcp(&self, host: &str) -> TcpStream {
+        let mut s = TcpStream::connect(("127.0.0.1", self.gate)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(s, "CONNECT {host}:{} HTTP/1.1\r\n\r\n", self.service).unwrap();
+        assert!(read_head(&mut s).unwrap().contains(" 200 "));
+        s
+    }
+
+    fn connect(&self) -> Tls<ClientConnection> {
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(self.ca.as_bytes()).unwrap())
+            .unwrap();
+        let c = ClientConfig::builder_with_provider(net::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = ServerName::try_from("api.test").unwrap();
+        let c = ClientConnection::new(Arc::new(c), name).unwrap();
+        StreamOwned::new(c, self.tcp("api.test"))
+    }
+
+    /// Send `raw`, with `HOST` standing for the service, and read to the end.
+    fn talk(&self, raw: &str) -> String {
+        let mut s = self.connect();
+        let host = format!("Host: api.test:{}", self.service);
+        s.write_all(raw.replace("HOST", &host).as_bytes()).unwrap();
+        let mut got = Vec::new();
+        let _ = s.read_to_end(&mut got);
+        String::from_utf8_lossy(&got).into_owned()
+    }
+
+    fn head(&self) -> String {
+        self.heads.recv_timeout(Duration::from_secs(20)).unwrap()
+    }
+}
+
+#[test]
+fn the_service_gets_the_key_and_the_agent_never_sees_it() {
+    let r = rig(echo);
+    let basic = String::from_utf8(b64(format!("me:{STAND_IN}").as_bytes())).unwrap();
+    for (sent, wanted) in [
+        (format!("Bearer {STAND_IN}"), format!("Bearer {KEY}")),
+        (
+            format!("Basic {basic}"),
+            format!(
+                "Basic {}",
+                String::from_utf8(b64(format!("me:{KEY}").as_bytes())).unwrap()
+            ),
+        ),
+    ] {
+        let got = r.talk(&format!(
+            "GET /x?key={STAND_IN}&note={STAND_IN} HTTP/1.1\r\nHOST\r\nAuthorization: {sent}\r\n\
+             X-Note: {STAND_IN}\r\nConnection: close\r\n\r\n"
+        ));
+        let seen = r.head();
+        assert_eq!(field(&seen, "authorization").unwrap(), wanted);
+        assert!(seen.starts_with(&format!("GET /x?key={KEY}&note={STAND_IN} ")));
+        assert_eq!(field(&seen, "x-note").unwrap(), STAND_IN);
+        assert_eq!(field(&seen, "accept-encoding").unwrap(), "identity");
+        assert!(
+            got.starts_with("HTTP/1.1 200") && got.contains("******"),
+            "{got}"
+        );
+        assert!(!got.contains(SECRET), "{got}");
+        let plain = field(&got, "x-seen").unwrap();
+        let at = b64(b"me:sk-proj-").len();
+        assert!(
+            plain[at + 12..]
+                .trim_end_matches('=')
+                .chars()
+                .rev()
+                .skip(3)
+                .all(|c| c == '*'),
+            "{plain}"
+        );
+    }
+}
+
+#[test]
+fn malformed_requests_never_reach_the_service() {
+    let r = rig(ok);
+    for (raw, status) in [
+        ("GET / HTTP/1.1\nHOST\n\n", 400),
+        ("GET / HTTP/1.1\r\nHOST\r\nA: b\r\n c\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHOST\r\nA : b\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHOST\r\nA: b\0\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHOST\r\nA: b\rB: c\r\n\r\n", 400),
+        ("GET / HTTP/1.0\r\nHOST\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHOST\r\nHOST\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: evil.test\r\n\r\n", 421),
+        ("GET / HTTP/1.1\r\nHost: x@api.test\r\n\r\n", 421),
+        ("GET https://api.test/ HTTP/1.1\r\nHOST\r\n\r\n", 400),
+        ("TRACE / HTTP/1.1\r\nHOST\r\n\r\n", 405),
+        ("POST / HTTP/1.1\r\nHOST\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx", 400),
+        ("POST / HTTP/1.1\r\nHOST\r\nContent-Length: +1\r\n\r\nx", 400),
+        ("POST / HTTP/1.1\r\nHOST\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 400),
+        ("POST / HTTP/1.1\r\nHOST\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n", 400),
+        ("POST /api/v4/user/personal_access_tokens HTTP/1.1\r\nHOST\r\nContent-Length: 0\r\n\r\n", 403),
+        ("GET /api/v4//user/%70ersonal_access_tokens HTTP/1.1\r\nHOST\r\nX-HTTP-Method-Override: POST\r\n\r\n", 403),
+    ] {
+        let got = r.talk(raw);
+        assert!(got.starts_with(&format!("HTTP/1.1 {status} ")), "{raw}: {got}");
+    }
+    assert!(r.heads.try_recv().is_err());
+}
+
+#[test]
+fn one_connection_carries_many_requests() {
+    let r = rig(|head, s| {
+        if head.starts_with("POST") {
+            // Without the chunk extension that the agent sent.
+            let mut b = [0; 14];
+            s.read_exact(&mut b).unwrap();
+            assert_eq!(&b, b"4\r\nbody\r\n0\r\n\r\n");
+        }
+        ok(head, s);
+    });
+    let got = r.talk(
+        "GET /1 HTTP/1.1\r\nHOST\r\n\r\nPOST /2 HTTP/1.1\r\nHOST\r\nTransfer-Encoding: chunked\r\n\r\n\
+         4;x=y\r\nbody\r\n0\r\n\r\nGET /3 HTTP/1.1\r\nHOST\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(got.matches("HTTP/1.1 200 OK").count(), 3, "{got}");
+    for want in ["GET /1", "POST /2", "GET /3"] {
+        assert!(r.head().starts_with(want));
+    }
+}
+
+#[test]
+fn a_reply_can_begin_before_the_request_ends() {
+    let r = rig(|_, s| {
+        let start = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\ndata: 1\n\n\r\n";
+        s.write_all(start.as_bytes()).unwrap();
+        s.flush().unwrap();
+        // Ends only when the agent has seen the first event.
+        s.read_exact(&mut [0; 5]).unwrap();
+        let (a, b) = KEY.split_at(20);
+        write!(s, "14\r\n{a}\r\n").unwrap();
+        s.flush().unwrap();
+        let n = b.len();
+        write!(s, "{n:x}\r\n{b}\r\n0\r\nX-Key: {KEY}\r\n\r\n").unwrap();
+    });
+    let mut s = r.connect();
+    let head = "POST / HTTP/1.1\r\nHost: api.test\r\nTransfer-Encoding: chunked\r\n\r\n";
+    s.write_all(head.as_bytes()).unwrap();
+    let mut got = String::new();
+    let mut buf = [0; 4096];
+    let mut until = |end: &str| {
+        while !got.ends_with(end) {
+            let n = s.read(&mut buf).unwrap();
+            got.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+        }
+        s.write_all(b"0\r\n\r\n").unwrap();
+        got.clone()
+    };
+    until("data: 1\n\n\r\n");
+    let got = until("*\r\n\r\n");
+    assert!(
+        got.contains("X-Key: sk-proj-****") && !got.contains(&SECRET[..12]),
+        "{got}"
+    );
+}
+
+#[test]
+fn a_compressed_or_broken_reply_is_refused() {
+    let r = rig(|head, s| {
+        let _ = match head.split(' ').nth(1).unwrap() {
+            "/br" => s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 2\r\n\r\nzz",
+            ),
+            "/two" => {
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nzz")
+            }
+            _ => s.write_all(b"HTTP/1.1 101 Switching\r\nUpgrade: h2c\r\n\r\n"),
+        };
+    });
+    for (path, why) in [
+        ("/br", "compressed"),
+        ("/two", "more than one Content-Length"),
+        ("/upgrade", "not asked for"),
+    ] {
+        let got = r.talk(&format!("GET {path} HTTP/1.1\r\nHOST\r\n\r\n"));
+        assert!(
+            got.starts_with("HTTP/1.1 502 ") && got.contains(why),
+            "{got}"
+        );
+    }
+}
+
+#[test]
+fn a_gzip_reply_stays_one_and_loses_the_key() {
+    let r = rig(|head, s| {
+        let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(9));
+        // Unpacks to far more than the gate holds at a time.
+        z.write_all(&vec![b'.'; 3_000_000]).unwrap();
+        z.write_all(head.as_bytes()).unwrap();
+        let z = z.finish().unwrap();
+        let start = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length";
+        write!(s, "{start}: {}\r\n\r\n", z.len()).unwrap();
+        for piece in z.chunks(100) {
+            s.write_all(piece).unwrap();
+        }
+    });
+    let mut s = r.connect();
+    let ask = format!("Authorization: Bearer {STAND_IN}\r\nAccept-Encoding: br, gzip;q=0.5");
+    write!(
+        s,
+        "GET / HTTP/1.1\r\nHost: api.test\r\n{ask}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    assert_eq!(
+        field(&read_head(&mut s).unwrap(), "content-encoding").unwrap(),
+        "gzip"
+    );
+    let (mut wire, mut packed) = (Vec::new(), Vec::new());
+    let _ = s.read_to_end(&mut wire);
+    let mut b = body::Body::chunked();
+    b.read(&mut wire, &mut packed).unwrap();
+    assert!(b.done());
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(&packed[..])
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(field(&r.head(), "accept-encoding").unwrap(), "gzip");
+    assert!(text.starts_with(&".".repeat(3_000_000)));
+    assert!(text.contains("Bearer sk-proj-*****") && !text.contains(SECRET));
+}
+
+#[test]
+fn a_host_without_a_key_is_a_blind_tunnel() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let r = Rig {
+        service: l.local_addr().unwrap().port(),
+        ..rig(ok)
+    };
+    let mut a = r.tcp("other.test");
+    a.write_all(STAND_IN.as_bytes()).unwrap();
+    a.shutdown(std::net::Shutdown::Write).unwrap();
+    let (mut b, _) = l.accept().unwrap();
+    let mut got = String::new();
+    b.read_to_string(&mut got).unwrap();
+    assert_eq!(got, STAND_IN);
+    b.write_all(b"bye").unwrap();
+    drop(b);
+    got.clear();
+    a.read_to_string(&mut got).unwrap();
+    assert_eq!(got, "bye");
+}
+
+#[test]
+fn any_part_of_a_file_is_the_same_part_of_the_scrubbed_file() {
+    let ctx = context("", &["https://api.test"]);
+    let patterns = ctx.ring.web_scrubber();
+    let file = [&vec![b'a'; 300][..], KEY.as_bytes(), &vec![b'b'; 300][..]].concat();
+    let mut clean = file.clone();
+    patterns.mask_all(&mut clean);
+    assert!(clean
+        .windows(SECRET.len())
+        .any(|w| w.iter().all(|&c| c == b'*')));
+    let size = file.len() as u64;
+    let parts = (290..350).flat_map(|a| [(a, a), (a, a + 9), (a, 9999)]);
+    let asks = parts
+        .map(|(a, b)| (format!("bytes={a}-{b}"), a, b.min(size - 1)))
+        .chain((1..340).map(|n| (format!("bytes=-{n}"), size - n, size - 1)))
+        .chain([("bytes=305-".to_string(), 305, size - 1)]);
+    for (ask, a, b) in asks {
+        let mut h = vec![("Range".to_string(), ask.clone().into_bytes())];
+        let part = widen("GET", &mut h).unwrap();
+        // The service: sends just what it is asked for.
+        let asked = String::from_utf8(h[0].1.clone()).unwrap();
+        let (from, to) = asked["bytes=".len()..].split_once('-').unwrap();
+        let (from, to) = match (from.parse::<u64>(), to.parse::<u64>()) {
+            (Ok(x), Ok(y)) => (x, y.min(size - 1)),
+            (Ok(x), Err(_)) => (x, size - 1),
+            (_, y) => (size.saturating_sub(y.unwrap()), size - 1),
+        };
+        let mut h = vec![(
+            "Content-Range".into(),
+            format!("bytes {from}-{to}/{size}").into(),
+        )];
+        let (mut cut, exists) = narrow(part, &mut h).unwrap();
+        assert!(exists);
+        let mut s = Scrubber::new(&patterns);
+        let mut got = Vec::new();
+        for piece in file[from as usize..=to as usize].chunks(7) {
+            got.extend(cut.apply(s.push(piece)));
+        }
+        got.extend(cut.apply(s.finish()));
+        assert_eq!(got, &clean[a as usize..=b as usize], "{ask}");
+        assert_eq!(h[0].1, format!("bytes {a}-{b}/{size}").into_bytes());
+        assert_eq!(h[1].1, (b - a + 1).to_string().into_bytes());
+    }
+}
+
+#[test]
+fn ranges_that_cannot_be_cut_back_are_not_asked_for() {
+    for v in [
+        "bytes=0-1,5-6",
+        "lines=1-2",
+        "bytes=5-1",
+        "bytes=-0",
+        "bytes=x-",
+    ] {
+        let mut h = vec![
+            ("Range".into(), v.into()),
+            ("If-Range".into(), "\"x\"".into()),
+        ];
+        assert_eq!(widen("GET", &mut h), None, "{v}");
+        assert!(h.is_empty());
+    }
+    let reply = |v: &str| vec![("Content-Range".to_string(), v.as_bytes().to_vec())];
+    let part = Part::From(1000, Some(1009));
+    // Past the end, elsewhere, and cut short by the service at a place that the
+    // agent could move along a key.
+    let gone = narrow(part, &mut reply("bytes 872-899/900")).unwrap();
+    assert_eq!(gone, (Cut { skip: 0, take: 0 }, false));
+    assert!(narrow(part, &mut reply("bytes 1000-1009/5000")).is_err());
+    assert!(narrow(part, &mut reply("bytes 872-1005/5000")).is_err());
+    assert!(narrow(part, &mut reply("bytes 872-1137/5000")).is_ok());
+}
+
+#[test]
+fn websocket_frames_keep_their_size_and_lose_the_key() {
+    let patterns = context("", &["https://api.test"]).ring.web_scrubber();
+    let frame = |first: u8, data: &[u8]| {
+        let mut f = vec![first, 126];
+        f.extend((data.len() as u16).to_be_bytes());
+        f.extend_from_slice(data);
+        f
+    };
+    let (a, b) = KEY.as_bytes().split_at(25);
+    let ping = [&[0x89, 2][..], b"hi"].concat();
+    let one = [
+        frame(0x01, a),
+        ping.clone(),
+        frame(0x80, b),
+        frame(0x82, b"next"),
+    ]
+    .concat();
+    let mut want = frame(0x01, b"sk-proj-*****************");
+    want.extend(&ping);
+    want.extend(frame(0x80, &vec![b'*'; b.len()]));
+    want.extend(frame(0x82, b"next"));
+    for size in 1..one.len() {
+        let mut f = Frames::new(&patterns);
+        let (mut input, mut out) = (Vec::new(), Vec::new());
+        for piece in one.chunks(size) {
+            input.extend_from_slice(piece);
+            f.push(&mut input, &mut out).unwrap();
+        }
+        assert_eq!(out, want, "pieces of {size}");
+    }
+    for bad in [
+        &[0xc1, 1, 0][..],
+        &[0x81, 0x81, 0, 0, 0, 0, 0],
+        &[0x09, 0],
+        &[0x83, 0],
+    ] {
+        let mut f = Frames::new(&patterns);
+        assert!(f.push(&mut bad.to_vec(), &mut Vec::new()).is_err());
+    }
+}
+
+#[test]
+fn only_a_bound_loopback_name_goes_through_the_proxy() {
+    let c = |b: &str| no_proxy(&GateConf::parse(b).unwrap());
+    assert_eq!(c("bind = K = https://api.test"), "localhost,127.0.0.1,::1");
+    assert_eq!(c("bind = K = https://localhost:8443"), "127.0.0.1,::1");
+}
