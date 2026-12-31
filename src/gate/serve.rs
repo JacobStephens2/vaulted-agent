@@ -474,6 +474,10 @@ fn web_env(
     for k in ["HTTPS_PROXY", "https_proxy"] {
         env.insert(k.into(), proxy.clone());
     }
+    // gcloud takes these before the above, from `keep =` or its own settings too.
+    env.insert("CLOUDSDK_PROXY_TYPE".into(), "http".into());
+    env.insert("CLOUDSDK_PROXY_ADDRESS".into(), "127.0.0.1".into());
+    env.insert("CLOUDSDK_PROXY_PORT".into(), port.to_string());
     for k in ["NO_PROXY", "no_proxy"] {
         env.insert(k.into(), direct.into());
     }
