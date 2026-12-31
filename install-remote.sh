@@ -49,7 +49,7 @@ DEFAULT_VERSION="v0.4.27"
 # The tag's own copy of this file cannot know its archive's digest, so prepare
 # empties it and deploy-site records it once the tag exists. Empty refuses the
 # default archive. Caller-supplied versions are not checked against it.
-DEFAULT_ARCHIVE_SHA256=""
+DEFAULT_ARCHIVE_SHA256="4081837555ef4ed585fa2ce87316d1276fcb40675821a3271a31a1f13d77468b"
 VERSION="${VAULTED_AGENT_VERSION:-$DEFAULT_VERSION}"
 GITHUB_API="${GITHUB_API:-https://api.github.com}"
 GITHUB="${GITHUB:-https://github.com}"
