@@ -1076,7 +1076,10 @@ logs in as it is. SQL reaches that form in ways the gate cannot see (a view, a
 function, a table with a copy), so the gate cannot prove that an agent does not get
 it. It therefore refuses every login whose password has fewer than 16 characters or
 is stored as md5, whatever the user may read, and the launch says so. It also refuses
-the other logins of the launch at that server, as one of them could read it. There
+the other logins of the launch at that server, as one of them could read it. The same
+server means the same address after resolving names, whatever the port, and all
+addresses of this machine are one. So a throwaway database on `localhost` closes
+the tunnel to production on the next port, until its password is long or `open`. There
 are two ways out:
 
 - Give the user a random password of 16 characters or more, with

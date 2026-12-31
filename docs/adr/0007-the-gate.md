@@ -60,8 +60,14 @@ the last step, towards the service it is bound to, and ends with the agent.
     known, so the docs ask for a random one.
   - The server gives md5 away by asking for it. Where it asks for no password or for
     clear text, the gate asks whether the form is md5, and refuses a yes.
-  - The other logins of the launch at the same host and port are refused as well,
-    because one of them could read the weak one: a superuser with a good password can.
+  - The other logins of the launch at the same server are refused as well, because one
+    of them could read the weak one: a superuser with a good password can. The same
+    server means the same address after resolving names, whatever the port. Names were
+    compared at first, and an attacker bound one server as `127.0.0.1` and as
+    `localhost`. The rules are those for MySQL below. A unix socket cannot be bound.
+  - For md5 the first login asks each of the others at its server. If nothing answers
+    at another name or port, it does not count for now, and the next login asks again:
+    a tunnel that is down must not close the rest.
 - **What looks like a stored PostgreSQL password is masked in every reply**, also in
   hex: `md5` with 32 hex digits, and the two keys of a SCRAM verifier. For the long
   passwords that are left this is defence in depth, and SQL gets past it
@@ -195,9 +201,12 @@ account can use its keys, though not read them.
 
 - How it is stored, if the server asks for none or for clear text and the user may
   not see `pg_authid`. Such a login is let through if the password is long.
-- That two bindings lead to the same server, if they name it differently or one goes
-  through a pooler. Each weak password is still refused itself, but a superuser under
-  the other name could read its stored form.
+- That two bindings lead to the same server, if their addresses differ: a tunnel, a
+  pooler on another machine, a container's own address beside its published port, a
+  replica. Each weak password is still refused itself, but a superuser at the other
+  address could read its stored form.
+- That a password is stored as md5, while nothing answers at the name or port it is
+  bound to and another login reaches the same server.
 - What a pooler stores. If PgBouncer asks for md5, the login is refused, even if the
   server behind it uses SCRAM.
 - Whether a long password is random.
