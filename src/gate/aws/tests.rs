@@ -46,10 +46,6 @@ fn ctx(conf: &str) -> Ctx {
             .local_config()
             .unwrap(),
         agent_uid: 0,
-        local_tls: crate::gate::http::Ca::new()
-            .unwrap()
-            .local_config()
-            .unwrap(),
     }
 }
 

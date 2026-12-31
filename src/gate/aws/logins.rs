@@ -10,8 +10,7 @@
 //! make them anew: at the service they are for, and in this exact form only.
 
 use super::{
-    aws, env, header, making, not_ours, put_token, real_id, set_header, sign_v4, signer_of, v4,
-    Headers,
+    aws, header, making, not_ours, put_token, real_id, set_header, sign_v4, signer_of, v4, Headers,
 };
 use crate::gate::core::Dest;
 use crate::gate::scrub::{b64, unb64};
