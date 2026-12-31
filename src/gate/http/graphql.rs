@@ -339,6 +339,11 @@ mod tests {
             ("api.linear.app", "{ webhooks { nodes { secret } } }"),
             ("backboard.railway.com", "query v { variables(projectId: \"p\") }"),
             ("backboard.railway.com", "mutation { projectTokenCreate(input: {}) }"),
+            ("backboard.railway.com", "mutation { sshPublicKeyCreate(input: {}) { id } }"),
+            ("backboard.railway.com", "{ bucketS3Credentials(id: 1) { secretAccessKey } }"),
+            ("api.expo.dev", "{ app { byId(appId: 1) { environmentVariables { name value } } } }"),
+            ("api.wandb.ai", "mutation { generateApiKey(input: {}) { apiKey { name } } }"),
+            ("api.newrelic.com", "{ actor { apiAccess { keySearch(query: {}) { keys { key } } } } }"),
             ("api.fly.io", "mutation{createLimitedAccessToken(input:{}){limitedAccessToken{tokenHeader}}}"),
             ("graphql.buildkite.com", "mutation { clusterAgentTokenCreate(input: {}) { clientMutationId } }"),
             ("graphql.buildkite.com", "{ organization(slug: \"a\") { agentTokens { edges { node { token } } } } }"),
@@ -365,6 +370,8 @@ mod tests {
             ("gitlab.com", "mutation { ciJobTokenScopeAddProject(input: {}) { errors } }"),
             ("graphql.buildkite.com", "mutation { agentTokenRevoke(input: {id: 1}) { clientMutationId } }"),
             ("api.fly.io", "{ apps { nodes { name hostname } } }"),
+            ("api.expo.dev", "{ app { byId(appId: 1) { environmentVariables { name } } } }"),
+            ("api.wandb.ai", "mutation { upsertBucket(input: {}) { bucket { id name } } }"),
         ] {
             assert!(ask(host, doc), "{doc}");
         }
