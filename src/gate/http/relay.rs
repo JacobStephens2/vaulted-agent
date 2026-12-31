@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::body::{self, Body, Smuggling};
+use super::catch::Catch;
 use super::gzip::Repack;
 use super::head;
 use super::range::Cut;
@@ -149,6 +150,9 @@ impl Peer {
 
 /// The longest answer with an access token in it.
 const MOST_TOKEN: usize = 1024 * 1024;
+/// A reply no longer than this is sent on when it is complete, so that one with
+/// a key in it can be answered with the reason.
+const MOST_HELD: u64 = 64 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(30);
 const LINGER: Duration = Duration::from_secs(3);
 
@@ -189,6 +193,7 @@ enum Tell<'p> {
         cut: Option<Cut>,
         /// Read to its end before any of it is sent on.
         whole: Option<Vec<u8>>,
+        catch: Option<Catch>,
         scrub: Scrubber<'p>,
     },
     Frames(Frames<'p>),
@@ -227,6 +232,11 @@ struct Relay<'a> {
     asked: Expected,
     /// The reply to the current request has begun to go out.
     begun: bool,
+    /// The head of a reply that may still turn out to hold a key, and what came
+    /// after it.
+    held: Option<Vec<u8>>,
+    /// All of the reply will be there soon, so `held` can wait for it.
+    short: bool,
     /// A `100 Continue` went out for the current request.
     continued: bool,
     /// Replies delivered on this connection.
@@ -294,6 +304,8 @@ fn relay(
         tell: Tell::Idle,
         asked: Expected::default(),
         begun: false,
+        held: None,
+        short: false,
         continued: false,
         served,
         close: false,
@@ -319,7 +331,12 @@ fn relay(
     match stop {
         Stop::Done => r.client.part(more),
         Stop::Refuse(why) if !r.begun => answer(web, r.client, &why),
-        Stop::Refuse(_) | Stop::Cut | Stop::Renew(_) => {}
+        Stop::Cut => {
+            // What came before the line broke has been looked at.
+            r.release();
+            r.client.flush();
+        }
+        Stop::Refuse(_) | Stop::Renew(_) => {}
     }
     None
 }
@@ -383,6 +400,9 @@ fn wait_for(socks: &[(&TcpStream, i16)], ms: i32) -> bool {
 impl Relay<'_> {
     /// Send what is ready, wait for something to happen, receive it.
     fn wait(&mut self, buf: &mut [u8]) -> Result<(), Stop> {
+        if !self.short {
+            self.release();
+        }
         self.up.flush();
         self.client.flush();
         if self.client.deaf {
@@ -614,6 +634,7 @@ impl Relay<'_> {
                 gzip,
                 cut,
                 whole,
+                catch,
                 scrub,
             } => {
                 // A little gzip can become very much, so one piece at a time.
@@ -658,6 +679,11 @@ impl Relay<'_> {
                 if last {
                     clean.extend(scrub.finish());
                 }
+                // After the scrubber, as the key that is bound is no new one.
+                if catch.as_mut().is_some_and(|c| c.sees(&clean)) {
+                    let watch = self.asked.catch.take();
+                    return Err(watch.map_or(Stop::Cut, |w| Stop::Refuse(w.refusal)));
+                }
                 if let Some(cut) = cut {
                     clean = cut.apply(clean);
                 }
@@ -675,7 +701,10 @@ impl Relay<'_> {
                     }
                     clean = out;
                 }
-                self.client.send(&clean);
+                match &mut self.held {
+                    Some(held) => held.append(&mut clean),
+                    None => self.client.send(&clean),
+                }
                 if last {
                     return self.told();
                 }
@@ -724,6 +753,7 @@ impl Relay<'_> {
                 body,
                 chunked,
                 gzip,
+                json,
                 cut,
             } => {
                 self.tell = Tell::Body {
@@ -732,21 +762,43 @@ impl Relay<'_> {
                     gzip: gzip.then(|| Box::new(Repack::new())),
                     cut,
                     whole: self.asked.token.is_some().then(Vec::new),
+                    catch: match self.asked.catch.as_ref() {
+                        Some(w) => match w.starts {
+                            None => Some(Catch::new(w.names.clone())),
+                            Some(starts) => json.then(|| Catch::fresh(starts)),
+                        },
+                        None => None,
+                    },
                     scrub: Scrubber::new(&self.live.patterns),
                 };
             }
         }
-        self.client.send(&reply.head);
-        self.begun = true;
+        self.held = Some(reply.head);
         self.close = reply.close;
         match &self.tell {
-            Tell::Body { body, .. } if body.done() => self.told(),
-            _ => Ok(()),
+            Tell::Body { body, .. } if body.done() => return self.told(),
+            Tell::Body {
+                body,
+                catch: Some(_),
+                ..
+            } => self.short = body.left().is_some_and(|n| n <= MOST_HELD),
+            _ => self.release(),
+        }
+        Ok(())
+    }
+
+    /// Send the head on, if that was not done yet.
+    fn release(&mut self) {
+        if let Some(held) = self.held.take() {
+            self.client.send(&held);
+            self.begun = true;
+            self.short = false;
         }
     }
 
     /// The reply is complete.
     fn told(&mut self) -> Result<(), Stop> {
+        self.release();
         self.served += 1;
         self.tell = Tell::Idle;
         if self.close || self.hidden.found {

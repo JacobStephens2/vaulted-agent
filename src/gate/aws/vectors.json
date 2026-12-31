@@ -91,12 +91,12 @@
  },
  "path tidied": {
   "body": "",
-  "host": "x.us-east-1.amazonaws.com",
+  "host": "execute.us-east-1.amazonaws.com",
   "method": "GET",
   "sent": {
    "headers": {
-    "Authorization": "AWS4-HMAC-SHA256 Credential=ASIA0123456789ABCDEF/20260102/us-east-1/execute/aws4_request, SignedHeaders=host;x-amz-date;x-amz-security-token, Signature=678a10193b6344ca0c39c59f58f92187733c8d013eb10aceb048fd071391beab",
-    "Host": "x.us-east-1.amazonaws.com",
+    "Authorization": "AWS4-HMAC-SHA256 Credential=ASIA0123456789ABCDEF/20260102/us-east-1/execute/aws4_request, SignedHeaders=host;x-amz-date;x-amz-security-token, Signature=fa1ecec60c17a38db3bd3dc815e46b8afbc88726504d7bc1d59d10f3dcc5860a",
+    "Host": "execute.us-east-1.amazonaws.com",
     "X-Amz-Date": "20260102T030405Z",
     "X-Amz-Security-Token": "va0123456789abcdef0123456789abcdef01234567"
    },
@@ -104,8 +104,8 @@
   },
   "want": {
    "headers": {
-    "Authorization": "AWS4-HMAC-SHA256 Credential=ASIAIOSFODNN7EXAMPLE/20260102/us-east-1/execute/aws4_request, SignedHeaders=host;x-amz-date;x-amz-security-token, Signature=855e346aaf0f676a7de6e7e4433af34f769a5f9b15d0f742e4b738e9414d0f12",
-    "Host": "x.us-east-1.amazonaws.com",
+    "Authorization": "AWS4-HMAC-SHA256 Credential=ASIAIOSFODNN7EXAMPLE/20260102/us-east-1/execute/aws4_request, SignedHeaders=host;x-amz-date;x-amz-security-token, Signature=12ac9dcdd9dcb84d5a3ab94d7ede8932fe0d4615b7bb1eb10e78188c6bc4242f",
+    "Host": "execute.us-east-1.amazonaws.com",
     "X-Amz-Date": "20260102T030405Z",
     "X-Amz-Security-Token": "FwoGZXIvYXdzEXAMPLE/+token=="
    },

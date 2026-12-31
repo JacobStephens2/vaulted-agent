@@ -1054,8 +1054,21 @@ That matters for `pass`, whose store and GPG key must be in the gate account's
 home.
 
 **Calls that hand out keys** are refused at the services the gate knows, such as
-creating a token or reading stored variables, also through GraphQL.
-`allow_key_making = HOST` lets them through.
+creating a token or reading stored variables, also through GraphQL. For AWS the
+list is made from Amazon's own descriptions of its services, so it also covers calls
+such as `ec2 create-key-pair` and `apigateway create-api-key`. Calls that list or
+describe things are answered unless a secret is really among them, for example the
+password of an Amplify app or the shared key of a VPN. For services that are newer
+than the list, an AWS reply is cut off where a `SecretAccessKey` or a session,
+access, refresh or bearer token begins. Objects in S3 are left alone.
+For Google, GitHub and some 35 other services the list was made from their own
+descriptions and official packages. It also covers calls that put a login of the
+agent's own on the account, such as adding an SSH key, and batch calls whose parts the
+gate does not read. So a few commands do not work: `vercel env pull`,
+`doctl databases`, and the `gcloud compute` commands that use Google's `/batch`.
+At GitHub, GitLab, Slack, Stripe and others whose keys begin in a known way (`ghs_`,
+`xoxb-`), a JSON reply is also held back if a field in it holds a new one.
+`allow_key_making = HOST` lets all of these through.
 
 **Database passwords must be long and random, or `open`.** Databases keep a form of
 each password from which a short one can be guessed, and SQL can reach that form by

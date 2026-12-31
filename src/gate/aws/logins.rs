@@ -89,7 +89,7 @@ fn cluster_token(
         (CLUSTER_NAME.into(), name.into()),
     ];
     let claim = v4::Claim::read(query, &headers)?.ok_or_else(bad)?;
-    let who_am_i = making::makes_key(host, claim.service(), &target, &headers, b"").is_none();
+    let who_am_i = making::makes_key(host, claim.service(), "GET", &target, &headers, b"").is_ok();
     if claim.service() != "sts" || !claim.signed.iter().any(|h| h == CLUSTER_NAME) || !who_am_i {
         return Err(bad());
     }
