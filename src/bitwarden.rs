@@ -360,6 +360,35 @@ pub fn name_line(var: &str, key: &str, id: &str) -> String {
     }
 }
 
+/// Whether a secret key can be written after `name:` on a generated line.
+///
+/// The one key-shape check generation and rename repair share, so the two
+/// cannot disagree about which keys the `name:` form may carry. A key outside
+/// this shape — empty, or holding a space, `=`, `#`, a quote or a line break
+/// — written verbatim would be malformed, would be read back as a truncated
+/// reference, or in the line-break case would write a further mapping into
+/// the file. Such a key is addressed by its UUID instead ([`mapping_line`]).
+pub fn key_fits_name_form(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-'))
+}
+
+/// A mapping line for `var` addressing secret `id`: in `name:` form when the
+/// key fits it, otherwise in the bare UUID form, which already carries the
+/// secret's identity in the value and so needs no source recording.
+///
+/// The single place that choice is made — generation picks the variable
+/// name, repair keeps the one it found, and both spell the line through here.
+pub fn mapping_line(var: &str, key: &str, id: &str) -> String {
+    if key_fits_name_form(key) {
+        name_line(var, key, id)
+    } else {
+        format!("{var}={id}")
+    }
+}
+
 /// Recover the one-mapping-per-line form of a 0.3.0 glued Bitwarden refs line.
 ///
 /// `va refresh` on the bash launcher captured each `VAR=name:KEY\n` with
@@ -672,6 +701,26 @@ mod tests {
             recorded_uuid("name:FOO # uuid:00000000-0000-0000-0000-000000000000"),
             None
         );
+    }
+
+    #[test]
+    fn a_mapping_line_uses_the_uuid_form_for_a_key_outside_the_name_shape() {
+        let u = "11111111-1111-1111-1111-111111111111";
+        assert_eq!(
+            mapping_line("VAR", "openai-api-key", u),
+            format!("VAR=name:openai-api-key # uuid:{u}")
+        );
+        for key in ["has spaces", "a=b", "x\ny", "a#b", ""] {
+            assert!(!key_fits_name_form(key), "key {key:?}");
+            assert_eq!(
+                mapping_line("VAR", key, u),
+                format!("VAR={u}"),
+                "key {key:?}"
+            );
+        }
+        for key in ["KEY", "openai-api-key", "a/b", "a.b", "A_1"] {
+            assert!(key_fits_name_form(key), "key {key:?}");
+        }
     }
 
     #[test]

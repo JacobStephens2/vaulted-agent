@@ -35,8 +35,12 @@ fn manifest_with_rename() -> String {
 }
 
 fn seam_with_manifest(body: &str) -> CliSeam {
+    seam_with_vault_and_manifest(VAULT, body)
+}
+
+fn seam_with_vault_and_manifest(vault: &str, body: &str) -> CliSeam {
     let seam = CliSeam::new();
-    let map = seam.write_secrets_json("vault.json", VAULT);
+    let map = seam.write_secrets_json("vault.json", vault);
     seam.install_fake_bws(&map);
     fs::write(seam.config_dir.join("manifests/bws.refs"), body).unwrap();
     fs::write(
@@ -157,6 +161,36 @@ fn prune_repairs_the_line_in_place_and_keeps_the_variable_name() {
         ),
         "repair was not surgical:\n{out}"
     );
+}
+
+#[test]
+fn a_rename_to_a_key_outside_the_name_shape_repairs_to_the_uuid_form() {
+    // The renamed secret's new key is outside the shape the generate path
+    // writes after `name:` - and it carries a newline plus a second mapping.
+    // Written verbatim, the repair would inject that mapping into the refs
+    // file. It must fall back to the UUID form, keeping the variable name,
+    // and the repaired file must pass the pre-flight gate.
+    let vault = r#"{"OPENAI_API_KEY": "sk-openai", "renamed key\nINJECTED=name:OPENAI_API_KEY": "[REDACTED]"}"#;
+    let seam = seam_with_vault_and_manifest(vault, &manifest_with_rename());
+    let (ok, out) = va(&seam, &["refresh", "--all", "--prune"]);
+    assert!(ok, "{out}");
+
+    let after = fs::read_to_string(refs_path(&seam)).unwrap();
+    assert_eq!(
+        after,
+        format!(
+            "# Bitwarden Secrets Manager refs (no secret values).\n\
+             # operator header, hand written\n\
+             \n\
+             OPENAI_API_KEY=name:OPENAI_API_KEY\n\
+             ASSEMBLY_API_KEY={RENAMED_UUID}\n"
+        ),
+        "repair was not the UUID form:\n{out}"
+    );
+    assert!(!after.contains("INJECTED"), "injected mapping:\n{after}");
+
+    let (ok, out) = va(&seam, &["secrets", "validate"]);
+    assert!(ok, "repaired file does not pass the gate:\n{out}");
 }
 
 #[test]
