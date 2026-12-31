@@ -180,7 +180,7 @@ pub fn plan(
 /// Names of settings that say where and as whom to log in. They are not keys,
 /// and programs need them as they are.
 const PLAIN: &[&str] = &[
-    "HOST", "HOSTNAME", "PORT", "USER", "USERNAME", "DATABASE", "DBNAME", "REGION", "SSLMODE",
+    "HOST", "HOSTNAME", "PORT", "USER", "USERNAME", "DATABASE", "DBNAME", "SSLMODE",
 ];
 
 fn is_plain(var: &str, value: &str) -> bool {
