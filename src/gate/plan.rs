@@ -231,6 +231,7 @@ fn local_query(scheme: Scheme, query: &str) -> String {
                 && !k.starts_with("ssl")
                 && !k.starts_with("tls")
                 && k != "channel_binding"
+                && k != "require_auth"
         })
         .collect();
     if scheme == Scheme::Postgres {
