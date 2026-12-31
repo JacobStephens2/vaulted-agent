@@ -675,13 +675,14 @@ impl Relay<'_> {
                     data = gzip.unpack(&data, last).map_err(|_| Stop::Cut)?;
                 }
                 scrub.more(body.more(&self.from_up));
-                if catch.as_mut().is_some_and(|c| c.sees(&data)) {
-                    let watch = self.asked.catch.take();
-                    return Err(watch.map_or(Stop::Cut, |w| Stop::Refuse(w.refusal)));
-                }
                 let mut clean = scrub.push(&data);
                 if last {
                     clean.extend(scrub.finish());
+                }
+                // After the scrubber, as the key that is bound is no new one.
+                if catch.as_mut().is_some_and(|c| c.sees(&clean)) {
+                    let watch = self.asked.catch.take();
+                    return Err(watch.map_or(Stop::Cut, |w| Stop::Refuse(w.refusal)));
                 }
                 if let Some(cut) = cut {
                     clean = cut.apply(clean);
@@ -752,16 +753,22 @@ impl Relay<'_> {
                 body,
                 chunked,
                 gzip,
+                json,
                 cut,
             } => {
-                let names = self.asked.catch.as_ref();
                 self.tell = Tell::Body {
                     body,
                     chunked,
                     gzip: gzip.then(|| Box::new(Repack::new())),
                     cut,
                     whole: self.asked.token.is_some().then(Vec::new),
-                    catch: names.map(|w| Catch::new(w.names.clone())),
+                    catch: match self.asked.catch.as_ref() {
+                        Some(w) => match w.starts {
+                            None => Some(Catch::new(w.names.clone())),
+                            Some(starts) => json.then(|| Catch::fresh(starts)),
+                        },
+                        None => None,
+                    },
                     scrub: Scrubber::new(&self.live.patterns),
                 };
             }

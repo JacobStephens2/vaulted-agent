@@ -698,6 +698,40 @@ pub fn makes_a_key(host: &str, method: &str, target: &str) -> bool {
     })
 }
 
+/// How the keys that a service makes begin, where they do so in a way of their
+/// own. Google is missing: `AIza` is on every web page that uses Firebase, and
+/// `GOOG1E` is the name of a key, not the key.
+const FRESH: &[(&str, &str)] = &[
+    ("*.github.com", "ghp_ gho_ ghu_ ghs_ ghr_ github_pat_"),
+    (
+        "gitlab.com",
+        "glpat- gloas- gldt- glrt- glrtr- glptt- glagent- glsoat- glft-",
+    ),
+    (
+        "*slack.com",
+        "xoxb- xoxp- xoxa- xoxe- xoxe.xoxb- xoxe.xoxp- xapp-",
+    ),
+    ("*.stripe.com", "sk_live_ sk_test_ rk_live_ rk_test_ whsec_"),
+    ("*.openai.com", "sk- ek_"),
+    ("*.anthropic.com", "sk-ant-"),
+    ("openrouter.ai", "sk-or-v1-"),
+    ("registry.npmjs.org", "npm_"),
+    ("hub.docker.com", "dckr_pat_ dckr_oat_"),
+    ("api.digitalocean.com", "dop_v1_ doo_v1_ dor_v1_"),
+    ("api.sendgrid.com", "SG."),
+    ("api.heroku.com", "HRKU-"),
+    ("api.supabase.com", "sbp_ sb_secret_"),
+    ("console.neon.tech", "napi_"),
+    ("*sentry.io", "sntrys_ sntryu_ sntrya_"),
+    ("api.linear.app", "lin_api_ lin_oauth_ lin_wh_"),
+    ("api.pulumi.com", "pul-"),
+];
+
+pub fn fresh_keys(host: &str) -> Option<&'static str> {
+    let row = FRESH.iter().find(|(h, _)| glob(h, host));
+    row.map(|(_, starts)| *starts)
+}
+
 /// Can a stranger read the address of this request? Whoever owns a bucket on
 /// Google Cloud Storage can have the addresses it is asked for written down,
 /// query and all, and has only to name it in the path.

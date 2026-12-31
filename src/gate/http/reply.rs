@@ -25,6 +25,8 @@ pub enum Then {
         chunked: bool,
         /// It is compressed, and has to be read, scrubbed and packed again.
         gzip: bool,
+        /// Its type is plain JSON, which that of a file from a repository is not.
+        json: bool,
         cut: Option<Cut>,
     },
 }
@@ -123,6 +125,9 @@ pub fn read(raw: &[u8], asked: &Expected, close: bool) -> Result<Reply, &'static
         }
     }
 
+    let json = head::words(&h, "content-type")
+        .first()
+        .is_some_and(|t| t.split(';').next() == Some("application/json"));
     let close = close
         || body.is_until_close()
         || if modern {
@@ -164,6 +169,7 @@ pub fn read(raw: &[u8], asked: &Expected, close: bool) -> Result<Reply, &'static
             body,
             chunked,
             gzip,
+            json,
             cut,
         },
         close,

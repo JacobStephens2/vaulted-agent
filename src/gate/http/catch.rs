@@ -1,4 +1,4 @@
-//! Finds a secret in a reply by the name of its field, while it streams by.
+//! Finds a secret in a reply by its field, while it streams by.
 //!
 //! Calls that answer with a key are refused by name (`aws::making`), but Amazon
 //! adds services faster than any list grows, and some answers hold a secret only
@@ -9,6 +9,12 @@
 //!
 //! The finding comes with the first character of the value, so nothing has to be
 //! held back: what was sent before does no harm.
+//!
+//! Other companies' keys have no such name, but many begin in a way of their own
+//! (`known::fresh_keys`). There it is a JSON field that is named like a key, with
+//! a value that begins like one. It is found some characters in, when what was sent
+//! is still no use. Text, code and documentation pass: a chat message or a file
+//! comes in a field that is not named so, or as a value with more in front.
 
 use std::sync::Arc;
 
@@ -36,6 +42,8 @@ type Names = Arc<[&'static str]>;
 #[derive(Clone)]
 pub struct Watch {
     pub names: Vec<&'static str>,
+    /// Look for keys that begin like this instead, see `known::fresh_keys`.
+    pub starts: Option<&'static str>,
     pub refusal: Refusal,
 }
 
@@ -56,6 +64,7 @@ enum Form {
     Xml(Xml),
     Cbor(Cbor),
     Events(Events),
+    Fresh(Fresh),
 }
 
 impl Catch {
@@ -64,6 +73,21 @@ impl Catch {
             first: Vec::new(),
             form: Form::Unknown,
             names: names.into(),
+        }
+    }
+
+    /// Looks in JSON for keys that begin like one of `starts`.
+    pub fn fresh(starts: &'static str) -> Self {
+        Self {
+            first: Vec::new(),
+            names: [].into(),
+            form: Form::Fresh(Fresh {
+                starts,
+                escaped: false,
+                text: None,
+                last: Vec::new(),
+                named: false,
+            }),
         }
     }
 
@@ -86,6 +110,7 @@ impl Catch {
             Form::Xml(f) => data.iter().any(|&b| f.sees(b)),
             Form::Cbor(f) => data.iter().any(|&b| f.sees(b)),
             Form::Events(f) => f.sees(data),
+            Form::Fresh(f) => data.iter().any(|&b| f.sees(b)),
         }
     }
 }
@@ -201,6 +226,58 @@ impl Json {
         };
         false
     }
+}
+
+struct Fresh {
+    /// How the keys begin, with a space between.
+    starts: &'static str,
+    escaped: bool,
+    /// The start of the string being read, and of the last one.
+    text: Option<Vec<u8>>,
+    last: Vec<u8>,
+    /// The last field is named like a key.
+    named: bool,
+}
+
+/// So much of a key may go out. The shortest there are have 20 characters.
+const PART: usize = 12;
+
+impl Fresh {
+    fn sees(&mut self, b: u8) -> bool {
+        let quote = b == b'"' && !self.escaped;
+        self.escaped = b == b'\\' && !self.escaped;
+        match &mut self.text {
+            Some(text) if quote => {
+                self.last = std::mem::take(text);
+                self.text = None;
+            }
+            Some(text) if text.len() < 64 => {
+                text.push(b);
+                return self.named && is_fresh(self.starts, text);
+            }
+            Some(_) => {}
+            None if quote => self.text = Some(Vec::new()),
+            None if b == b':' => self.named = is_key_name(&self.last),
+            None => {}
+        }
+        false
+    }
+}
+
+fn is_fresh(starts: &str, text: &[u8]) -> bool {
+    starts.split(' ').any(|start| {
+        let tail = text.strip_prefix(start.as_bytes());
+        // One that is shown in part only goes on with dots or stars.
+        let word = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+        tail.is_some_and(|t| t.len() > PART && t.iter().all(word))
+    })
+}
+
+fn is_key_name(name: &[u8]) -> bool {
+    let name = String::from_utf8_lossy(name).to_ascii_lowercase();
+    let words = ["key", "token", "secret", "value", "passw", "credential"];
+    // GitHub puts one that lasts minutes into every reply about a repository.
+    words.iter().any(|w| name.contains(w)) && name != "temp_clone_token"
 }
 
 struct Xml {
@@ -514,6 +591,36 @@ mod tests {
         match s.len() {
             n @ 0..=23 => [&[0x60 + n as u8], s.as_bytes()].concat(),
             n => [&[0x78, n as u8], s.as_bytes()].concat(),
+        }
+    }
+
+    #[test]
+    fn a_fresh_key_is_seen_by_how_it_begins() {
+        let sees = |starts: &'static str, reply: &str| {
+            let whole = Catch::fresh(starts).sees(reply.as_bytes());
+            let mut c = Catch::fresh(starts);
+            assert_eq!(reply.as_bytes().chunks(1).any(|b| c.sees(b)), whole);
+            whole
+        };
+        let git = "ghs_ github_pat_";
+        for reply in [
+            r#"{"token":"ghs_0123456789abcdef0123"}"#,
+            r#"{"a":"\\","new_key" : { "value" :"github_pat_0123456789abcdef"}}"#,
+            r#"{"tokens":["x","ghs_0123456789abcdef"]}"#,
+        ] {
+            assert!(sees(git, reply), "{reply}");
+        }
+        for reply in [
+            r#"{"body":"ghs_0123456789abcdef0123"}"#,
+            r#"{"token":"use ghs_0123456789abcdef0123"}"#,
+            r#"{"token":"ghs_0123...cdef and more"}"#,
+            r#"{"token":"ghs_************************"}"#,
+            r#"{"token":"glpat-0123456789abcdef"}"#,
+            r#"{"temp_clone_token":"ghs_0123456789abcdef"}"#,
+            r#"{"content":"{\"token\":\"ghs_0123456789abcdef\"}"}"#,
+            r#"{"token":"","name":"ghs_0123456789abcdef"}"#,
+        ] {
+            assert!(!sees(git, reply), "{reply}");
         }
     }
 
