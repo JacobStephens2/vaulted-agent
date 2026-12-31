@@ -37,6 +37,10 @@ fn ctx(conf: &str) -> Ctx {
         ring: p.ring,
         net: crate::gate::net::Net::new(conf).unwrap(),
         agent_uid: 0,
+        local_tls: crate::gate::http::Ca::new()
+            .unwrap()
+            .local_config()
+            .unwrap(),
     }
 }
 

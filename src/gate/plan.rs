@@ -49,6 +49,7 @@ pub fn plan(
             || conf.open.contains(var)
             || literals.contains(var)
             || aws::is_plain(var, value)
+            || is_plain(var, value)
         {
             p.env.insert(var.clone(), value.to_string());
             continue;
@@ -101,7 +102,10 @@ pub fn plan(
                 }
             }
         }
-        let binds = aws::binds(var, conf);
+        let mut binds = aws::binds(var, conf);
+        if binds.is_empty() {
+            binds.extend(by_neighbours(var, secrets));
+        }
         let stand_in = aws::stand_in(var, value, &binds, random).unwrap_or(stand_in);
         if binds.is_empty() {
             if value.contains("PRIVATE KEY-----") {
@@ -173,6 +177,66 @@ pub fn plan(
     Ok(p)
 }
 
+/// Names of settings that say where and as whom to log in. They are not keys,
+/// and programs need them as they are.
+const PLAIN: &[&str] = &[
+    "HOST", "HOSTNAME", "PORT", "USER", "USERNAME", "DATABASE", "DBNAME", "REGION", "SSLMODE",
+];
+
+fn is_plain(var: &str, value: &str) -> bool {
+    let named = PLAIN.iter().any(|p| {
+        var.strip_suffix(p)
+            .is_some_and(|stem| stem.is_empty() || stem.ends_with('_') || stem == "PG")
+    });
+    named
+        && value.len() <= 253
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.@:".contains(&b))
+        && !PREFIXES.iter().any(|(p, _)| value.starts_with(p))
+}
+
+/// Where a database password belongs, from the settings beside it in the same
+/// Manifest: `DB_PASSWORD` next to `DB_HOST` and `DB_PORT`, `PGPASSWORD` next to
+/// `PGHOST`. The Manifest is out of the agent's reach, like `gate.conf`.
+fn by_neighbours(var: &str, secrets: &HashMap<String, SecretValue>) -> Option<Bind> {
+    let stem = LOGIN_WORDS.iter().find_map(|s| var.strip_suffix(s))?;
+    let get = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|n| secrets.get(&format!("{stem}{n}")))
+            .map(|v| v.expose().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let host = get(&["HOST", "HOSTNAME"])?;
+    let port = get(&["PORT", "TCP_PORT"]);
+    let kind = [
+        ("postgres", "PG", "POSTGRES", "5432"),
+        ("mysql", "MYSQL", "MARIADB", "3306"),
+        ("redis", "REDIS", "VALKEY", "6379"),
+    ]
+    .iter()
+    .find(|(_, a, b, p)| {
+        stem.starts_with(a) || stem.contains(b) || port.as_deref().is_some_and(|x| x == *p)
+    })?;
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    let port = port.unwrap_or_else(|| kind.3.to_string());
+    let (mut bind, _) = split_url(&format!("{}://{host}:{port}", kind.0)).ok()?;
+    bind.user = get(&["USER", "USERNAME"]);
+    bind.path = get(&["DATABASE", "DBNAME", "NAME", "DB"]).unwrap_or_default();
+    bind.query = get(&["SSLMODE"])
+        .map(|m| format!("sslmode={m}"))
+        .unwrap_or_default();
+    Some(bind)
+}
+
+/// Endings of the name of a login password.
+const LOGIN_WORDS: &[&str] = &["PASSWORD", "PASSWD", "PASS", "PWD"];
+
 /// Fill in what needed a port: the address of each database listener. Then
 /// apply aliases, which copy the finished value (never a key).
 pub fn finish(p: &mut Plan, ports: &[u16], aliases: &[(String, String)]) {
@@ -204,7 +268,7 @@ pub fn finish(p: &mut Plan, ports: &[u16], aliases: &[(String, String)]) {
                 ("MYSQL_TCP_PORT".into(), port.to_string()),
             ],
             // DB_PASSWORD, DB_PASS, DBPASSWORD -> DB_HOST, DB_PORT
-            _ => ["PASSWORD", "PASSWD", "PASS", "PWD"]
+            _ => LOGIN_WORDS
                 .iter()
                 .find_map(|s| l.var.strip_suffix(s))
                 .map(|stem| {
@@ -368,6 +432,33 @@ mod tests {
             ("127.0.0.1", "7001")
         );
         assert!(p.notes[0].contains("MYSTERY"));
+    }
+
+    #[test]
+    fn a_password_beside_its_host_needs_no_line_in_gate_conf() {
+        let p = run(
+            &[
+                ("PGHOST", "db.internal"),
+                ("PGUSER", "app"),
+                ("PGPASSWORD", "R3al"),
+                ("SHOP_DB_HOST", "10.0.0.7"),
+                ("SHOP_DB_PORT", "3306"),
+                ("SHOP_DB_PASSWORD", "R3al"),
+                ("ODD_USER", "ghp_0123456789"),
+            ],
+            "",
+            &[],
+        );
+        let to = |i: usize| {
+            let d = &p.locals[i].bind.dest;
+            (d.scheme, d.host.as_str(), d.port)
+        };
+        assert_eq!(to(0), (Scheme::Postgres, "db.internal", 5432));
+        assert_eq!(to(1), (Scheme::Mysql, "10.0.0.7", 3306));
+        assert_eq!(p.env["PGHOST"], "127.0.0.1");
+        assert_eq!(p.env["PGUSER"], "app");
+        assert_eq!(p.env["SHOP_DB_PORT"], "7001");
+        assert_ne!(p.env["ODD_USER"], "ghp_0123456789");
     }
 
     #[test]
