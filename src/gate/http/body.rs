@@ -45,6 +45,13 @@ impl Body {
     pub fn is_until_close(&self) -> bool {
         self.state == State::UntilClose
     }
+    /// How much is still to come, if that is known.
+    pub fn left(&self) -> Option<u64> {
+        match self.state {
+            State::Length(n) => Some(n),
+            _ => None,
+        }
+    }
     pub fn done(&self) -> bool {
         self.state == State::Done
     }

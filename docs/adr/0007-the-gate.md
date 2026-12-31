@@ -78,6 +78,30 @@ the last step, towards the service it is bound to, and ends with the agent.
   judge the other claims: what the key may do is the service's affair. The access
   token that comes back becomes a stand-in too.
 
+- **AWS calls that answer with a login are refused by a table and by a look at
+  the reply.** `scripts/aws_key_calls.py` makes the table from the service
+  descriptions in botocore and stops at anything nobody has decided on yet, so run
+  it again with a newer botocore from time to time. Calls that always answer with a
+  login are refused and never sent. Many lists and descriptions only have room for
+  one, such as the password an Amplify app may have. They are sent, and the gate
+  reads the reply: it is broken off where one of the fields named in the table gets
+  a value (JSON, XML, CBOR, event streams). A short reply waits until it is complete,
+  so that the agent gets the reason instead. For what Amazon adds later, the same is
+  done with every reply to a request signed with a real key, for `SecretAccessKey`
+  and for access, bearer, refresh and session tokens. `allow_key_making` turns all of
+  this off for a host.
+- **What the look at AWS replies leaves out.** Other names, such as `Password`,
+  `Token` or `ClientSecret`, are looked for only in the calls the table gives them
+  for: elsewhere Amazon uses them for blanked values, page marks and settings. The
+  answers of customers' own programs, models and document stores (Lambda, API
+  Gateway, Bedrock, OpenSearch and the like) are searched for `SecretAccessKey` only. S3 objects are not searched, since they may hold anything,
+  and version 2 signatures go to S3 alone. Nor are the replies of an EKS cluster or a
+  CodeCommit repository: those are the customer's own objects and files, and neither
+  service hands out AWS logins. Websocket frames are not searched either.
+- **A signature must name the service of its host.** Otherwise a call to STS signed
+  as one to S3 would be judged as one to S3. Amazon refuses it too, but the gate
+  should not depend on that.
+
 ## Invariants (additions to CONTEXT.md)
 
 1. No key of a gated launch is ever in the agent account's environment, argv,

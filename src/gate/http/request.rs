@@ -1,6 +1,7 @@
 //! From what the agent asked to what the service is sent.
 
 use super::body::{content_length, is_chunked, Body};
+use super::catch::Watch;
 use super::graphql;
 use super::head::{self, Headers};
 use super::range::{self, Part};
@@ -13,7 +14,7 @@ use crate::gate::Ctx;
 use crate::gate::{jwt, known};
 
 /// Why the gate answers a request itself.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Refusal {
     pub status: u16,
     pub why: String,
@@ -52,6 +53,8 @@ pub struct Expected {
     pub part: Option<Part>,
     /// A compressed reply passes unread: only signatures go to this service.
     pub exact: bool,
+    /// The reply may turn out to hold an AWS login.
+    pub catch: Option<Watch>,
     /// The reply holds an access token. With it, the signed token that was sent.
     pub token: Option<(jwt::Call, String)>,
 }
@@ -66,7 +69,7 @@ const REROUTING: &[&str] = &[
     "forwarded",
 ];
 
-const OVERRIDES: &[&str] = &[
+pub const OVERRIDES: &[&str] = &[
     "x-http-method-override",
     "x-http-method",
     "x-method-override",
@@ -243,15 +246,22 @@ impl Parsed {
         let (method, mut target, mut h) = (self.method, self.target, self.headers);
 
         let mut mode = BodyMode::AsIs;
+        let mut catch = None;
         let signs = aws::handles(ctx, to);
         if signs {
             // First of all, because the signature covers the headers as they are.
             // Whatever changes below is what `aws` leaves out of its own.
-            mode =
-                aws::sign(ctx, to, &method, &mut target, &mut h, body).map_err(|why| Refusal {
-                    body: Some(aws::refusal(&target, &h, &why)),
-                    ..refuse(403, why)
-                })?;
+            let refusal = |target: &str, h: &Headers, why: String| Refusal {
+                body: Some(aws::refusal(target, h, &why)),
+                ..refuse(403, why)
+            };
+            let signed = aws::sign(ctx, to, &method, &mut target, &mut h, body)
+                .map_err(|why| refusal(&target, &h, why))?;
+            mode = signed.mode;
+            catch = signed.watch.map(|(names, why)| Watch {
+                names,
+                refusal: refusal(&target, &h, why),
+            });
         } else {
             head::remove(&mut h, REROUTING);
             h.retain(|(n, _)| !n.eq_ignore_ascii_case("host"));
@@ -321,6 +331,7 @@ impl Parsed {
                 close,
                 part,
                 exact,
+                catch,
                 token,
             },
         })

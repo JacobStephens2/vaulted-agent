@@ -27,6 +27,7 @@ type Act = fn(&str, &mut Tls<ServerConnection>);
 
 /// A gate in front of a fake service, both in this process.
 struct Rig {
+    host: &'static str,
     gate: u16,
     service: u16,
     ca: String,
@@ -53,23 +54,39 @@ fn context(conf: &str, binds: &[&str]) -> Ctx {
 }
 
 fn rig(act: Act) -> Rig {
+    rig_at("api.test", act, |conf, port| {
+        let mut ctx = context(conf, &[&format!("https://api.test:{port} query:key")]);
+        let to = Dest {
+            scheme: Scheme::Https,
+            host: "api.test".into(),
+            port,
+        };
+        let signs = held(&mut ctx.ring, to);
+        (ctx, signs)
+    })
+}
+
+/// A service of Amazon's, with an AWS login in the gate.
+fn aws_rig(host: &'static str, more: &str, act: Act) -> Rig {
+    rig_at(host, act, |conf, port| {
+        let bind = format!("bind = AWS_SECRET_ACCESS_KEY = aws://*.amazonaws.com:{port}");
+        let ctx = aws::tests::ctx(&format!("{conf}{bind}\n{more}"));
+        (ctx, String::new())
+    })
+}
+
+fn rig_at(host: &'static str, act: Act, ctx: impl Fn(&str, u16) -> (Ctx, String)) -> Rig {
     let ca = Ca::new().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let service = listener.local_addr().unwrap().port();
     let mut file = tempfile::NamedTempFile::new().unwrap();
     file.write_all(ca.pem().as_bytes()).unwrap();
     let conf = format!(
-        "ca = {}\nresolve = api.test = 127.0.0.1\nresolve = other.test = 127.0.0.1\n",
+        "ca = {} for {host}\nresolve = {host} = 127.0.0.1\nresolve = other.test = 127.0.0.1\n",
         file.path().display()
     );
-    let mut ctx = context(&conf, &[&format!("https://api.test:{service} query:key")]);
-    let at = |host: &str| Dest {
-        scheme: Scheme::Https,
-        host: host.into(),
-        port: service,
-    };
-    let signs = held(&mut ctx.ring, at("api.test"));
-    let cert = ca.server("api.test").unwrap();
+    let (ctx, signs) = ctx(&conf, service);
+    let cert = ca.server(host).unwrap();
     let (tell, heads) = channel();
     std::thread::spawn(move || {
         for s in listener.incoming() {
@@ -90,6 +107,7 @@ fn rig(act: Act) -> Rig {
     let gate = l.local_addr().unwrap().port();
     std::thread::spawn(move || serve(Arc::new(ctx), l, own));
     Rig {
+        host,
         gate,
         service,
         ca: pem,
@@ -150,9 +168,9 @@ impl Rig {
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let name = ServerName::try_from("api.test").unwrap();
+        let name = ServerName::try_from(self.host).unwrap();
         let c = ClientConnection::new(Arc::new(c), name).unwrap();
-        StreamOwned::new(c, self.tcp("api.test"))
+        StreamOwned::new(c, self.tcp(self.host))
     }
 
     /// Send `raw`, with `HOST` standing for the service, and read to the end.
@@ -813,4 +831,215 @@ fn read_body(head: &str, s: &mut impl Read) -> Vec<u8> {
     let mut body = vec![0; n];
     s.read_exact(&mut body).unwrap();
     body
+}
+
+/// A request to AWS, signed with the stand-in.
+fn aws_call(r: &Rig, service: &str, method: &str, target: &str) -> Tls<ClientConnection> {
+    let host = format!("{}:{}", r.host, r.service);
+    let call = (service, host.as_str(), target, &[][..], "{}");
+    let mut s = r.connect();
+    s.write_all(&aws::tests::signed(method, call).raw())
+        .unwrap();
+    s
+}
+
+/// All that comes, and whether it ended as TLS should.
+fn rest(s: &mut impl Read) -> (String, bool) {
+    let mut got = Vec::new();
+    let whole = s.read_to_end(&mut got).is_ok();
+    (String::from_utf8_lossy(&got).into_owned(), whole)
+}
+
+const NEW_KEY: &str = r#"{"AccessKeyId":"new","SecretAccessKey":"fresh","SessionToken":"t"}"#;
+
+#[test]
+fn a_call_that_makes_an_aws_key_never_leaves_the_gate() {
+    let act: Act = |_, s| {
+        let n = NEW_KEY.len();
+        let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n{NEW_KEY}");
+    };
+    let host = "lakeformation.us-east-1.amazonaws.com";
+    let call = "/GetTemporaryGlueFunctionCredentials";
+    let closed = aws_rig(host, "", act);
+    let (got, _) = rest(&mut aws_call(&closed, "lakeformation", "POST", call));
+    assert!(got.starts_with("HTTP/1.1 403 "), "{got}");
+    assert!(got.contains("GetTemporaryGlueFunctionCredentials is blocked"));
+    assert!(closed.heads.try_recv().is_err());
+    // One that no table knows: its answer gives it away.
+    let (got, _) = rest(&mut aws_call(&closed, "lakeformation", "POST", "/New"));
+    assert!(closed.head().starts_with("POST /New "));
+    assert!(got.starts_with("HTTP/1.1 403 "), "{got}");
+    assert!(got.contains("allow_key_making = lakeformation"), "{got}");
+    assert!(got.contains("__type") && !got.contains("fresh"), "{got}");
+
+    let open = aws_rig(host, "allow_key_making = *.amazonaws.com", act);
+    for target in [call, "/New"] {
+        let mut s = aws_call(&open, "lakeformation", "POST", target);
+        let head = read_head(&mut s).unwrap();
+        assert_eq!(read_body(&head, &mut s), NEW_KEY.as_bytes());
+    }
+}
+
+/// Answers by what the path asks for.
+fn new_service(head: &str, s: &mut Tls<ServerConnection>) {
+    let mut say = |b: &[u8]| {
+        let _ = s.write_all(b);
+        let _ = s.flush();
+    };
+    let packed = |text: &str| {
+        let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(text.as_bytes()).unwrap();
+        z.finish().unwrap()
+    };
+    let chunk = |b: &[u8]| [format!("{:x}\r\n", b.len()).as_bytes(), b, b"\r\n"].concat();
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n";
+    let path = head.split(' ').nth(1).unwrap();
+    match path {
+        // The key is cut in two, and comes after the head went out.
+        "/late" => {
+            say(format!("{chunked}\r\n").as_bytes());
+            say(&chunk(b"{\"Items\":[],"));
+            std::thread::sleep(Duration::from_millis(200));
+            say(&chunk(&NEW_KEY.as_bytes()[1..30]));
+            std::thread::sleep(Duration::from_millis(200));
+            say(&chunk(&NEW_KEY.as_bytes()[30..]));
+            say(b"0\r\n\r\n");
+        }
+        // Goes on when the agent has seen the first part.
+        "/stream" => {
+            say(format!("{chunked}\r\n").as_bytes());
+            for i in 0..5 {
+                say(&chunk(format!("{{\"tick\":{i}}}").as_bytes()));
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            say(b"0\r\n\r\n");
+        }
+        "/packed" | "/packed-log" => {
+            let text = match path {
+                "/packed" => NEW_KEY.to_string(),
+                _ => serde_json::json!({ "message": NEW_KEY }).to_string(),
+            };
+            let body = packed(&text);
+            let n = body.len();
+            let head = format!("Content-Encoding: gzip\r\nx-amz-crc32: 1\r\nContent-Length: {n}");
+            say(format!("HTTP/1.1 200 OK\r\n{head}\r\n\r\n").as_bytes());
+            say(&body);
+        }
+        "/other-packed" => {
+            say(b"HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 1\r\n\r\nx");
+        }
+        "/log" => {
+            let body = serde_json::json!({ "message": NEW_KEY }).to_string();
+            let n = body.len();
+            say(format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n{body}").as_bytes());
+        }
+        "/apps" | "/apps/1" | "/token" => {
+            let body = match path {
+                "/apps" => r#"{"apps":[{"name":"a","password":"x"}]}"#,
+                "/token" => r#"{"hits":[{"accessToken":"x"}]}"#,
+                _ => r#"{"app":{"name":"a","basicAuthCredentials":"dTpw"}}"#,
+            };
+            let n = body.len();
+            say(format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n{body}").as_bytes());
+        }
+        "/empty" => say(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+        _ => {
+            let n = NEW_KEY.len();
+            say(format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n{NEW_KEY}").as_bytes());
+        }
+    }
+}
+
+#[test]
+fn a_new_aws_key_in_a_reply_is_cut_off_and_all_else_streams() {
+    let r = aws_rig("newthing.us-east-1.amazonaws.com", "", new_service);
+    let call = |target: &str| aws_call(&r, "newthing", "GET", target);
+
+    let mut s = call("/late");
+    assert!(read_head(&mut s).unwrap().starts_with("HTTP/1.1 200 "));
+    let (got, whole) = rest(&mut s);
+    // No last chunk and no goodbye: this is no complete reply.
+    assert!(
+        !whole && got.contains("Items") && !got.contains("0\r\n\r\n"),
+        "{got}"
+    );
+    assert!(!got.contains("fresh"), "{got}");
+
+    for target in ["/packed", "/other-packed"] {
+        let (got, _) = rest(&mut call(target));
+        assert!(got.starts_with("HTTP/1.1 403 ") || got.starts_with("HTTP/1.1 502 "));
+        assert!(got.contains("vaulted-agent gate: "), "{got}");
+    }
+
+    // The same text inside a document is somebody's data.
+    let log = serde_json::json!({ "message": NEW_KEY }).to_string();
+    let mut s = call("/log");
+    let head = read_head(&mut s).unwrap();
+    assert_eq!(read_body(&head, &mut s), log.as_bytes());
+    let mut s = call("/packed-log");
+    assert!(!read_head(&mut s).unwrap().contains("x-amz-crc32"));
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(&chunks(&mut s).concat()[..])
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(text, log);
+    assert!(read_head(&mut call("/empty")).unwrap().contains(" 200 "));
+
+    // What a stream has sent does not wait for what is to come.
+    let mut s = call("/stream");
+    let start = std::time::Instant::now();
+    read_head(&mut s).unwrap();
+    let first = chunk(&mut s);
+    assert!(start.elapsed() < Duration::from_millis(900));
+    assert_eq!(first, b"{\"tick\":0}");
+    assert_eq!(chunks(&mut s).len(), 4);
+}
+
+/// The next chunk of a body; an empty one is the end.
+fn chunk(s: &mut impl Read) -> Vec<u8> {
+    let mut line = Vec::new();
+    while !line.ends_with(b"\r\n") {
+        let mut one = [0];
+        s.read_exact(&mut one).unwrap();
+        line.push(one[0]);
+    }
+    let size = std::str::from_utf8(&line[..line.len() - 2]).unwrap();
+    let mut data = vec![0; usize::from_str_radix(size, 16).unwrap() + 2];
+    s.read_exact(&mut data).unwrap();
+    data.truncate(data.len() - 2);
+    data
+}
+
+fn chunks(s: &mut impl Read) -> Vec<Vec<u8>> {
+    std::iter::from_fn(|| Some(chunk(s)).filter(|c| !c.is_empty())).collect()
+}
+
+#[test]
+fn a_list_is_answered_unless_there_is_a_password_in_it() {
+    let r = aws_rig("amplify.us-east-1.amazonaws.com", "", new_service);
+    let mut s = aws_call(&r, "amplify", "GET", "/apps");
+    let head = read_head(&mut s).unwrap();
+    assert!(read_body(&head, &mut s).starts_with(b"{\"apps\""), "{head}");
+    let (got, _) = rest(&mut aws_call(&r, "amplify", "GET", "/apps/1"));
+    assert!(got.starts_with("HTTP/1.1 403 "), "{got}");
+    assert!(
+        got.contains("was held back") && !got.contains("dTpw"),
+        "{got}"
+    );
+
+    // A token by its usual name, but not in what a search finds in the logs.
+    let r = aws_rig("newthing.us-east-1.amazonaws.com", "", new_service);
+    let (got, _) = rest(&mut aws_call(&r, "newthing", "GET", "/token"));
+    assert!(got.starts_with("HTTP/1.1 403 "), "{got}");
+    let r = aws_rig("logs.us-east-1.es.amazonaws.com", "", new_service);
+    let mut s = aws_call(&r, "es", "GET", "/token");
+    assert!(read_head(&mut s).unwrap().starts_with("HTTP/1.1 200 "));
+}
+
+#[test]
+fn objects_in_s3_may_hold_anything() {
+    let r = aws_rig("b.s3.us-east-1.amazonaws.com", "", new_service);
+    let mut s = aws_call(&r, "s3", "GET", "/key.json");
+    let head = read_head(&mut s).unwrap();
+    assert_eq!(read_body(&head, &mut s), NEW_KEY.as_bytes());
 }

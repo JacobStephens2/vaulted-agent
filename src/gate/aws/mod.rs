@@ -19,13 +19,14 @@
 //!   names the key ID and token, so the whole upload would have to be written
 //!   anew. Such forms are made for browsers, which do not go through the gate.
 
+mod calls;
 mod chunked;
 mod env;
 mod logins;
 mod making;
 pub mod rds;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 mod v2;
 mod v4;
 
@@ -33,6 +34,7 @@ pub use chunked::ChunkSigner;
 pub use env::{binds, is_plain, no_express_sessions, stand_in, HOSTS};
 
 use super::core::{Dest, Scheme, Slot};
+use super::http::NAMES;
 use super::Ctx;
 
 pub type Headers = Vec<(String, Vec<u8>)>;
@@ -52,6 +54,34 @@ pub enum BodyMode {
     AsIs,
     /// Pass the body through the signer. Its length does not change.
     Rechunk(Box<ChunkSigner>),
+}
+
+/// Services that pass on what a customer's program or model said, or documents a
+/// customer stored, as they are. These may well have a token in them.
+const DOCUMENTS: &[&str] = &[
+    "aoss",
+    "appconfig",
+    "bedrock",
+    "bedrock-agentcore",
+    "es",
+    "iotdata",
+    "iotdevicegateway",
+    "lambda",
+    "neptune-db",
+    "sagemaker",
+];
+
+/// A request that was signed again, or needed no such thing.
+pub struct Signed {
+    pub mode: BodyMode,
+    /// The fields that hold a login if the reply has one, and what to say then.
+    pub watch: Option<(Vec<&'static str>, String)>,
+}
+
+impl From<BodyMode> for Signed {
+    fn from(mode: BodyMode) -> Self {
+        Signed { mode, watch: None }
+    }
 }
 
 /// Is there an AWS key for this host?
@@ -83,13 +113,13 @@ pub fn sign(
     target: &mut String,
     headers: &mut Headers,
     body: Option<&[u8]>,
-) -> Result<BodyMode, String> {
+) -> Result<Signed, String> {
     let query = target.split_once('?').map_or("", |(_, q)| q);
     if let Some(claim) = v4::Claim::read(query, headers)? {
         return sign_v4(ctx, to, method, target, headers, body, claim);
     }
     if let Some(claim) = v2::Claim::read(query, headers)? {
-        return sign_v2(ctx, to, method, target, headers, claim);
+        return sign_v2(ctx, to, method, target, headers, claim).map(Signed::from);
     }
     logins::sign(ctx, to, target, headers)?;
     // Version 4A has a key pair made from the secret. Say so, rather than let
@@ -103,7 +133,7 @@ pub fn sign(
                 .into(),
         );
     }
-    Ok(BodyMode::AsIs)
+    Ok(BodyMode::AsIs.into())
 }
 
 fn sign_v4(
@@ -114,7 +144,7 @@ fn sign_v4(
     headers: &mut Headers,
     body: Option<&[u8]>,
     mut claim: v4::Claim,
-) -> Result<BodyMode, String> {
+) -> Result<Signed, String> {
     let at = aws(to);
     let query = target.split_once('?').map_or("", |(_, q)| q);
 
@@ -152,23 +182,46 @@ fn sign_v4(
         }
     }
     let Some((stand_in, their_key, how, payload)) = found else {
-        return not_ours(ctx, &at, &claim.id);
+        return not_ours(ctx, &at, &claim.id).map(Signed::from);
     };
     let secret = ctx
         .ring
         .unlock(&at, stand_in)
         .ok_or_else(|| not_known(&claim.id))?;
 
+    // Not `to`: a login for a cluster is a request to STS inside another one.
+    let host = header(headers, "host")?.unwrap_or_default();
+    let host = host.split(':').next().unwrap_or_default().to_lowercase();
+    if !making::fits(&host, claim.service()) {
+        return Err(format!(
+            "the request is signed for a service that is not the one at {host}"
+        ));
+    }
     let call = making::makes_key(
         &to.host,
         claim.service(),
+        method,
         target,
         headers,
         body.unwrap_or_default(),
     );
-    if let Some(call) = call {
-        may_make_keys(ctx, to, &call)?;
-    }
+    let allowed = may_make_keys(ctx, to);
+    let watch = match call {
+        _ if allowed => None,
+        Err(call) => return Err(blocked(to, &call, making::holds(&call))),
+        _ if making::is_object_store(&host, claim.service()) => None,
+        Ok(mut names) => {
+            // The table knows the fields of the calls it names.
+            let theirs = somebodys_code(&host) || DOCUMENTS.contains(&claim.service());
+            let some = if names.is_empty() && !theirs {
+                NAMES
+            } else {
+                &NAMES[..1]
+            };
+            names.extend(some);
+            Some((names, held_back(to)))
+        }
+    };
 
     limit_time(&claim, target)?;
     let id = real_id(ctx, &at, &claim.id)?;
@@ -205,10 +258,10 @@ fn sign_v4(
         set_header(headers, "authorization", value);
     }
 
-    match payload.strip_prefix("STREAMING-") {
-        None | Some("UNSIGNED-PAYLOAD-TRAILER") => Ok(BodyMode::AsIs),
+    let mode = match payload.strip_prefix("STREAMING-") {
+        None | Some("UNSIGNED-PAYLOAD-TRAILER") => BodyMode::AsIs,
         Some(kind @ ("AWS4-HMAC-SHA256-PAYLOAD" | "AWS4-HMAC-SHA256-PAYLOAD-TRAILER")) => {
-            Ok(BodyMode::Rechunk(Box::new(ChunkSigner {
+            BodyMode::Rechunk(Box::new(ChunkSigner {
                 stand_in: their_key,
                 real: real_key,
                 context: format!("{}\n{}\n", claim.date, claim.scope),
@@ -217,12 +270,15 @@ fn sign_v4(
                 trailer: kind.ends_with("TRAILER"),
                 held: Vec::new(),
                 state: chunked::State::Pieces,
-            })))
+            }))
         }
-        Some(_) => Err(format!(
-            "the gate cannot sign a body of the kind {payload} again"
-        )),
-    }
+        Some(_) => {
+            return Err(format!(
+                "the gate cannot sign a body of the kind {payload} again"
+            ))
+        }
+    };
+    Ok(Signed { mode, watch })
 }
 
 /// Let nothing be signed that is good for long after the session, see [`LONGEST`].
@@ -378,6 +434,10 @@ fn somebodys_code(host: &str) -> bool {
 
 /// Is this a name Amazon gives out, for itself or for a customer?
 fn amazons(host: &str) -> bool {
+    without_suffix(host).is_some()
+}
+
+fn without_suffix(host: &str) -> Option<&str> {
     [
         ".amazonaws.com",
         ".amazonaws.com.cn",
@@ -386,7 +446,7 @@ fn amazons(host: &str) -> bool {
         ".on.aws",
     ]
     .iter()
-    .any(|s| host.ends_with(s))
+    .find_map(|s| host.strip_suffix(s))
 }
 
 /// Is this one of Amazon's own services? None of them repeats a login, so a
@@ -403,22 +463,31 @@ fn named(ctx: &Ctx, to: &Dest) -> bool {
     binds.any(|b| b.dest == at)
 }
 
-fn may_make_keys(ctx: &Ctx, to: &Dest, call: &str) -> Result<(), String> {
+fn may_make_keys(ctx: &Ctx, to: &Dest) -> bool {
     let at = aws(to);
-    let allowed = ctx.net.conf().allow_key_making.iter().any(|host| {
+    ctx.net.conf().allow_key_making.iter().any(|host| {
         let host = host.clone();
         Dest { host, ..at.clone() }.covers(&at)
-    });
-    if allowed {
-        return Ok(());
-    }
-    Err(format!(
-        "{call} is blocked, because the answer could hand the agent {}. If it should have that, \
-         the operator can add this line to /etc/vaulted-agent/gate.conf and start the agent \
-         again: allow_key_making = {}",
-        making::holds(call),
+    })
+}
+
+fn blocked(to: &Dest, call: &str, holds: &str) -> String {
+    let why = "is blocked, because the answer could hand the agent";
+    format!("{call} {why} {holds}. {}", way_out(to))
+}
+
+/// The call was sent and may have changed something, so do not call it blocked.
+fn held_back(to: &Dest) -> String {
+    let why = "the service has done this call, but its answer holds a key, password or login";
+    format!("{why} and was held back. {}", way_out(to))
+}
+
+fn way_out(to: &Dest) -> String {
+    format!(
+        "If the agent should have that, the operator can add this line to \
+         /etc/vaulted-agent/gate.conf and start the agent again: allow_key_making = {}",
         to.host
-    ))
+    )
 }
 
 /// A refusal in the form AWS clients print: content type and body, for a 403.

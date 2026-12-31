@@ -34,14 +34,15 @@ fn planned(secrets: &[(&str, &str)], conf: &GateConf) -> Plan {
     plan(&secrets, &[], &[], conf, &mut digits).unwrap()
 }
 
-fn ctx(conf: &str) -> Ctx {
+pub fn ctx(conf: &str) -> Ctx {
     let conf = GateConf::parse(conf).unwrap();
     let p = planned(&REAL, &conf);
     Ctx {
         patterns: p.ring.scrubber(),
         ring: p.ring,
         net: crate::gate::net::Net::new(conf).unwrap(),
-        agent_uid: 0,
+        // SAFETY: no arguments, cannot fail.
+        agent_uid: unsafe { libc::getuid() },
         local_tls: crate::gate::http::Ca::new()
             .unwrap()
             .local_config()
@@ -57,7 +58,7 @@ fn https(host: &str) -> Dest {
     }
 }
 
-struct Req {
+pub struct Req {
     host: String,
     method: String,
     target: String,
@@ -87,6 +88,17 @@ impl Req {
         }
     }
 
+    /// As a client sends it.
+    pub fn raw(&self) -> Vec<u8> {
+        let mut raw = format!("{} {} HTTP/1.1\r\n", self.method, self.target).into_bytes();
+        for (k, v) in &self.headers {
+            raw.extend([k.as_bytes(), b": ", v, b"\r\n"].concat());
+        }
+        raw.extend(format!("Content-Length: {}\r\n\r\n", self.body.len()).bytes());
+        raw.extend(&self.body);
+        raw
+    }
+
     fn sign(&mut self, ctx: &Ctx) -> Result<BodyMode, String> {
         let to = https(&self.host);
         let body = needs_body(&to, &self.target, &self.headers).map(|_| self.body.clone());
@@ -98,6 +110,7 @@ impl Req {
             &mut self.headers,
             body.as_deref(),
         )
+        .map(|s| s.mode)
     }
 
     /// Target and headers as text, without the optional space in the list.
@@ -293,7 +306,7 @@ fn a_git_password_is_for_one_repository() {
 }
 
 /// Service, host, target, headers, body.
-type Call<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a str)], &'a str);
+pub type Call<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a str)], &'a str);
 
 /// Sign a request with the stand-ins, as a client would.
 fn signed_by_agent(
@@ -303,9 +316,13 @@ fn signed_by_agent(
     headers: &[(&str, &str)],
     body: &str,
 ) -> Req {
+    signed("POST", (service, host, target, headers, body))
+}
+
+pub fn signed(method: &str, (service, host, target, headers, body): Call) -> Req {
     let mut r = Req {
         host: host.into(),
-        method: "POST".into(),
+        method: method.into(),
         target: target.into(),
         headers: headers
             .iter()
@@ -329,7 +346,7 @@ fn signed_by_agent(
     let c = v4::Claim::read("", &r.headers).unwrap().unwrap();
     let hash = v4::canonical_hash(
         v4::readings().next().unwrap(),
-        "POST",
+        method,
         target,
         &r.headers,
         &names,
@@ -494,6 +511,265 @@ fn calls_that_answer_with_a_key_are_refused() {
         let mut r = signed_by_agent(service, host, target, headers, body);
         r.sign(&closed).unwrap();
     }
+}
+
+/// What `makes_key` says to a call nobody signed.
+/// `fields=a,b` for a call that is answered if these are empty.
+fn told(method: &str, service: &str, host: &str, target: &str, name: &str) -> Option<String> {
+    let mut headers = Vec::new();
+    if !name.is_empty() {
+        headers.push(("X-Amz-Target".into(), format!("Some_2020.{name}").into()));
+    }
+    match making::makes_key(host, service, method, target, &headers, b"") {
+        Err(call) => Some(call),
+        Ok(fields) if fields.is_empty() => None,
+        Ok(fields) => Some(format!("fields={}", fields.join(","))),
+    }
+}
+
+#[test]
+fn every_call_in_the_table_is_refused_however_it_is_written() {
+    let mut rows = 0;
+    for (names, calls) in calls::CALLS {
+        for (row, name) in calls
+            .lines()
+            .flat_map(|r| names.split(' ').map(move |n| (r, n)))
+        {
+            let (row, fields) = match row.split_once(" =") {
+                Some((row, fields)) => (row, Some(format!("fields={fields}"))),
+                None => (row, None),
+            };
+            let words: Vec<&str> = row.split(' ').collect();
+            let Some(&call) = words.first().filter(|w| !w.is_empty()) else {
+                continue;
+            };
+            rows += 1;
+            let host = format!("{name}.us-east-1.amazonaws.com");
+            let by_name = |target: &str, name: &str| told("POST", "other", &host, target, name);
+            for told in [
+                by_name("/", call),
+                by_name("/", &call.to_ascii_lowercase()),
+                by_name(&format!("/service/X/operation/{call}"), ""),
+                by_name(&format!("/service/X/operation/{call}/"), ""),
+                by_name(&format!("/?Action={call}"), ""),
+            ] {
+                let want = fields.as_deref().unwrap_or(call);
+                assert!(told.is_some_and(|t| t.eq_ignore_ascii_case(want)), "{row}");
+            }
+            let [_, method, route] = words[..] else {
+                assert_eq!(words.len(), 1, "{row}");
+                continue;
+            };
+            let (path, query) = route.split_once('?').unwrap_or((route, ""));
+            let fill = |with: &str| {
+                let segments = path.split('/');
+                let segments = segments.map(|s| if s.starts_with('{') { with } else { s });
+                segments.collect::<Vec<_>>().join("/")
+            };
+            // An ARN, as a client writes it into a path.
+            let arn = fill("arn%3Aaws%3Ax%2Fy");
+            let coded = arn.replace('s', "%73").replace('e', "%65");
+            let slashes = fill("x").replace('/', "%2F").replacen("%2F", "/", 1);
+            for target in [
+                format!("{arn}?{query}"),
+                format!("{arn}/?a=b&{query}"),
+                format!("{coded}?{}", query.replace('o', "%6f")),
+                format!("/{arn}//?{query}"),
+                format!("/./x/..{arn}?{query}"),
+                format!("{}?{query}", arn.to_ascii_uppercase()),
+                format!("{slashes}?{query}"),
+            ] {
+                assert!(
+                    told(method, "other", &host, &target, "").is_some(),
+                    "{row}: {target}"
+                );
+                assert_eq!(told(method, "other", "x.amazonaws.com", &target, ""), None);
+            }
+            let other = vec![("X-HTTP-Method-Override".into(), method.into())];
+            let target = format!("{arn}?{query}");
+            let got = making::makes_key(&host, name, "PATCH", &target, &other, b"");
+            assert!(got.is_err() || fields.is_some(), "{row}");
+            assert!(got.is_err() || got.is_ok_and(|f| !f.is_empty()), "{row}");
+        }
+    }
+    assert!(rows > 300, "{rows}");
+}
+
+#[test]
+fn the_calls_an_attacker_found_are_refused_and_ordinary_ones_are_not() {
+    let told = |service: &str, call: &str| {
+        let host = format!("{service}.us-east-1.amazonaws.com");
+        match call.split_once(' ') {
+            Some((method, target)) => told(method, service, &host, target, ""),
+            None => told("POST", service, &host, "/", call),
+        }
+    };
+    for (service, call) in [
+        ("lakeformation", "POST /GetTemporaryGlueFunctionCredentials"),
+        ("deadline", "GET /2023-10-12/farms/f/queues/q/user-roles"),
+        ("deadline", "GET /2023-10-12/farms/f/fleets/f/read-roles"),
+        ("eks-auth", "POST /clusters/c/assume-role-for-pod-identity"),
+        ("sso-oauth", "POST /token?aws_iam=t"),
+        ("ssm", "GetAccessToken"),
+        ("ssm", "StartSession"),
+        ("ec2", "CreateKeyPair"),
+        ("license-manager", "GetAccessToken"),
+        ("apigateway", "POST /apikeys"),
+    ] {
+        let told = told(service, call);
+        assert!(told.is_some_and(|t| !t.contains('=')), "{service} {call}");
+    }
+    for (service, call, fields) in [
+        ("amplify", "GET /apps", "basicauthcredentials"),
+        ("apigateway", "GET /apikeys?includeValues=true", "value"),
+        ("cognito-idp", "DescribeUserPoolClient", "clientsecret"),
+        ("dataexchange", "GET /v1/jobs/1", "apikey"),
+        ("ds", "DescribeDirectories", "sharedsecret"),
+    ] {
+        assert_eq!(told(service, call), Some(format!("fields={fields}")));
+    }
+    for (service, call) in [
+        ("amplify", "GET /apps/a/branches/b/jobs"),
+        ("apigateway", "GET /restapis"),
+        ("chime", "POST /channels"),
+        ("cognito-idp", "AdminGetUser"),
+        ("dynamodb", "GetItem"),
+        ("ec2", "DescribeInstances"),
+        ("ecs", "DescribeTasks"),
+        ("eks", "GET /clusters/c"),
+        ("firehose", "PutRecord"),
+        ("glue", "GetTables"),
+        ("kms", "Decrypt"),
+        (
+            "lambda",
+            "POST /2015-03-31/functions/GetCredentials/invocations",
+        ),
+        ("logs", "FilterLogEvents"),
+        ("medialive", "POST /prod/channels"),
+        ("quicksight", "GET /accounts/1/dashboards/d"),
+        // The id of a secret, and certificates.
+        ("ssm-sap", "POST /get-database"),
+        ("rolesanywhere", "GET /subject/s"),
+        ("s3", "GET /apikeys"),
+    ] {
+        assert_eq!(told(service, call), None, "{service} {call}");
+    }
+}
+
+#[test]
+fn a_signature_is_for_the_service_at_that_host() {
+    let ctx = ctx("bind = AWS_SECRET_ACCESS_KEY = aws://*.amazonaws.com\n\
+                   bind = AWS_SECRET_ACCESS_KEY = aws://*.api.aws\n\
+                   bind = AWS_SECRET_ACCESS_KEY = aws://sts.minio.internal\n");
+    const FORM: (&str, &str) = ("content-type", "application/x-www-form-urlencoded");
+    let send = |service: &str, host: &str, body: &str| {
+        signed_by_agent(service, host, "/", &[FORM], body).sign(&ctx)
+    };
+    for host in ["sts.amazonaws.com", "sts-fips.us-gov-west-1.amazonaws.com"] {
+        for service in ["s3", "s3express", "s3-outposts", "ec2"] {
+            let Err(e) = send(service, host, "Action=GetSessionToken") else {
+                panic!("{service} at {host}")
+            };
+            assert!(e.contains("a service that is not the one"), "{e}");
+        }
+    }
+    for (service, host) in [
+        ("sts", "b.s3.us-east-1.amazonaws.com"),
+        ("s3", "s3tables.us-east-1.amazonaws.com"),
+        ("dynamodb", "secretsmanager.us-east-1.api.aws"),
+    ] {
+        assert!(send(service, host, "").is_err(), "{service} at {host}");
+    }
+    for (service, host) in [
+        // Buckets with such names, at every kind of S3 host.
+        ("s3", "sts.s3.amazonaws.com"),
+        ("s3", "iam.s3.us-east-1.amazonaws.com"),
+        ("s3", "sts.s3-us-west-2.amazonaws.com"),
+        ("s3", "sts.s3.dualstack.us-east-1.amazonaws.com"),
+        ("s3", "sts.s3-accelerate.dualstack.amazonaws.com"),
+        ("s3", "s3-fips.us-gov-west-1.amazonaws.com"),
+        ("s3", "s3.cn-north-1.amazonaws.com.cn"),
+        ("s3", "sts-1.s3-accesspoint.us-east-1.amazonaws.com"),
+        ("s3", "sts.accesspoint.s3-global.amazonaws.com"),
+        ("s3", "1.s3-control.us-east-1.amazonaws.com"),
+        ("s3", "sts.bucket.vpce-1a.s3.us-east-1.vpce.amazonaws.com"),
+        (
+            "s3-outposts",
+            "ap-1.op-1.s3-outposts.us-east-1.amazonaws.com",
+        ),
+        (
+            "s3-object-lambda",
+            "ap-1.s3-object-lambda.us-east-1.amazonaws.com",
+        ),
+        (
+            "s3express",
+            "sts--x-s3.s3express-use1-az4.us-east-1.amazonaws.com",
+        ),
+        ("s3", "sts.minio.internal"),
+        // Names that differ, and hosts that a customer gets.
+        ("ses", "email.us-east-1.amazonaws.com"),
+        ("sso-oauth", "oidc.us-east-1.amazonaws.com"),
+        ("ecr", "api.ecr.us-east-1.amazonaws.com"),
+        ("bedrock", "bedrock-runtime.us-east-1.api.aws"),
+        (
+            "aws-marketplace",
+            "metering.marketplace.us-east-1.amazonaws.com",
+        ),
+        ("execute-api", "abc.execute-api.us-east-1.amazonaws.com"),
+        ("execute-api", "participant.connect.us-east-1.amazonaws.com"),
+        ("iotdevicegateway", "a1-ats.iot.us-east-1.amazonaws.com"),
+        ("neptune-db", "c.cluster-1.us-east-1.neptune.amazonaws.com"),
+        ("es", "search-sts-1.us-east-1.es.amazonaws.com"),
+        (
+            "monitoring",
+            "vpce-1.monitoring.us-east-1.vpce.amazonaws.com",
+        ),
+        ("lambda", "lambda.eusc-de-east-1.amazonaws.eu"),
+    ] {
+        if let Err(e) = send(service, host, "") {
+            panic!("{service} at {host}: {e}");
+        }
+    }
+}
+
+/// All calls there are, as `scripts/aws_key_calls.py --all FILE` lists them.
+/// Those meant to be refused or watched are, and no other.
+/// `CALLS=FILE cargo test every_call_amazon_describes -- --ignored`
+#[test]
+#[ignore = "needs a list made from an installed botocore"]
+fn every_call_amazon_describes() {
+    let all = std::fs::read_to_string(std::env::var("CALLS").unwrap()).unwrap();
+    let mut wrong = Vec::new();
+    for line in all.lines() {
+        let [service, prefix, protocol, call, method, uri, want] =
+            line.split('\t').collect::<Vec<_>>()[..]
+        else {
+            panic!("{line}")
+        };
+        let host = format!("{prefix}.us-east-1.amazonaws.com");
+        assert!(making::fits(&host, service), "{line}");
+        // Refused by rules of their own: parameters only where they come
+        // decrypted, and a session at the hosts of S3 Express.
+        if call.starts_with("GetParameter") || prefix == "iam-toolbox" || prefix == "s3" {
+            continue;
+        }
+        let got = if protocol.starts_with("rest") {
+            let uri = uri.replace(['{', '}', '+'], "");
+            told(method, service, &host, &uri, "")
+        } else {
+            told(method, service, &host, "/", call)
+        };
+        let got_is = match &got {
+            Some(got) if got.contains('=') => "watched",
+            Some(_) => "refused",
+            None => "open",
+        };
+        if got_is != want {
+            wrong.push(format!("{line}: {got:?}"));
+        }
+    }
+    assert!(all.lines().count() > 20_000);
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// A request with a version 2 signature that ends at `expires`.
