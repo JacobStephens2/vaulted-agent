@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::core::Dest;
-use super::net::{Net, Proof};
+use super::net::{self, Net, Proof};
 use super::scrub::Patterns;
 use super::{conf, Ctx};
 
@@ -19,8 +19,10 @@ pub const LOGIN: Duration = Duration::from_secs(30);
 const READ: usize = 64 * 1024;
 const ROOM: usize = 256 * 1024;
 
-/// Run `each` on a thread of its own for every connection.
-pub fn accept(listener: TcpListener, each: impl Fn(TcpStream) + Send + Sync + 'static) {
+/// Run `each` on a thread of its own for every connection from account `uid`.
+/// Any other account is turned away before the gate does anything for it, such
+/// as connecting to the server.
+pub fn accept(listener: TcpListener, uid: u32, each: impl Fn(TcpStream) + Send + Sync + 'static) {
     let each = Arc::new(each);
     for s in listener.incoming() {
         let Ok(s) = s else {
@@ -28,6 +30,9 @@ pub fn accept(listener: TcpListener, each: impl Fn(TcpStream) + Send + Sync + 's
             std::thread::sleep(Duration::from_millis(50));
             continue;
         };
+        if !net::is_from(&s, uid) {
+            continue;
+        }
         let _ = s.set_nodelay(true);
         let _ = s.set_read_timeout(Some(LOGIN));
         let _ = s.set_write_timeout(Some(LOGIN));

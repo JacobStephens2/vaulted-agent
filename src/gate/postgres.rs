@@ -61,26 +61,10 @@ const MAX_ROUNDS: u32 = 5_000_000;
 
 /// Serve one binding on its loopback port until the process ends.
 pub fn serve(ctx: Shared, listener: TcpListener, local: Local) {
-    let salt = random::<16>();
-    let patterns = ctx.ring.scrubber_for(&local.bind.dest);
-    let mut tls = (*ctx.local_tls).clone();
-    // What clients that start with TLS at once (version 17) insist on.
-    tls.alpn_protocols = vec![b"postgresql".to_vec()];
-    tls.send_tls13_tickets = 0;
-    let tls = Arc::new(tls);
-    let door = Arc::new(Door {
-        patterns,
-        tied: net::certificate_of(&tls).and_then(|c| net::end_point(&c)),
-        tls,
-        stand_in: Keys::new(&salted(local.stand_in.as_bytes(), &salt, ROUNDS)),
-        salt,
-        ctx,
-        local,
-        login: Mutex::default(),
-        live: Mutex::default(),
-    });
+    let door = Arc::new(Door::new(ctx, local));
     loop {
         match listener.accept() {
+            Ok((agent, _)) if !net::is_from(&agent, door.ctx.agent_uid) => {}
             Ok((agent, _)) => {
                 let door = door.clone();
                 // If no thread can start, the connection just closes.
@@ -165,6 +149,26 @@ enum Opening {
 }
 
 impl Door {
+    fn new(ctx: Shared, local: Local) -> Self {
+        let salt = random::<16>();
+        let mut tls = (*ctx.local_tls).clone();
+        // What clients that start with TLS at once (version 17) insist on.
+        tls.alpn_protocols = vec![b"postgresql".to_vec()];
+        tls.send_tls13_tickets = 0;
+        let tls = Arc::new(tls);
+        Self {
+            patterns: ctx.ring.scrubber_for(&local.bind.dest),
+            tied: net::certificate_of(&tls).and_then(|c| net::end_point(&c)),
+            tls,
+            stand_in: Keys::new(&salted(local.stand_in.as_bytes(), &salt, ROUNDS)),
+            salt,
+            ctx,
+            local,
+            login: Mutex::default(),
+            live: Mutex::default(),
+        }
+    }
+
     fn session(&self, agent: TcpStream) -> io::Result<()> {
         agent.set_nodelay(true)?;
         agent.set_read_timeout(Some(LOGIN))?;
@@ -345,10 +349,6 @@ impl Door {
             if !enough {
                 return Err(Fail::Gate("08001", doubt.unwrap_or_default()));
             }
-            // The handshake took the limits off. A server that then says nothing
-            // would hold this thread for good.
-            up.sock.set_read_timeout(Some(LOGIN))?;
-            up.sock.set_write_timeout(Some(LOGIN))?;
             let end = up.conn.peer_certificates().and_then(|c| c.first());
             let channel = match end.and_then(|c| net::end_point(c)) {
                 Some(hash) => Channel::Tied(hash),
@@ -359,9 +359,6 @@ impl Door {
             let doubt = Some(format!("the connection to {at} is not encrypted"));
             (net::split_tcp(tcp)?, doubt, Channel::Plain)
         };
-        // The handshake has taken its own limits off again.
-        w.socket().set_read_timeout(Some(LOGIN))?;
-        w.socket().set_write_timeout(Some(LOGIN))?;
         Ok(Upstream {
             r,
             w,
@@ -1204,6 +1201,15 @@ mod tests {
     /// The gate in front of a server on `port`. Returns its own port and the
     /// stand-in.
     fn gate(url: &str, port: u16, ca: &str, agent_uid: u32) -> (u16, String) {
+        let (ctx, local) = parts(url, port, ca, agent_uid);
+        let stand_in = local.stand_in.clone();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || serve(ctx, l, local));
+        (port, stand_in)
+    }
+
+    fn parts(url: &str, port: u16, ca: &str, agent_uid: u32) -> (Shared, Local) {
         let conf = format!("resolve = db.internal = 127.0.0.1\n{ca}");
         let conf = conf::GateConf::parse(&conf).unwrap();
         let bind = conf::parse_bind(&url.replace("PORT", &port.to_string())).unwrap();
@@ -1236,13 +1242,10 @@ mod tests {
         let local = plan::Local {
             var: var.into(),
             bind,
-            stand_in: stand_in.clone(),
+            stand_in,
             was_url: None,
         };
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        std::thread::spawn(move || serve(ctx, l, local));
-        (port, stand_in)
+        (ctx, local)
     }
 
     fn me() -> u32 {
@@ -1331,6 +1334,35 @@ mod tests {
         }
         assert!(told.recv().unwrap().ends_with(b"pid!key!"));
         assert!(told.try_recv().is_err());
+    }
+
+    /// A server that then says nothing must not hold a thread for good.
+    #[test]
+    fn a_login_has_a_time_limit_with_and_without_tls() {
+        let tls = crate::gate::http::Ca::new()
+            .unwrap()
+            .local_config()
+            .unwrap();
+        for tls in [None, Some(tls)] {
+            let is_tls = tls.is_some();
+            let (port, _told) = fake(How::Md5, tls);
+            let (ctx, local) = parts("postgres://app@db.internal:PORT/shop", port, "", me());
+            let Ok(up) = Door::new(ctx, local).connect() else {
+                panic!("no connection")
+            };
+            assert_eq!(matches!(up.channel, Channel::Plain), !is_tls);
+            let s = up.w.socket();
+            assert_eq!(s.read_timeout().unwrap(), Some(LOGIN));
+            assert_eq!(s.write_timeout().unwrap(), Some(LOGIN));
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn another_account_gets_no_answer() {
+        let (port, _) = gate("postgres://app@db.internal:PORT/shop", 1, "", me() + 1);
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        assert_eq!(s.read(&mut [0]).unwrap(), 0);
     }
 
     #[test]

@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 #[cfg(target_os = "linux")]
-use std::net::{IpAddr, SocketAddr};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::IpAddr;
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -166,18 +166,7 @@ impl Net {
             Some(ip) => vec![(ip, port).into()],
             None => (host, port).to_socket_addrs()?.collect(),
         };
-        let mut last = io::Error::new(io::ErrorKind::NotFound, format!("no address for {host}"));
-        for a in addrs {
-            match TcpStream::connect_timeout(&a, CONNECT) {
-                Ok(s) => {
-                    let _ = s.set_nodelay(true);
-                    keepalive(&s);
-                    return Ok(s);
-                }
-                Err(e) => last = e,
-            }
-        }
-        Err(last)
+        connect(host, &addrs)
     }
 
     /// Finish a TLS handshake on `tcp`, verifying the certificate for `host`.
@@ -283,6 +272,24 @@ fn unjudged() -> Result<ClientConfig> {
     Ok(tls)
 }
 
+/// Connect to the first address that answers.
+fn connect(host: &str, addrs: &[SocketAddr]) -> io::Result<TcpStream> {
+    let mut last = io::Error::new(io::ErrorKind::NotFound, format!("no address for {host}"));
+    for a in addrs {
+        match TcpStream::connect_timeout(a, CONNECT) {
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                keepalive(&s);
+                return Ok(s);
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// Keeps the time limits the caller has set on `tcp`. The handshake has one
+/// even if the caller has none.
 fn handshake(
     tls: Arc<ClientConfig>,
     name: ServerName<'static>,
@@ -290,15 +297,14 @@ fn handshake(
 ) -> io::Result<TlsUp> {
     let conn = ClientConnection::new(tls, name).map_err(io::Error::other)?;
     let mut s = StreamOwned::new(conn, tcp);
-    // A caller in a hurry has set a limit already.
-    let most = s.sock.read_timeout()?.unwrap_or(CONNECT);
-    s.sock.set_read_timeout(Some(most))?;
-    s.sock.set_write_timeout(Some(most))?;
+    let (read, write) = (s.sock.read_timeout()?, s.sock.write_timeout()?);
+    s.sock.set_read_timeout(read.or(Some(CONNECT)))?;
+    s.sock.set_write_timeout(write.or(Some(CONNECT)))?;
     while s.conn.is_handshaking() {
         s.conn.complete_io(&mut s.sock)?;
     }
-    s.sock.set_read_timeout(None)?;
-    s.sock.set_write_timeout(None)?;
+    s.sock.set_read_timeout(read)?;
+    s.sock.set_write_timeout(write)?;
     Ok(s)
 }
 
@@ -593,10 +599,10 @@ impl WriteHalf {
 }
 
 fn via_proxy(proxy: &str, host: &str, port: u16) -> io::Result<TcpStream> {
-    let mut s = TcpStream::connect(proxy)?;
-    let _ = s.set_nodelay(true);
-    keepalive(&s);
+    let addrs: Vec<_> = proxy.to_socket_addrs()?.collect();
+    let mut s = connect(proxy, &addrs)?;
     s.set_read_timeout(Some(CONNECT))?;
+    s.set_write_timeout(Some(CONNECT))?;
     let h = if host.contains(':') {
         format!("[{host}]")
     } else {
@@ -617,6 +623,7 @@ fn via_proxy(proxy: &str, host: &str, port: u16) -> io::Result<TcpStream> {
         return Err(io::Error::other(format!("upstream proxy said: {line}")));
     }
     s.set_read_timeout(None)?;
+    s.set_write_timeout(None)?;
     Ok(s)
 }
 
@@ -830,6 +837,32 @@ mod tests {
         let _s = l.accept().unwrap();
         let net = Net::new(proxied).unwrap();
         assert_eq!(net.local_owner("db.internal", &c), None);
+    }
+
+    #[test]
+    fn a_handshake_leaves_the_time_limits_as_they_were() {
+        use std::net::TcpListener;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let tls = crate::gate::http::Ca::new()
+            .unwrap()
+            .local_config()
+            .unwrap();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let _ = accept_tls(tls.clone(), s.unwrap());
+            }
+        });
+        let net = Net::new(GateConf::default()).unwrap();
+        let some = |n| Some(Duration::from_secs(n));
+        for (read, write) in [(None, None), (some(7), None), (some(7), some(9))] {
+            let s = TcpStream::connect(at).unwrap();
+            s.set_read_timeout(read).unwrap();
+            s.set_write_timeout(write).unwrap();
+            let s = net.tls_judged("127.0.0.1", s).unwrap().0.sock;
+            let after = (s.read_timeout().unwrap(), s.write_timeout().unwrap());
+            assert_eq!(after, (read, write));
+        }
     }
 
     #[test]

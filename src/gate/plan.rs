@@ -235,7 +235,8 @@ fn by_neighbours(var: &str, secrets: &HashMap<String, SecretValue>) -> Option<Bi
     let port = port.unwrap_or_else(|| kind.3.to_string());
     let (mut bind, _) = split_url(&format!("{}://{host}:{port}", kind.0)).ok()?;
     bind.user = get(&["USER", "USERNAME"]);
-    bind.path = get(&["DATABASE", "DBNAME", "NAME", "DB"]).unwrap_or_default();
+    let db = get(&["DATABASE", "DBNAME", "NAME", "DB"]);
+    bind.path = db.map(|d| pct(&d)).unwrap_or_default();
     bind.query = get(&["SSLMODE"])
         .map(|m| format!("sslmode={m}"))
         .unwrap_or_default();
@@ -274,7 +275,10 @@ pub fn finish(p: &mut Plan, ports: &[u16], aliases: &[(String, String)]) {
                     ("PGHOST".into(), "127.0.0.1".into()),
                     ("PGPORT".into(), port.to_string()),
                     ("PGUSER".into(), user),
-                    ("PGDATABASE".into(), l.bind.path.clone()),
+                    (
+                        "PGDATABASE".into(),
+                        super::conf::unpercent(&l.bind.path).unwrap_or_default(),
+                    ),
                 ]
             }
             Scheme::Mysql if l.var == "MYSQL_PWD" => vec![
@@ -500,6 +504,7 @@ mod tests {
                 ("PGHOST", "db.internal"),
                 ("PGUSER", "app"),
                 ("PGPASSWORD", "R3al"),
+                ("PGDATABASE", "100% app"),
                 ("SHOP_DB_HOST", "10.0.0.7"),
                 ("SHOP_DB_PORT", "3306"),
                 ("SHOP_DB_PASSWORD", "R3al"),
@@ -516,6 +521,8 @@ mod tests {
         assert_eq!(to(1), (Scheme::Mysql, "10.0.0.7", 3306));
         assert_eq!(p.env["PGHOST"], "127.0.0.1");
         assert_eq!(p.env["PGUSER"], "app");
+        assert_eq!(p.env["PGDATABASE"], "100% app");
+        assert_eq!(p.locals[0].bind.path, "100%25%20app");
         assert_eq!(p.env["SHOP_DB_PORT"], "7001");
         assert_ne!(p.env["ODD_USER"], "ghp_0123456789");
     }
