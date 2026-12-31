@@ -667,6 +667,29 @@ pub fn allow_many_files() {
     }
 }
 
+/// Tell the other side at once what has arrived. Python's `requests` behind a
+/// proxy holds the body back until the head is acknowledged, which the system
+/// otherwise puts off for 40 ms.
+pub fn acknowledge(s: &TcpStream) {
+    #[cfg(target_os = "linux")]
+    {
+        let on: libc::c_int = 1;
+        // SAFETY: the descriptor is open while `s` is borrowed, and the value
+        // is an int of the length given.
+        unsafe {
+            libc::setsockopt(
+                s.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_QUICKACK,
+                std::ptr::from_ref(&on).cast(),
+                std::mem::size_of_val(&on) as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = s;
+}
+
 /// Does this loopback connection come from a program of account `uid`? A second
 /// fence: what protects a key is that nobody else knows its stand-in. So where
 /// the system does not say, the answer is yes.

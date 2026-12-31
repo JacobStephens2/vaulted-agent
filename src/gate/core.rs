@@ -55,6 +55,8 @@ pub enum Slot {
     Header(String),
     /// A query parameter, exact case.
     Query(String),
+    /// The path of a request, right after exactly this text.
+    Path(String),
     /// The login step of a protocol that is not HTTP, or a request signer.
     Login,
 }
@@ -141,6 +143,17 @@ impl Keyring {
             .iter()
             .filter(|e| e.dests.iter().any(|d| d.covers(to)) && e.slots.contains(&Slot::Login))
             .map(|e| e.stand_in.as_slice())
+    }
+
+    /// The names of the [`Slot::Path`]s of the keys bound to `to`: where in a
+    /// path `fill` may have something to do. No key is in the result.
+    pub fn path_places<'a>(&'a self, to: &'a Dest) -> impl Iterator<Item = &'a str> {
+        let bound = |e: &&Entry| e.dests.iter().any(|d| d.covers(to));
+        let slots = self.entries.iter().filter(bound).flat_map(|e| &e.slots);
+        slots.filter_map(|s| match s {
+            Slot::Path(before) => Some(before.as_str()),
+            _ => None,
+        })
     }
 
     fn lend(&self, to: &Dest, by_var: bool, want: &[u8]) -> Option<&[u8]> {
@@ -232,6 +245,7 @@ fn field(s: &Slot) -> proved::Field {
         Slot::Header(n) => (0, n.as_str()),
         Slot::Query(n) => (1, n.as_str()),
         Slot::Login => (proved::LOGIN, ""),
+        Slot::Path(n) => (3, n.as_str()),
     };
     proved::Field {
         kind,
@@ -437,6 +451,7 @@ mod tests {
                 Slot::Header("a".into()),
                 Slot::Header("b".into()),
                 Slot::Query("a".into()),
+                Slot::Path("a".into()),
                 Slot::Login,
             ];
             let mut r = Keyring::new();
@@ -446,7 +461,7 @@ mod tests {
                     words[4 + k].clone().into_bytes(),
                     words[8 + k].clone().into_bytes(),
                     dests[k..k + below(4)].to_vec(),
-                    slots[below(3)..].to_vec(),
+                    slots[below(4)..].to_vec(),
                 );
             }
             for d in &dests {

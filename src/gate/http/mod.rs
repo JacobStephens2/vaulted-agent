@@ -7,6 +7,7 @@
 //! (`reply`, `ws`).
 
 mod body;
+mod graphql;
 mod gzip;
 mod head;
 mod range;

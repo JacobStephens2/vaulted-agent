@@ -201,3 +201,100 @@ pub fn is_chunked(h: &Headers) -> Result<bool, Bad> {
         _ => Err("the Transfer-Encoding is not plain 'chunked'"),
     }
 }
+
+/// Watches a request body for the start of another request.
+///
+/// A service that answers without reading the body may take what it left for
+/// the next request. The agent could begin one of its own there, and the next
+/// that the gate writes, with a key in it, would become part of that: a call the
+/// gate has not checked, or a text that is stored where others read it. After a
+/// body in which a request could begin, the connection is not used again.
+#[derive(Default)]
+pub struct Smuggling {
+    pub found: bool,
+    line: FirstLine,
+    /// The last bytes, in case [`MARK`] is cut in two.
+    tail: Vec<u8>,
+}
+
+#[derive(Default)]
+enum FirstLine {
+    #[default]
+    Empty,
+    Begun,
+    Over,
+}
+
+const MARK: &[u8] = b"HTTP/";
+
+impl Smuggling {
+    pub fn watch(&mut self, data: &[u8]) {
+        if self.found {
+            return;
+        }
+        // A request cut off in its first line takes in the first line of the next
+        // one, so there `HTTP/` need not be in the body.
+        for &c in data {
+            match (&self.line, c) {
+                (FirstLine::Over, _) => break,
+                (FirstLine::Empty, b'\r' | b'\n') => {}
+                (FirstLine::Begun, b'\n') => self.line = FirstLine::Over,
+                (FirstLine::Begun, _) => self.found |= matches!(c, b' ' | b'\t' | 0x0b | 0x0c),
+                // JSON and XML begin with a sign that no method has.
+                (FirstLine::Empty, _) => {
+                    self.line = match head::token(&[c]) {
+                        Some(_) => FirstLine::Begun,
+                        None => FirstLine::Over,
+                    }
+                }
+            }
+        }
+        let has = |b: &[u8]| {
+            let mut rests = b.split(|&c| c == MARK[0]).skip(1);
+            rests.any(|r| r.starts_with(&MARK[1..]))
+        };
+        let near = MARK.len() - 1;
+        self.tail.extend(&data[..data.len().min(near)]);
+        self.found |= has(&self.tail) || has(data);
+        if data.len() >= near {
+            self.tail.clear();
+            self.tail.extend(&data[data.len() - near..]);
+        } else {
+            self.tail.drain(..self.tail.len().saturating_sub(near));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_hidden_in_a_body_is_noticed() {
+        let found = |pieces: &[&str]| {
+            let mut s = Smuggling::default();
+            pieces.iter().for_each(|p| s.watch(p.as_bytes()));
+            s.found
+        };
+        for body in [
+            "POST /keys HTTP/1.1\r\nX: ",
+            "\r\nPOST /keys?x=",
+            "{\"a\":1}\r\nGET / HTTP/1.1\r\n",
+            "a=1\nPOST /keys HTTP/1.1\nX: ",
+        ] {
+            assert!(found(&[body]), "{body}");
+            let bytes: Vec<String> = body.chars().map(String::from).collect();
+            let bytes: Vec<&str> = bytes.iter().map(String::as_str).collect();
+            assert!(found(&bytes), "{body} in pieces");
+        }
+        for body in [
+            "{\"model\": \"x\", \"text\": \"an HTTP request\"}",
+            "a=1&b=two+words\n",
+            "0098want 0123",
+            "<a b=\"c\">",
+            "",
+        ] {
+            assert_eq!(found(&[body]), body.starts_with("0098"), "{body}");
+        }
+    }
+}
