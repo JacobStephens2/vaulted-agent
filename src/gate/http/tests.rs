@@ -245,14 +245,104 @@ fn a_connection_header_cannot_unframe_a_request() {
     });
     let inner = "POST /inner HTTP/1.1\r\nHost: api.test\r\nContent-Length: 999\r\n\r\n";
     let n = inner.len();
-    r.talk(&format!(
+    let got = r.talk(&format!(
         "POST /1 HTTP/1.1\r\nHOST\r\nConnection: Content-Length, host\r\nContent-Length: {n}\r\n\r\n\
          {inner}GET /2 HTTP/1.1\r\nHOST\r\nConnection: close\r\n\r\n"
     ));
     let first = r.head();
     assert!(field(&first, "host").is_some(), "{first}");
     assert!(first.starts_with("POST /1 "));
-    assert!(r.head().starts_with("GET /2 "));
+    assert_eq!(field(&first, "content-length").unwrap(), n.to_string());
+    // After such a body the connection is not used again, for services that do
+    // not read it.
+    assert_eq!(got.matches("HTTP/1.1 200").count(), 1);
+    assert_eq!(field(&got, "connection").unwrap(), "close");
+    assert!(r.heads.try_recv().is_err());
+}
+
+#[test]
+fn a_secret_in_an_address_goes_only_to_its_place() {
+    let place = "/services/T0AB12CD3/B0AB12CD4/";
+    let ctx = context("", &[&format!("https://hooks.slack.com path:{place}")]);
+    let ask = |host: &str, target: &str| {
+        let to = Dest {
+            scheme: Scheme::Https,
+            host: host.into(),
+            port: 443,
+        };
+        let raw = format!("POST {target} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        let r = request::parse(&ctx, &to, raw.as_bytes())
+            .and_then(|h| h.finish(&ctx, &to, None))
+            .unwrap();
+        String::from_utf8(r.head).unwrap()
+    };
+    let slack = "hooks.slack.com";
+    for after in ["", "?a=1", "/more"] {
+        let got = ask(slack, &format!("{place}{STAND_IN}{after}"));
+        assert!(got.starts_with(&format!("POST {place}{KEY}{after} ")));
+    }
+    for (host, target) in [
+        ("hooks.slack.com.evil.example", format!("{place}{STAND_IN}")),
+        (slack, format!("/x{place}{STAND_IN}")),
+        (
+            slack,
+            format!("/services/T0AB12CD3/x/../B0AB12CD4/{STAND_IN}"),
+        ),
+        (slack, format!("{place}x/{STAND_IN}")),
+        (slack, format!("{place}x?a={STAND_IN}")),
+    ] {
+        assert!(!ask(host, &target).contains(SECRET), "{host}{target}");
+    }
+}
+
+#[test]
+fn graphql_is_checked_by_what_it_asks_for() {
+    let ask = |conf: &str, body: &str| {
+        let ctx = context(conf, &["https://api.linear.app"]);
+        let to = Dest {
+            scheme: Scheme::Https,
+            host: "api.linear.app".into(),
+            port: 443,
+        };
+        let n = body.len();
+        let raw = format!(
+            "POST /graphql HTTP/1.1\r\nHost: api.linear.app\r\nContent-Length: {n}\r\n\
+             Content-Type: application/json\r\n\r\n"
+        );
+        let head = request::parse(&ctx, &to, raw.as_bytes()).unwrap();
+        let reads = head.needs_body(&ctx, &to).is_some();
+        let sent = head.finish(&ctx, &to, reads.then_some(body.as_bytes()));
+        (reads, sent.map(|_| ()).map_err(|e| (e.status, e.why)))
+    };
+    let key = r#"{"query":"mutation { apiKeyCreate(input: {}) { success } }"}"#;
+    assert_eq!(ask("", r#"{"query":"{ viewer { id } }"}"#), (true, Ok(())));
+    let (_, refused) = ask("", key);
+    let (status, why) = refused.unwrap_err();
+    assert!(status == 403 && why.contains("apiKeyCreate"), "{why}");
+    assert!(why.ends_with("allow_key_making = api.linear.app"), "{why}");
+    let allowed = "allow_key_making = api.linear.app";
+    assert_eq!(ask(allowed, key), (false, Ok(())));
+}
+
+#[test]
+fn only_what_the_gate_can_read_is_asked_for() {
+    let ctx = context("", &["https://api.test"]);
+    let to = Dest {
+        scheme: Scheme::Https,
+        host: "api.test".into(),
+        port: 443,
+    };
+    for (asked, wanted) in [
+        ("br, zstd", "identity"),
+        ("gzip, deflate, br, zstd", "gzip"),
+        ("br;q=1.0, gzip;q=0, *;q=0.1", "identity"),
+        ("identity;q=0, br", "identity"),
+    ] {
+        let raw = format!("GET / HTTP/1.1\r\nHost: api.test\r\nAccept-Encoding: {asked}\r\n\r\n");
+        let head = request::parse(&ctx, &to, raw.as_bytes()).unwrap();
+        let sent = String::from_utf8(head.finish(&ctx, &to, None).unwrap().head).unwrap();
+        assert_eq!(field(&sent, "accept-encoding").unwrap(), wanted, "{asked}");
+    }
 }
 
 #[test]

@@ -13,7 +13,7 @@ use std::net::{Shutdown, TcpStream};
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
-use super::body::{self, Body};
+use super::body::{self, Body, Smuggling};
 use super::gzip::Repack;
 use super::head;
 use super::range::Cut;
@@ -23,7 +23,7 @@ use super::ws::Frames;
 use super::Web;
 use crate::gate::aws::BodyMode;
 use crate::gate::core::Dest;
-use crate::gate::net::TlsUp;
+use crate::gate::net::{self, TlsUp};
 use crate::gate::scrub::Scrubber;
 
 const PIECE: usize = 64 * 1024;
@@ -222,6 +222,8 @@ struct Relay<'a> {
     /// Replies delivered on this connection.
     served: usize,
     close: bool,
+    /// The body being sent, and whether this connection may serve another request.
+    hidden: Smuggling,
     /// There is more to unpack, once the agent has taken what it was sent.
     unpacking: bool,
 }
@@ -246,6 +248,7 @@ pub fn run(web: &Web, to: &Dest, client: Peer, early: Vec<u8>, up: TlsUp) -> io:
         continued: false,
         served: 0,
         close: false,
+        hidden: Smuggling::default(),
         unpacking: false,
     };
     let mut buf = vec![0; PIECE];
@@ -339,6 +342,9 @@ impl Relay<'_> {
         let events = |hear: bool, p: &Peer| {
             (if hear { libc::POLLIN } else { 0 }) | (if p.unsent() { libc::POLLOUT } else { 0 })
         };
+        if hear_client && matches!(self.ask, Ask::Body { .. } | Ask::Collect { .. }) {
+            net::acknowledge(&self.client.sock);
+        }
         wait_for(
             &[
                 (&self.client.sock, events(hear_client, &self.client)),
@@ -434,7 +440,7 @@ impl Relay<'_> {
             } => {
                 body.read(input, data).map_err(bad)?;
                 if data.len() > *most {
-                    let why = format!("to sign this call its body may be {most} bytes at most");
+                    let why = format!("for this call the body may be {most} bytes at most");
                     return Err(refuse(413, why).into());
                 }
                 if body.done() {
@@ -447,6 +453,7 @@ impl Relay<'_> {
                     let r = head.finish(&self.web.ctx, self.to, Some(&data))?;
                     self.send_head(r);
                     self.ask = Ask::Sent;
+                    self.hidden.watch(&data);
                     if chunked {
                         let mut out = Vec::with_capacity(data.len() + 32);
                         body::chunk(&mut out, &data);
@@ -464,6 +471,7 @@ impl Relay<'_> {
             } => {
                 let mut data = Vec::new();
                 body.read(input, &mut data).map_err(bad)?;
+                self.hidden.watch(&data);
                 if let BodyMode::Rechunk(signer) = mode {
                     // Too late to say why: the head has gone out.
                     data = signer.push(&data).map_err(|_| Stop::Cut)?;
@@ -490,6 +498,7 @@ impl Relay<'_> {
 
     fn send_head(&mut self, r: Request) {
         self.up.send(&r.head);
+        self.hidden = Smuggling::default();
         self.asked = r.reply;
         self.tell = Tell::Head;
         self.ask = if r.body.done() {
@@ -606,8 +615,10 @@ impl Relay<'_> {
         // An agent that waited for a go-ahead and got a final answer instead may
         // or may not send the body now, so what follows cannot be told apart.
         let unsure = self.asked.waits && !self.continued && !matches!(self.ask, Ask::Sent);
-        let mut reply = reply::read(&raw, &self.asked, self.asked.close || unsure)
-            .map_err(|why| self.bad_reply(why))?;
+        // A service may answer before the body is there, and not read the rest.
+        let early = !matches!(self.ask, Ask::Sent);
+        let last = self.asked.close || unsure || early || self.hidden.found;
+        let mut reply = reply::read(&raw, &self.asked, last).map_err(|why| self.bad_reply(why))?;
         self.web.patterns.mask_all(&mut reply.head);
         match reply.then {
             Then::Skip => return Ok(()),
@@ -645,7 +656,7 @@ impl Relay<'_> {
     fn told(&mut self) -> Result<(), Stop> {
         self.served += 1;
         self.tell = Tell::Idle;
-        if self.close {
+        if self.close || self.hidden.found {
             Err(Stop::Done)
         } else {
             Ok(())
