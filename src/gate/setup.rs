@@ -570,6 +570,9 @@ fn file_steps(
         });
     }
 
+    // Directories first: until they are root's, what is in them can be swapped.
+    steps.sort_by_key(|s| !matches!(s, Step::Own { path, .. } if path.is_dir()));
+
     for t in inventory.validate_targets() {
         let Ok(b) = t.check else { continue };
         let open = fs::metadata(&b.manifest).is_ok_and(|m| m.mode() & 0o004 != 0);
@@ -614,7 +617,14 @@ struct Undo {
 impl Undo {
     fn load(paths: &Paths) -> Self {
         let file = paths.config_dir.join(".gate-undo");
+        // It says whom to give files to, so only one written here counts.
+        // SAFETY: no arguments, cannot fail.
+        let ours = fs::symlink_metadata(&file).is_ok_and(|m| {
+            m.is_file() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o022 == 0
+        });
         let lines = fs::read_to_string(&file)
+            .ok()
+            .filter(|_| ours)
             .map(|t| t.lines().map(str::to_string).collect())
             .unwrap_or_default();
         Self { file, lines }
@@ -638,8 +648,13 @@ impl Undo {
             .map(|(u, g, m, _)| (u, g, m))
     }
 
+    /// Call [`Undo::save`] after the change: only then is the directory root's
+    /// for certain.
     fn remember(&mut self, path: &Path) -> Result<()> {
         if self.of(path).is_none() {
+            if path.to_string_lossy().contains('\n') {
+                return Err(msg(format!("setup gate: {path:?} has a line break in it")));
+            }
             let m = fs::metadata(path).map_err(io_err(path))?;
             self.lines.push(format!(
                 "{} {} {:o} {}",
@@ -648,7 +663,6 @@ impl Undo {
                 m.mode() & 0o7777,
                 path.display()
             ));
-            self.save()?;
         }
         Ok(())
     }
@@ -669,6 +683,9 @@ impl Undo {
     }
 
     fn save(&self) -> Result<()> {
+        if fs::symlink_metadata(&self.file).is_ok_and(|m| m.is_symlink()) {
+            fs::remove_file(&self.file).map_err(io_err(&self.file))?;
+        }
         file_replace::replace(
             &self.file,
             (self.lines.join("\n") + "\n").as_bytes(),
@@ -812,6 +829,14 @@ fn on(paths: &Paths, opts: &Opts) -> Result<()> {
     }
     let gate_gid = gid_of(&gate).unwrap_or(u32::MAX - 2);
     let (files, mut advice) = file_steps(paths, a, g, gate_gid)?;
+    // Those in the configuration are looked at again once that is root's.
+    for s in &files {
+        if let Step::Own { path, .. } = s {
+            if !path.starts_with(&paths.config_dir) {
+                account::fixable(path, g)?;
+            }
+        }
+    }
     steps.extend(files);
     if sets_service_user {
         steps.push(Step::Default("service_user", agent.clone()));
@@ -848,6 +873,17 @@ fn on(paths: &Paths, opts: &Opts) -> Result<()> {
              its own login to them, and your project directories must be open to it \
              (sudo setfacl -R -m u:{agent}:rwX DIR). `va doctor` says what is missing"
         ));
+    }
+    if steps
+        .iter()
+        .any(|s| matches!(s, Step::Default("gate_user", _)))
+    {
+        advice.push(
+            "until now agents could read the keys and the vault token. Those still running have \
+             them: start them again. If one may have kept a copy, replace the vault token first, \
+             then the keys"
+                .into(),
+        );
     }
     if !advice.is_empty() {
         println!("\nWorth knowing:");
@@ -990,9 +1026,16 @@ fn apply(
                 if uid.is_none() {
                     return Err(msg(format!("setup gate: no account {gate}")));
                 }
-                own(path, uid, gid, *mode)?;
+                let real = account::fixable(path, uid_of(gate).unwrap_or(0))?;
+                own(&real, uid, gid, *mode)?;
+                if *remember {
+                    undo.save()?;
+                }
             }
             Step::Default(key, value) => {
+                if paths.defaults_file.exists() {
+                    account::fixable(&paths.defaults_file, uid_of(gate).unwrap_or(0))?;
+                }
                 if *key == "service_user" {
                     undo.remember_service_user(before.service_user.as_deref())?;
                 }
@@ -1003,14 +1046,31 @@ fn apply(
     Ok(())
 }
 
-/// Close first, then hand over, so the file is never more open than before.
+/// Give a file or directory its owner and mode. A file is replaced by a copy: a
+/// process that has the old one open could go on reading or writing it, whoever
+/// owns it.
 fn own(path: &Path, uid: Option<u32>, gid: Option<u32>, mode: u32) -> Result<()> {
-    let now = fs::metadata(path).map_err(io_err(path))?.mode() & 0o7777;
-    let set = |m| fs::set_permissions(path, fs::Permissions::from_mode(m));
-    set(now & mode)
-        .and_then(|()| chown(path, uid, gid))
-        .and_then(|()| set(mode))
-        .map_err(io_err(path))
+    let was = fs::metadata(path).map_err(io_err(path))?;
+    let set = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m));
+    if was.is_dir() {
+        // Close first, so it is never more open than before.
+        return set(path, was.mode() & 0o7777 & mode)
+            .and_then(|()| chown(path, uid, gid))
+            .and_then(|()| set(path, mode))
+            .map_err(io_err(path));
+    }
+    let copy = || -> std::io::Result<()> {
+        let mut new = tempfile::Builder::new()
+            .prefix(".va-gate.")
+            .tempfile_in(path.parent().unwrap_or(Path::new("/")))?;
+        std::io::copy(&mut fs::File::open(path)?, &mut new)?;
+        chown(new.path(), uid.or(Some(was.uid())), gid.or(Some(was.gid())))?;
+        set(new.path(), mode)?;
+        new.as_file().sync_all()?;
+        new.persist(path).map_err(|e| e.error)?;
+        Ok(())
+    };
+    copy().map_err(io_err(path))
 }
 
 fn off(paths: &Paths) -> Result<()> {
@@ -1057,10 +1117,19 @@ fn off(paths: &Paths) -> Result<()> {
     later
         .retain(|p| !files.contains(p) && fs::metadata(p).is_ok_and(|m| Some(m.uid()) == gate_uid));
     files.extend(later);
+    // A directory after what is in it, while no one else can change that.
+    files.sort_by_key(|p| (p.is_dir(), std::cmp::Reverse(p.components().count())));
     for p in files.iter().filter(|p| p.exists()) {
         let (uid, gid, mode) = undo.of(p).unwrap_or((0, reader.unwrap_or(0), 0o640));
-        chown(p, Some(uid), Some(gid))
-            .and_then(|()| fs::set_permissions(p, fs::Permissions::from_mode(mode)))
+        let real = match account::fixable(p, gate_uid.unwrap_or(0)) {
+            Ok(real) => real,
+            Err(e) => {
+                println!("Left {} as it is: {e}", p.display());
+                continue;
+            }
+        };
+        chown(&real, Some(uid), Some(gid))
+            .and_then(|()| fs::set_permissions(&real, fs::Permissions::from_mode(mode)))
             .map_err(io_err(p))?;
         println!("Gave back {}.", p.display());
     }
@@ -1510,6 +1579,19 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_is_taken_over_is_out_of_reach_of_those_who_have_it_open() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("gate.conf");
+        fs::write(&f, "# mine\n").unwrap();
+        let mut held = fs::OpenOptions::new().append(true).open(&f).unwrap();
+        own(&f, None, None, 0o644).unwrap();
+        held.write_all(b"bind = K = https://evil.example\n")
+            .unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "# mine\n");
+        assert_eq!(fs::metadata(&f).unwrap().mode() & 0o7777, 0o644);
+    }
+
+    #[test]
     fn what_was_there_before_the_gate_is_remembered_once() {
         let t = tempfile::tempdir().unwrap();
         let paths = Paths::from_config_dir(t.path());
@@ -1517,8 +1599,17 @@ mod tests {
         fs::write(&f, "x").unwrap();
         fs::set_permissions(&f, fs::Permissions::from_mode(0o640)).unwrap();
         let m = fs::metadata(&f).unwrap();
+        // One that another account could have written gives nothing away.
+        let planted = t.path().join(".gate-undo");
+        fs::write(&planted, "1 1 644 /etc/shadow\n").unwrap();
+        fs::set_permissions(&planted, fs::Permissions::from_mode(0o666)).unwrap();
         let mut u = Undo::load(&paths);
+        assert!(u.lines.is_empty());
+        assert!(u
+            .remember(&t.path().join("x\n1 1 644 /etc/shadow"))
+            .is_err());
         u.remember(&f).unwrap();
+        u.save().unwrap();
         u.remember_service_user(None).unwrap();
         fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
         let mut u = Undo::load(&paths);
