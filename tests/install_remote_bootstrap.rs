@@ -4,9 +4,9 @@
 //! The suite stubs curl, tar, bash and sudo, so it needs no network or
 //! privilege offline. Its one online test (the published archive matches the
 //! recorded digest) runs in scripts/release.sh deploy-site, not here: on a
-//! release branch the tag does not exist yet. Linux only: the suite calls
-//! /bin/tar, /usr/bin/shasum and sha256sum by path.
-#![cfg(target_os = "linux")]
+//! release branch the tag does not exist yet. It runs on Linux and macOS, since
+//! a release can be cut from either.
+
 use std::fs;
 use std::process::Command;
 
