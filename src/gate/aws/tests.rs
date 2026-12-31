@@ -1,0 +1,515 @@
+//! `vectors.json` holds the same requests signed twice, with the stand-ins and
+//! with the "real" login, by botocore 1.45 and, for signed chunks, minio-go 7.
+
+use std::collections::HashMap;
+
+use super::*;
+use crate::gate::conf::GateConf;
+use crate::gate::plan::{plan, Plan};
+use crate::secret::SecretValue;
+
+const ID: &str = "ASIA0123456789ABCDEF";
+const SECRET: &str = "0123456789abcdef0123456789abcdef01234567";
+const TOKEN: &str = "va0123456789abcdef0123456789abcdef01234567";
+const REAL: [(&str, &str); 3] = [
+    ("AWS_ACCESS_KEY_ID", "ASIAIOSFODNN7EXAMPLE"),
+    (
+        "AWS_SECRET_ACCESS_KEY",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    ),
+    ("AWS_SESSION_TOKEN", "FwoGZXIvYXdzEXAMPLE/+token=="),
+];
+
+fn planned(secrets: &[(&str, &str)], conf: &GateConf) -> Plan {
+    let secrets: HashMap<_, _> = secrets
+        .iter()
+        .map(|(k, v)| (k.to_string(), SecretValue::new(*v)))
+        .collect();
+    let mut digits = |n: usize| "0123456789abcdef".chars().cycle().take(n).collect();
+    plan(&secrets, &[], &[], conf, &mut digits).unwrap()
+}
+
+fn ctx(conf: &str) -> Ctx {
+    let conf = GateConf::parse(conf).unwrap();
+    let p = planned(&REAL, &conf);
+    Ctx {
+        patterns: p.ring.scrubber(),
+        ring: p.ring,
+        net: crate::gate::net::Net::new(conf).unwrap(),
+        agent_uid: 0,
+    }
+}
+
+fn https(host: &str) -> Dest {
+    Dest {
+        scheme: Scheme::Https,
+        host: host.into(),
+        port: 443,
+    }
+}
+
+struct Req {
+    host: String,
+    method: String,
+    target: String,
+    headers: Headers,
+    body: Vec<u8>,
+}
+
+impl Req {
+    fn read(v: &serde_json::Value, side: &str) -> Self {
+        let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+        let body = v[side].get("body").unwrap_or(&v["body"]);
+        let mut body = text(body);
+        for n in [65536, 1024] {
+            body = body.replace(&format!("<a*{n}>"), &"a".repeat(n));
+        }
+        Self {
+            host: text(&v["host"]),
+            method: text(&v["method"]),
+            target: text(&v[side]["target"]),
+            headers: v[side]["headers"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), text(v).into_bytes()))
+                .collect(),
+            body: body.into_bytes(),
+        }
+    }
+
+    fn sign(&mut self, ctx: &Ctx) -> Result<BodyMode, String> {
+        let to = https(&self.host);
+        let body = needs_body(&to, &self.target, &self.headers).map(|_| self.body.clone());
+        sign(
+            ctx,
+            &to,
+            &self.method,
+            &mut self.target,
+            &mut self.headers,
+            body.as_deref(),
+        )
+    }
+
+    /// Target and headers as text, without the optional space in the list.
+    fn shown(&self) -> String {
+        let mut h: Vec<String> = self
+            .headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {}\n", String::from_utf8_lossy(v).replace(", ", ",")))
+            .collect();
+        h.sort();
+        format!("{}\n{}", self.target, h.concat())
+    }
+}
+
+fn vectors() -> serde_json::Map<String, serde_json::Value> {
+    match serde_json::from_str(include_str!("vectors.json")).unwrap() {
+        serde_json::Value::Object(m) => m,
+        _ => panic!(),
+    }
+}
+
+fn vector(name: &str) -> Req {
+    Req::read(&vectors()[name], "sent")
+}
+
+fn refused(r: &mut Req, ctx: &Ctx) -> String {
+    match r.sign(ctx) {
+        Ok(_) => panic!("signed: {}", r.shown()),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn a_request_comes_out_as_if_signed_with_the_real_login() {
+    let ctx = ctx("");
+    for (name, v) in vectors() {
+        let (mut got, want) = (Req::read(&v, "sent"), Req::read(&v, "want"));
+        assert!(handles(&ctx, &https(&got.host)));
+        let mode = got.sign(&ctx).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(got.shown(), want.shown(), "{name}");
+        let BodyMode::Rechunk(first) = mode else {
+            assert!(!name.contains("chunks"), "{name}");
+            continue;
+        };
+        let mut signer = Some(first);
+        for size in [1000, 7, 1 << 20] {
+            let mut s = match signer.take() {
+                Some(s) => s,
+                None => match Req::read(&v, "sent").sign(&ctx) {
+                    Ok(BodyMode::Rechunk(s)) => s,
+                    _ => panic!(),
+                },
+            };
+            let mut out = Vec::new();
+            for piece in got.body.chunks(size) {
+                out.extend(s.push(piece).unwrap());
+            }
+            out.extend(s.finish().unwrap());
+            assert!(out == want.body, "{name} in pieces of {size}");
+        }
+    }
+}
+
+#[test]
+fn chunks_that_were_changed_cut_short_or_added_to_are_refused() {
+    let ctx = ctx("");
+    let mut sent = vector("signed chunks");
+    let good = sent.body.clone();
+    let run = |body: &[u8]| -> Result<(), String> {
+        let mut again = vector("signed chunks");
+        let Ok(BodyMode::Rechunk(mut s)) = again.sign(&ctx) else {
+            panic!()
+        };
+        s.push(body)?;
+        s.finish().map(|_| ())
+    };
+    run(&good).unwrap();
+    sent.body[200] = b'b';
+    assert!(run(&sent.body).unwrap_err().contains("signature is wrong"));
+    assert!(run(&good[..good.len() - 90])
+        .unwrap_err()
+        .contains("ended early"));
+    assert!(run(&[&good[..], b"x"].concat())
+        .unwrap_err()
+        .contains("goes on"));
+    assert!(run(b"ffffffff;chunk-signature=0\r\n")
+        .unwrap_err()
+        .contains("larger"));
+    assert!(run(&[b'0'; 300]).unwrap_err().contains("length"));
+}
+
+#[test]
+fn a_signature_by_anything_but_the_stand_in_is_refused() {
+    let ctx = ctx("");
+    for name in [
+        "JSON service, body hashed",
+        "s3 presigned",
+        "version 2 presigned",
+    ] {
+        // Another request than the one that was signed.
+        let mut r = vector(name);
+        r.target = r.target.replacen('/', "/other", 1);
+        assert!(
+            refused(&mut r, &ctx).contains("was not made with"),
+            "{name}"
+        );
+    }
+    let mut r = vector("JSON service, body hashed");
+    r.body.push(b' ');
+    refused(&mut r, &ctx);
+    let mut r = vector("s3 presigned");
+    r.target.push_str("&X-Amz-Date=20260102T030405Z");
+    assert!(refused(&mut r, &ctx).contains("twice"));
+}
+
+#[test]
+fn requests_that_are_not_ours_go_on_untouched() {
+    let ctx = ctx("");
+    let mut own = vector("JSON service, body hashed");
+    let auth = String::from_utf8_lossy(&own.headers[0].1).replace(ID, "ASIAOTHER");
+    set_header(&mut own.headers, "authorization", auth);
+    own.body.push(b' ');
+    let mut public = vector("s3, awkward key");
+    public.headers.remove(0);
+    for r in [&mut own, &mut public] {
+        let before = r.shown();
+        assert!(matches!(r.sign(&ctx), Ok(BodyMode::AsIs)));
+        assert_eq!(r.shown(), before);
+    }
+    assert!(!handles(&ctx, &https("api.example.com")));
+    assert!(!handles(&ctx, &https("amazonaws.com.evil.example")));
+}
+
+/// Service, host, target, headers, body.
+type Call<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a str)], &'a str);
+
+/// Sign a request with the stand-ins, as a client would.
+fn signed_by_agent(
+    service: &str,
+    host: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> Req {
+    let mut r = Req {
+        host: host.into(),
+        method: "POST".into(),
+        target: target.into(),
+        headers: headers
+            .iter()
+            .chain(&[("x-amz-date", "20260102T030405Z"), ("host", host)])
+            .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
+            .collect(),
+        body: body.into(),
+    };
+    let mut names: Vec<String> = r.headers.iter().map(|h| h.0.clone()).collect();
+    names.sort();
+    let claim = |signature: &str| {
+        format!(
+            "AWS4-HMAC-SHA256 Credential={ID}/20260102/us-east-1/{service}/aws4_request, \
+             SignedHeaders={}, Signature={signature}",
+            names.join(";")
+        )
+        .into_bytes()
+    };
+    r.headers
+        .push(("Authorization".into(), claim(&"0".repeat(64))));
+    let c = v4::Claim::read("", &r.headers).unwrap().unwrap();
+    let hash = v4::canonical_hash(
+        v4::readings().next().unwrap(),
+        "POST",
+        target,
+        &r.headers,
+        &names,
+        &v4::sha256(body.as_bytes()),
+    )
+    .unwrap();
+    let signature = c.signature(&c.signing_key(SECRET.as_bytes()), &hash);
+    r.headers.last_mut().unwrap().1 = claim(&signature);
+    r
+}
+
+#[test]
+fn a_secret_stand_in_is_never_swapped_into_the_request() {
+    // The secret's stand-in where an ID or a token belongs must stay what it is.
+    let ctx = ctx("");
+    let mut r = signed_by_agent(
+        "s3",
+        "b.s3.amazonaws.com",
+        "/",
+        &[("x-amz-security-token", SECRET)],
+        "",
+    );
+    r.sign(&ctx).unwrap();
+    assert!(r
+        .shown()
+        .contains(&format!("x-amz-security-token: {SECRET}")));
+    assert!(!r.shown().contains("wJalr"));
+    let mut r = vector("s3 presigned");
+    r.target = r.target.replace(ID, SECRET);
+    r.sign(&ctx).unwrap();
+    assert!(!r.shown().contains("wJalr"));
+}
+
+#[test]
+fn calls_that_answer_with_a_key_are_refused() {
+    const FORM: (&str, &str) = ("content-type", "application/x-www-form-urlencoded");
+    let sts = "sts.us-east-1.amazonaws.com";
+    let ssm = "ssm.us-east-1.amazonaws.com";
+    let get = [("x-amz-target", "AmazonSSM.GetParameter")];
+    let bad: &[Call] = &[
+        (
+            "iam",
+            "iam.amazonaws.com",
+            "/",
+            &[FORM],
+            "Version=1&Action=CreateAccessKey",
+        ),
+        (
+            "iam",
+            "iam.amazonaws.com",
+            "/",
+            &[],
+            "%41ction=Create%41ccessKey",
+        ),
+        (
+            "iam",
+            "iam.amazonaws.com",
+            "/?Action=ListUsers",
+            &[],
+            "Action=CreateLoginProfile",
+        ),
+        ("sts", sts, "/", &[FORM], "Action=AssumeRole"),
+        ("sts", sts, "/", &[FORM], "Action=GetFederationToken"),
+        ("sts", sts, "/", &[FORM], "Action=SomethingNew"),
+        (
+            "sts",
+            sts,
+            "/",
+            &[("content-type", "multipart/form-data")],
+            "?",
+        ),
+        ("sts", "minio.internal", "/", &[FORM], "Action=AssumeRole"),
+        (
+            "secretsmanager",
+            "secretsmanager.us-east-1.amazonaws.com",
+            "/",
+            &[("x-amz-target", "secretsmanager.GetSecretValue")],
+            "{}",
+        ),
+        (
+            "ssm",
+            ssm,
+            "/",
+            &get,
+            r#"{"Name":"a","WithDecryption": true}"#,
+        ),
+        (
+            "ssm",
+            ssm,
+            "/",
+            &get,
+            r#"{"WithDecryption":false,"WithDecryption":true}"#,
+        ),
+        ("ssm", ssm, "/", &get, r#"{"With\u0044ecryption":true}"#),
+        ("ssm", ssm, "/", &get, "{\0\"\0"),
+        (
+            "ecr",
+            "api.ecr.us-east-1.amazonaws.com",
+            "/",
+            &[(
+                "x-amz-target",
+                "AmazonEC2ContainerRegistry_V20150921.GetAuthorizationToken",
+            )],
+            "{}",
+        ),
+        (
+            "codeartifact",
+            "codeartifact.us-east-1.amazonaws.com",
+            "/v1/authorization-token?domain=d",
+            &[],
+            "",
+        ),
+        (
+            "lakeformation",
+            "lakeformation.us-east-1.amazonaws.com",
+            "/GetTemporaryGlueTableCredentials",
+            &[],
+            "{}",
+        ),
+        (
+            "s3",
+            "1.s3-control.us-east-1.amazonaws.com",
+            "/v20180820/accessgrantsinstance/dataaccess",
+            &[],
+            "",
+        ),
+        (
+            "s3express",
+            "b--x-s3.s3express-use1-az4.us-east-1.amazonaws.com",
+            "/?session",
+            &[],
+            "",
+        ),
+    ];
+    let conf = "bind = AWS_SECRET_ACCESS_KEY = aws://*.amazonaws.com\n\
+                bind = AWS_SECRET_ACCESS_KEY = aws://minio.internal\n";
+    let closed = ctx(conf);
+    let open = ctx(&format!(
+        "{conf}allow_key_making = *.amazonaws.com, minio.internal"
+    ));
+    for (service, host, target, headers, body) in bad {
+        let make = || signed_by_agent(service, host, target, headers, body);
+        let e = refused(&mut make(), &closed);
+        assert!(e.contains(&format!("allow_key_making = {host}")), "{e}");
+        assert!(make().sign(&open).is_ok(), "{target} {body}");
+    }
+    let good: &[Call] = &[
+        ("iam", "iam.amazonaws.com", "/", &[FORM], "Action=ListUsers"),
+        ("sts", sts, "/", &[FORM], "Action=GetCallerIdentity"),
+        ("ssm", ssm, "/", &get, r#"{"Name":"a"}"#),
+        (
+            "ssm",
+            ssm,
+            "/",
+            &get,
+            r#"{"Name":"a","WithDecryption" : false}"#,
+        ),
+        // A bucket may be called anything.
+        ("s3", "iam.s3.amazonaws.com", "/GetSecretValue", &[], ""),
+    ];
+    for (service, host, target, headers, body) in good {
+        let mut r = signed_by_agent(service, host, target, headers, body);
+        r.sign(&closed).unwrap();
+    }
+}
+
+#[test]
+fn a_session_token_does_not_go_to_somebodys_code() {
+    let host = "abc.execute-api.us-east-1.amazonaws.com";
+    let make = |h: &[(&str, &str)]| signed_by_agent("execute-api", host, "/x", h, "");
+    let token = [("x-amz-security-token", TOKEN)];
+    let e = refused(&mut make(&token), &ctx(""));
+    assert!(e.contains("session token"), "{e}");
+    make(&[]).sign(&ctx("")).unwrap();
+    let named = ctx(&format!("bind = AWS_SECRET_ACCESS_KEY = aws://{host}"));
+    make(&token).sign(&named).unwrap();
+}
+
+#[test]
+fn only_steady_headers_are_signed_again() {
+    let ctx = ctx("");
+    let mut r = signed_by_agent(
+        "s3",
+        "b.s3.amazonaws.com",
+        "/",
+        &[("accept-encoding", "identity"), ("content-length", "0")],
+        "",
+    );
+    r.sign(&ctx).unwrap();
+    assert!(r
+        .shown()
+        .contains("SignedHeaders=content-length;host;x-amz-date,"));
+}
+
+#[test]
+fn what_cannot_be_signed_again_is_said_in_words() {
+    let ctx = ctx("");
+    let mut r = vector("s3, awkward key");
+    r.headers[0].1 = format!("AWS4-ECDSA-P256-SHA256 Credential={ID}/x").into();
+    let e = refused(&mut r, &ctx);
+    assert!(e.contains("version 4 is supported"), "{e}");
+    let (kind, body) = refusal(&r.target, &r.headers, "a <b> & c");
+    assert_eq!(kind, "application/xml");
+    assert!(body.contains("<Message>vaulted-agent gate: a &lt;b&gt; &amp; c</Message>"));
+    let r = vector("JSON service, body hashed");
+    let (_, body) = refusal(&r.target, &r.headers, "no");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["message"], "vaulted-agent gate: no");
+}
+
+#[test]
+fn the_agent_gets_a_working_set_of_variables() {
+    let mut secrets = REAL.to_vec();
+    secrets.extend([
+        ("AWS_REGION", "eu-central-1"),
+        ("AWS_DEFAULT_REGION", "s3cr3t-value"),
+        ("BACKUP_ACCESS_KEY_ID", "minioadmin"),
+        ("BACKUP_SECRET_KEY", "miniosecret"),
+    ]);
+    let conf = "bind = BACKUP_SECRET_KEY = aws://minio.internal:9000";
+    let p = planned(&secrets, &GateConf::parse(conf).unwrap());
+    assert_eq!(p.env["AWS_ACCESS_KEY_ID"], ID);
+    assert_eq!(p.env["AWS_SECRET_ACCESS_KEY"], SECRET);
+    assert_eq!(p.env["AWS_SESSION_TOKEN"], TOKEN);
+    assert_eq!(p.env["AWS_REGION"], "eu-central-1");
+    assert_ne!(p.env["AWS_DEFAULT_REGION"], "s3cr3t-value");
+    assert_eq!(p.env["BACKUP_ACCESS_KEY_ID"], "AKIA0123456789ABCDEF");
+    assert_eq!(p.env["AWS_S3_DISABLE_EXPRESS_SESSION_AUTH"], "true");
+    let minio = Dest {
+        scheme: Scheme::Aws,
+        host: "minio.internal".into(),
+        port: 9000,
+    };
+    assert_eq!(
+        p.ring
+            .fill(&minio, &env::id_slot(), b"AKIA0123456789ABCDEF"),
+        b"minioadmin"
+    );
+    assert_eq!(
+        p.ring.unlock(&minio, SECRET.as_bytes()),
+        Some(&b"miniosecret"[..])
+    );
+    // One login does not go to the other's service.
+    assert_eq!(
+        p.ring.fill(&minio, &env::id_slot(), ID.as_bytes()),
+        ID.as_bytes()
+    );
+    assert!(
+        !p.notes.iter().any(|n| n.contains("ACCESS")),
+        "{:?}",
+        p.notes
+    );
+}

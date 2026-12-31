@@ -135,6 +135,15 @@ impl Keyring {
         self.lend(to, true, var.as_bytes())
     }
 
+    /// The stand-ins a signer may be asked to sign for at `to`. A signed request does not carry
+    /// its secret, so the signer has to try each one. No key is in the result.
+    pub fn stand_ins<'a>(&'a self, to: &'a Dest) -> impl Iterator<Item = &'a [u8]> {
+        self.entries
+            .iter()
+            .filter(|e| e.dests.iter().any(|d| d.covers(to)) && e.slots.contains(&Slot::Login))
+            .map(|e| e.stand_in.as_slice())
+    }
+
     fn lend(&self, to: &Dest, by_var: bool, want: &[u8]) -> Option<&[u8]> {
         // SAFETY: see `rows`.
         let i = self.rows(|es| unsafe {

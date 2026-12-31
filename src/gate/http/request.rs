@@ -154,7 +154,7 @@ pub fn prepare(ctx: &Ctx, to: &Dest, raw: &[u8]) -> Result<Request, Refusal> {
     fill_headers(ctx, to, &mut h);
     fill_query(ctx, to, &mut target);
     let mode = if aws::handles(ctx, to) {
-        aws::sign(ctx, to, method, &mut target, &mut h).map_err(|why| refuse(403, why))?
+        aws::sign(ctx, to, method, &mut target, &mut h, None).map_err(|why| refuse(403, why))?
     } else {
         BodyMode::AsIs
     };
