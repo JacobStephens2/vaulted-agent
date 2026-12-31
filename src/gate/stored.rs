@@ -1,4 +1,4 @@
-//! The forms in which MySQL, MariaDB and Redis keep a password.
+//! The forms in which PostgreSQL, MySQL, MariaDB and Redis keep a password.
 //!
 //! A login with the right to read them gets its own as well, and a short
 //! password can be worked out from it. They are recognised by their shape, all
@@ -184,6 +184,83 @@ pub fn mariadb(b: &mut [u8]) {
     }
 }
 
+/// `rolpassword` of PostgreSQL's `pg_authid`: `SCRAM-SHA-256$`, rounds, `:`, salt,
+/// `$` and two keys in base64 with a `:` between them, or `md5` and 32 hex digits;
+/// also in hex. The two keys count without their start too.
+pub fn postgres(b: &mut [u8]) {
+    postgres_from(b, b.len());
+}
+
+/// More than such a form can be long, in hex.
+pub const LONGEST_POSTGRES: usize = 512;
+
+/// The forms that begin before `end`. The rest of the last one may lie behind it.
+pub fn postgres_from(b: &mut [u8], end: usize) {
+    let mut at = 0;
+    while at < end {
+        // Cheap questions first: this runs over whole dumps.
+        let byte = |i: usize| b.get(at + i).copied().unwrap_or(0);
+        let starts = matches!(b[at], b'S' | b'm' | b'5' | b'6');
+        let joined = byte(HASH) == b'=' && byte(HASH + 1) == b':';
+        let joined_hex = byte(2 * HASH) == b'3' && byte(2 * HASH + 2) == b'3';
+        if !(starts || joined || joined_hex) {
+            at += 1;
+            continue;
+        }
+        let rest = &b[at..];
+        let plain = |i: usize| rest.get(i).copied();
+        let hex = |i: usize| hex_at(rest, i);
+        let doubled = |(from, to)| (2 * from, 2 * to);
+        let found = role(&plain)
+            .or_else(|| two_keys(&plain))
+            .or_else(|| role(&hex).or_else(|| two_keys(&hex)).map(doubled));
+        at += match found {
+            Some((from, to)) => {
+                b[at + from..at + to].fill(b'*');
+                to
+            }
+            None => 1,
+        };
+    }
+}
+
+/// Both keys with the `:` between them.
+const KEYS: usize = 2 * (HASH + 1) + 1;
+
+fn two_keys(at: &dyn Fn(usize) -> Option<u8>) -> Option<(usize, usize)> {
+    let key = |from: usize| {
+        (from..from + HASH).all(|i| at(i).is_some_and(is_base64)) && at(from + HASH) == Some(b'=')
+    };
+    (at(HASH + 1) == Some(b':') && key(0) && key(HASH + 2)).then_some((0, KEYS))
+}
+
+/// One of the two forms with its start; what follows that may be cut short.
+fn role(at: &dyn Fn(usize) -> Option<u8>) -> Option<(usize, usize)> {
+    let starts = |s: &[u8]| s.iter().enumerate().all(|(i, c)| at(i) == Some(*c));
+    let run = |from: usize, most: usize, is: fn(u8) -> bool| {
+        from + (from..from + most)
+            .take_while(|&i| at(i).is_some_and(is))
+            .count()
+    };
+    if starts(b"md5") {
+        let end = run(3, 32, |c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+        return (end >= 3 + super::scrub::BYTES).then_some((3, end));
+    }
+    let start = b"SCRAM-SHA-256$";
+    if !starts(start) {
+        return None;
+    }
+    let salt = run(start.len(), 10, |c| c.is_ascii_digit());
+    let end = run(salt + 1, 100, |c| is_base64(c) || c == b'=');
+    if at(salt) != Some(b':') || at(end) != Some(b'$') {
+        return None;
+    }
+    // Some of it may be masked already.
+    let keys = end + 1;
+    let end = run(keys, KEYS, |c| is_base64(c) || b"=:*".contains(&c));
+    (end > keys).then_some((keys, end))
+}
+
 /// Redis keeps an unsalted SHA-256 in hex.
 pub fn redis(b: &mut [u8]) {
     for run in b.split_mut(|c| !c.is_ascii_hexdigit()) {
@@ -243,6 +320,38 @@ mod tests {
             "{shown}"
         );
         assert_eq!(&b[end..], after, "{shown}");
+    }
+
+    const SCRAM: &str = "SCRAM-SHA-256$4096:qrAT9JbQSQhuXSuPr0xKCg==$8OCYF8Qw1PpPXwJAptow6BQDqcSH8HHSd/flLsTmW/8=:KCdzo4rjSd+zub56001fCQYb/CoYq7mBEZtVBFzYdXo=";
+    const MD5: &str = "md57344dc9066911c0cd55d7e1ffb9525fd";
+
+    #[test]
+    fn postgresql_forms_are_hidden() {
+        // The start, the rounds and the salt are told to anyone who logs in.
+        let keys = SCRAM.rfind('$').unwrap() + 1;
+        for (form, public) in [(SCRAM, keys), (MD5, 3)] {
+            for (before, after) in [("", ""), ("x|", "|t"), ("{\"p\":\"", "\"}")] {
+                let [b, a] = [before, after].map(str::as_bytes);
+                check(postgres, b, form.as_bytes(), a, public);
+                let low = hex(form.as_bytes()).to_lowercase();
+                check(postgres, b, low.as_bytes(), a, 2 * public);
+                check(postgres, b, hex(form.as_bytes()).as_bytes(), a, 2 * public);
+            }
+        }
+        // Without its start, or its end.
+        check(postgres, b"", &SCRAM.as_bytes()[keys..], b" ", 0);
+        check(postgres, b"", &SCRAM.as_bytes()[..keys + 30], b" ", keys);
+        for harmless in [
+            "7344dc9066911c0cd55d7e1ffb9525fd",
+            "md5sum of 7344dc9066911c0cd55d7e1ffb9525fd",
+            "sha256-8OCYF8Qw1PpPXwJAptow6BQDqcSH8HHSd/flLsTmW/8=",
+            "SCRAM-SHA-256$4096:",
+            "SCRAM-SHA-256",
+        ] {
+            let mut b = harmless.as_bytes().to_vec();
+            postgres(&mut b);
+            assert_eq!(b, harmless.as_bytes());
+        }
     }
 
     #[test]

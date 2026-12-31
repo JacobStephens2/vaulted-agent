@@ -358,7 +358,7 @@ pub fn refusal(var: &str, reader: &str, flaw: &str, better: &str) -> String {
     format!(
         "refused, because an agent could get {var} out: {reader} can read stored passwords, and \
          {flaw}. If it is no secret (a local test database), add to \
-         /etc/vaulted-agent/gate.conf: open = {var} -- Or bind an ordinary user, or {better}. \
+         /etc/vaulted-agent/gate.conf: open = {var} -- Or {better}. \
          Then start the agent again"
     )
 }

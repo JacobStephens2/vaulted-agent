@@ -208,7 +208,11 @@ fn risky(ctx: &Shared, logins: &[plan::Local]) -> Vec<String> {
     let (tell, told) = std::sync::mpsc::channel();
     let mut postgres = logins.to_vec();
     postgres.retain(|l| l.bind.dest.scheme == Scheme::Postgres);
-    for l in logins {
+    let mut notes = vec![None; logins.len()];
+    for (i, l) in logins.iter().enumerate() {
+        if l.bind.dest.scheme == Scheme::Postgres {
+            notes[i] = postgres::short(ctx, l);
+        }
         let (tell, ctx, l) = (tell.clone(), ctx.clone(), l.clone());
         let all = postgres.clone();
         std::thread::spawn(move || {
@@ -218,17 +222,18 @@ fn risky(ctx: &Shared, logins: &[plan::Local]) -> Vec<String> {
                 _ => None,
             };
             if let Some(w) = warning {
-                let _ = tell.send(w);
+                let _ = tell.send((i, w));
             }
         });
     }
     drop(tell);
     let end = Instant::now() + Duration::from_secs(2);
-    let next = || {
-        let left = end.saturating_duration_since(Instant::now());
-        told.recv_timeout(left).ok()
-    };
-    std::iter::from_fn(next).collect()
+    let left = || end.saturating_duration_since(Instant::now());
+    // What the server says is more to the point.
+    while let Ok((i, w)) = told.recv_timeout(left()) {
+        notes[i] = Some(w);
+    }
+    notes.into_iter().flatten().collect()
 }
 
 /// Which Manifest, resolved by which Backend. Everything it depends on has to

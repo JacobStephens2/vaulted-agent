@@ -1057,17 +1057,26 @@ home.
 creating a token or reading stored variables, also through GraphQL.
 `allow_key_making = HOST` lets them through.
 
-**Database superusers.** A PostgreSQL login that can read stored passwords (a
-superuser, for one) can get their stored form out with a little SQL. A password of
-fewer than 16 characters can be guessed from that, and one stored as md5 logs in as
-it is. The gate refuses such a login, and the launch says so too when the password
-is short. There are three ways out:
+**Database passwords must be long and random, or `open`.** Databases keep a form of
+each password from which a short one can be guessed, and SQL can reach that form by
+paths the gate cannot see: a view, a function, a grant made later. In PostgreSQL a
+form stored as md5 even logs in as it is. So for any PostgreSQL login an agent uses:
 
-- The password is no secret, as with `postgres/postgres` on your own machine: add
-  `open = PGPASSWORD` to `gate.conf`. The agent then gets it as it is and connects
+- Give it a random password of 16 characters or more, with
+  `password_encryption = 'scram-sha-256'`.
+- Or, if the password is no secret, as with `postgres/postgres` on your own machine,
+  add `open = PGPASSWORD` to `gate.conf`. The agent then gets it as it is and connects
   directly, with `PGHOST` and so on filled in from the `bind =` line if there is one.
-- Bind an ordinary user.
-- Use a long random password with `password_encryption = 'scram-sha-256'`.
+
+For other passwords the gate only lowers the risk. It refuses a login that it can
+tell is able to read stored passwords, such as a superuser, masks whatever looks like
+a stored password in every reply, and warns at launch. Those masks also hit your own
+columns if they hold `md5` and 32 hex digits, or SCRAM verifiers, so a dump of those
+made through the gate is not complete.
+
+A PostgreSQL **replication** connection (`pg_basebackup`, a replica, change data
+capture) is refused whatever the password, because it can copy the whole server.
+Run those without the gate.
 
 A MySQL or MariaDB login with a password of fewer than 16 characters is refused in
 the same way, unless `SHOW GRANTS` lists nothing that could lead to `mysql.user`.

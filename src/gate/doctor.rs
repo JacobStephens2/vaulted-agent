@@ -226,12 +226,12 @@ impl Gate {
                 println!("    {} -> {}", e.var, places.join(", "));
             }
             let value = (b.backend == Backend::Plainfile).then_some(e.value.as_str());
-            match short_admin(conf, &e.var, value) {
+            match short_login(conf, &e.var, value) {
                 Some(true) => {
-                    println!("  WARN: {} is a short password. {ADMIN}", e.var);
+                    println!("  WARN: {} is a short password. {READER}", e.var);
                     warnings += 1;
                 }
-                Some(false) => println!("      {ADMIN}"),
+                Some(false) => println!("      {READER}"),
                 None => {}
             }
         }
@@ -262,31 +262,32 @@ impl Gate {
     }
 }
 
-const ADMIN: &str = "This user is a superuser on most servers, and agents could get at its \
-     password if that has fewer than 16 characters. The gate refuses such a login. \
-     If the password is no secret: open = NAME in gate.conf";
+const READER: &str = "If this database user can read stored passwords (postgres and root can on \
+     most servers), agents could work out a password of fewer than 16 characters, so the gate \
+     refuses the login. PostgreSQL has ways to them that the gate cannot see: use a long random \
+     password there for any user. If the password is no secret: open = NAME in gate.conf";
 
-/// Is this the password of a database's usual superuser, and short (`true`) or of
-/// a length that only the vault knows (`false`)?
-fn short_admin(conf: &GateConf, var: &str, value: Option<&str>) -> Option<bool> {
+/// Is this a database password that agents might get at: a short one (`true`), or
+/// that of the usual superuser in a length that only the vault knows (`false`)?
+fn short_login(conf: &GateConf, var: &str, value: Option<&str>) -> Option<bool> {
     let (binds, password) = match value.map(split_url) {
         Some(Ok((bind, Some(password)))) => (vec![bind], Some(password)),
         _ => (conf.binds_for(var), value.map(str::to_string)),
     };
-    let admin = |b: &Bind| {
-        let usual = match b.dest.scheme {
-            Scheme::Postgres => "postgres",
-            Scheme::Mysql => "root",
-            _ => return false,
-        };
-        b.user.as_deref() == Some(usual) && b.option("iam").is_none()
+    let short = password.map(|p| secret_part(p.as_bytes()).len() < SHORT);
+    let counts = |b: &Bind| {
+        let user = b.user.as_deref();
+        match b.dest.scheme {
+            Scheme::Postgres if b.option("iam").is_some() => false,
+            Scheme::Postgres => short == Some(true) || user == Some("postgres"),
+            Scheme::Mysql => user == Some("root"),
+            _ => false,
+        }
     };
-    if !binds.iter().any(admin) {
-        return None;
-    }
-    match password {
-        Some(p) => (secret_part(p.as_bytes()).len() < SHORT).then_some(true),
-        None => Some(false),
+    match short {
+        _ if !binds.iter().any(counts) => None,
+        Some(false) => None,
+        _ => Some(short.is_some()),
     }
 }
 
@@ -332,7 +333,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_short_password_of_the_usual_superuser_is_pointed_out() {
+    fn a_short_database_password_is_pointed_out() {
         let conf = GateConf::parse(
             "bind = ROOT_PW = postgres://postgres@db/d\nbind = MY_PW = mysql://root@db/d\nbind = APP_PW = postgres://app@db/d",
         )
@@ -346,12 +347,13 @@ mod tests {
             ("MY_PW", None, Some(false)),
             ("MY_PW", Some("tiger7"), Some(true)),
             ("APP_PW", None, None),
-            ("APP_PW", Some("tiger7"), None),
+            ("APP_PW", Some("tiger7"), Some(true)),
+            ("APP_PW", Some(&*long), None),
             ("DATABASE_URL", None, None),
             ("DATABASE_URL", Some(&*url("tiger7")), Some(true)),
             ("DATABASE_URL", Some(&*url(&long)), None),
         ] {
-            assert_eq!(short_admin(&conf, var, value), want, "{var} {value:?}");
+            assert_eq!(short_login(&conf, var, value), want, "{var} {value:?}");
         }
     }
 }

@@ -57,11 +57,24 @@ the last step, towards the service it is bound to, and ends with the agent.
   where the user can. For most throwaway databases (`postgres/postgres`) this is a
   surprise, so the message has the one line that lifts it, `open = NAME`, and a
   `bind =` line for the same name then still fills in the address.
-- **PostgreSQL's stored forms are masked as well, for logins that can read them.** With a long
-  password and SCRAM they are of no use, so this is a second layer. Other logins get
-  no such mask for a short password, as it would answer a guess: SQL computes
+- **A database password must be long and random, or `open`; for others there is no
+  promise.** The check above sees direct grants, roles, and views and functions that
+  work with the rights of an owner who can read stored passwords, one step deep
+  (extensions excepted). SQL has more paths than that. So the launch warns of every
+  PostgreSQL password that is short or may be stored as md5, whatever its login is
+  allowed, and even if the server does not answer.
+- **What looks like a stored PostgreSQL password is masked in every reply**, also in
+  hex: `md5` with 32 hex digits, and the two keys of a SCRAM verifier. This is the
+  second layer where the check says no and is wrong. It goes by shape because a mask
+  for the bound password alone would answer guesses: SQL computes
   `md5('guess' || 'role')`, and the server tells the salt of a SCRAM form to anyone
-  who starts a login.
+  who starts a login. The price: an application's own column in one of these forms
+  reads as stars, and `pg_dumpall` through the gate loses the passwords.
+- **PostgreSQL replication connections are refused.** `BASE_BACKUP` sends the files
+  of the whole server, stored passwords of all roles included, and works in both
+  replication modes. Masks do not help: the client can ask for a compressed copy,
+  and a masked copy is a damaged one, which shows only when it is needed. The price is that change data capture (logical replication)
+  cannot go through the gate either.
 - **The other databases' stored passwords are masked by shape.** MySQL's and
   MariaDB's forms (`*HEX`, `$A$005$`, `$5$` with 20 characters of salt, `P0:`),
   also in hex, become `*` in every reply, whoever they belong to: a mask for the
@@ -139,18 +152,21 @@ account can use its keys, though not read them.
   bring this about with the gate's keys: a login that could make the grant can read
   stored passwords too, and is refused for the weak password next to it. It takes an
   administrator outside the gate, who would be handing out those passwords anyway.
-- A function that an administrator made to hand out stored passwords (`SECURITY
-  DEFINER`, as in PgBouncer's `auth_query`) and left open to everyone.
-- Where the gate cannot look at the stored form itself (replication, roles that read
-  files, the console of a pooler), it goes by how the server asks for the password.
-  If a pooler in front hides an md5 form behind another method, it does not notice.
-  With replication, a login in clear or without a password is refused.
+- A view on a view with another owner between, a table or foreign table that holds a
+  copy, and whatever an extension offers. That a login can create functions does not
+  count against it: they run with its own rights, and what they could trick is a
+  function with an owner's rights, which does count. Before version 15 every login can create
+  functions, so all short passwords would be refused.
+- Where the gate cannot look at the stored form itself (roles that read files, the
+  console of a pooler), it goes by how the server asks for the password. If a pooler
+  in front hides an md5 form behind another method, it does not notice.
+
+In all these cases only the masks are left, and SQL gets past those.
 
 A login with a long password and SCRAM still gets at the stored form, past the masks
-(`reverse()`, base64 in lines, a compressed base backup). Nobody can guess the
-password from it. The launch asks the server only about short passwords, for up to two
-seconds, so for one stored as md5 the first connection brings the news. `va doctor`
-stays offline and can only point out bindings for the user `postgres`.
+(`reverse()`, base64). Nobody can guess the password from it. The launch waits up to
+two seconds for the servers, so if one takes longer, only its short passwords are
+reported. `va doctor` stays offline and sees only what a plainfile Manifest shows.
 
 **A MySQL or MariaDB login with a short password gets no connection if it could
 read `mysql.user`.** No mask holds against `REVERSE(authentication_string)`,

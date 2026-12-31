@@ -857,7 +857,7 @@ impl Session<'_> {
             &self.local.var,
             &reader,
             &format!("this one has fewer than {BYTES} characters"),
-            "use a long random password",
+            "bind an ordinary user, or use a long random password",
         ))
     }
 
