@@ -1,9 +1,1073 @@
-//! mysql: stub.
+//! MySQL and MariaDB on a loopback port.
+//!
+//! The server speaks first in this protocol, and its greeting names the thread
+//! a client must name to cancel a query. So the gate connects to the server at
+//! once and shows the agent that greeting, with a challenge of its own in it.
+//! It sends the server nothing until the agent has answered that challenge
+//! with the stand-in. Then it logs in with the key, and from there on carries
+//! packets.
+//!
+//! Both sides must have agreed on the same options, or they would read the
+//! packets that follow differently. So the agent is offered what the server
+//! offers, less what the gate cannot carry ([`CARRIED`]), and the server is
+//! told what the agent chose.
+//!
+//! Not covered: a server account may be allowed to read `mysql.user`, where a
+//! hash of the password stands, and SQL can turn any text around.
 
-use std::net::TcpListener;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+
+use ring::digest;
 
 use super::plan::Local;
-use super::Shared;
+use super::relay::{self, Filter, Masker, Up};
+use super::scrub::Patterns;
+use super::{Ctx, Shared};
+
+const LONG_PASSWORD: u32 = 1;
+const CONNECT_WITH_DB: u32 = 1 << 3;
+const PROTOCOL_41: u32 = 1 << 9;
+const SSL: u32 = 1 << 11;
+const SECURE_CONNECTION: u32 = 1 << 15;
+const PLUGIN_AUTH: u32 = 1 << 19;
+const CONNECT_ATTRS: u32 = 1 << 20;
+const LENENC_AUTH: u32 = 1 << 21;
+
+/// Options that pass between the two sides: bits 0 to 25 and 27 (query
+/// attributes). Not among them are TLS, which ends at the gate; both kinds of
+/// compression, which would hide a key in a reply; and logins with several
+/// factors. An option newer than this list is not offered.
+const CARRIED: u32 = (((1 << 26) - 1) | (1 << 27)) & !(1 << 5) & !SSL;
+/// The same for MariaDB's own options (progress, bulk statements, metadata).
+const MARIADB_CARRIED: u32 = 0x3f;
+
+/// Most a packet may be before the login is done.
+const LOGIN_PACKET: usize = 256 * 1024;
+const CHALLENGE: usize = 20;
+
+const NATIVE: &str = "mysql_native_password";
+const SHA2: &str = "caching_sha2_password";
 
 /// Serve one binding on its loopback port until the process ends.
-pub fn serve(_ctx: Shared, _listener: TcpListener, _local: Local) {}
+pub fn serve(ctx: Shared, listener: TcpListener, local: Local) {
+    let patterns = ctx.ring.scrubber_for(&local.bind.dest);
+    relay::accept(listener, move |s| {
+        let _ = session(&ctx, &patterns, &local, s);
+    });
+}
+
+/// Packets of a login: numbered, and small.
+struct Chan<S> {
+    s: S,
+    seq: u8,
+}
+
+impl<S: Read + Write> Chan<S> {
+    fn read(&mut self) -> io::Result<Vec<u8>> {
+        let mut head = [0u8; 4];
+        self.s.read_exact(&mut head)?;
+        let len = u32::from_le_bytes([head[0], head[1], head[2], 0]) as usize;
+        if len > LOGIN_PACKET {
+            return Err(io::Error::other("not a MySQL login packet"));
+        }
+        self.seq = head[3].wrapping_add(1);
+        let mut b = vec![0u8; len];
+        self.s.read_exact(&mut b)?;
+        Ok(b)
+    }
+
+    fn write(&mut self, payload: &[u8]) -> io::Result<()> {
+        self.write_all(&[payload])
+    }
+
+    fn write_all(&mut self, payloads: &[&[u8]]) -> io::Result<()> {
+        let mut b = Vec::new();
+        for p in payloads {
+            b.extend_from_slice(&(p.len() as u32).to_le_bytes()[..3]);
+            b.push(self.seq);
+            b.extend_from_slice(p);
+            self.seq = self.seq.wrapping_add(1);
+        }
+        self.s.write_all(&b)?;
+        self.s.flush()
+    }
+
+    fn refuse(&mut self, code: u16, state: &str, text: &str) -> io::Result<()> {
+        let mut b = vec![0xff];
+        b.extend_from_slice(&code.to_le_bytes());
+        b.push(b'#');
+        b.extend_from_slice(state.as_bytes());
+        b.extend_from_slice(text.as_bytes());
+        self.write(&b)
+    }
+
+    /// The same before the options are agreed on, when an error has no state.
+    fn fail_early(&mut self, text: &str) -> io::Result<()> {
+        let code = 1105u16.to_le_bytes();
+        let text = format!("vaulted-agent gate: {text}");
+        self.write(&[&[0xff], &code[..], text.as_bytes()].concat())
+    }
+
+    /// An error of the gate's own.
+    fn fail(&mut self, text: &str) -> io::Result<()> {
+        self.refuse(1105, "HY000", &format!("vaulted-agent gate: {text}"))
+    }
+}
+
+/// Why a login did not end in the server's own answer.
+enum Stop {
+    /// The server wants the password itself, on a connection without TLS.
+    NeedsTls,
+    Said(String),
+}
+
+impl From<io::Error> for Stop {
+    fn from(e: io::Error) -> Self {
+        Stop::Said(format!("the login at the server broke off: {e}"))
+    }
+}
+
+/// A server's greeting.
+struct Greeting {
+    version: Vec<u8>,
+    thread: [u8; 4],
+    challenge: Vec<u8>,
+    caps: u32,
+    mariadb_caps: u32,
+    charset: u8,
+    status: [u8; 2],
+    plugin: String,
+}
+
+/// What the agent asks for, in its first packet or to change user.
+struct Ask {
+    caps: u32,
+    max_packet: [u8; 4],
+    charset: Vec<u8>,
+    mariadb_caps: u32,
+    user: Vec<u8>,
+    answer: Vec<u8>,
+    db: Vec<u8>,
+    plugin: Vec<u8>,
+    /// Attributes as sent, with their length.
+    attrs: Vec<u8>,
+}
+
+/// Reads fields from the front of a packet. Running out gives `None`.
+struct Fields<'a>(&'a [u8]);
+
+impl<'a> Fields<'a> {
+    fn bytes(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (a, b) = (self.0.get(..n)?, self.0.get(n..)?);
+        self.0 = b;
+        Some(a)
+    }
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.bytes(N)?.try_into().ok()
+    }
+    fn byte(&mut self) -> Option<u8> {
+        self.array::<1>().map(|b| b[0])
+    }
+    fn u16(&mut self) -> Option<u32> {
+        self.array().map(|b| u32::from(u16::from_le_bytes(b)))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        self.array().map(u32::from_le_bytes)
+    }
+    /// Up to a zero byte, or to the end where a sender left it out.
+    fn text(&mut self) -> &'a [u8] {
+        let n = self.0.iter().position(|&c| c == 0);
+        let got = &self.0[..n.unwrap_or(self.0.len())];
+        self.0 = n.map_or(&[], |n| &self.0[n + 1..]);
+        got
+    }
+    fn lenenc(&mut self) -> Option<usize> {
+        let n = match self.byte()? {
+            n @ 0..=250 => u64::from(n),
+            0xfc => u64::from(self.u16()?),
+            0xfd => self
+                .array::<3>()
+                .map(|b| u64::from(u32::from_le_bytes([b[0], b[1], b[2], 0])))?,
+            0xfe => u64::from_le_bytes(self.array()?),
+            _ => return None,
+        };
+        usize::try_from(n).ok()
+    }
+}
+
+impl Greeting {
+    fn parse(b: &[u8]) -> Option<Self> {
+        let mut f = Fields(b);
+        if f.byte()? != 10 {
+            return None;
+        }
+        let version = f.text().to_vec();
+        let thread = f.array()?;
+        let mut challenge = f.bytes(8)?.to_vec();
+        f.byte()?;
+        let low = f.u16()?;
+        let charset = f.byte()?;
+        let status = f.array()?;
+        let caps = low | f.u16()? << 16;
+        let len = f.byte()? as usize;
+        f.bytes(6)?;
+        let ext = f.u32()?;
+        let rest = f.bytes(len.saturating_sub(8).max(13).min(f.0.len()))?;
+        challenge.extend_from_slice(rest.strip_suffix(&[0]).unwrap_or(rest));
+        challenge.truncate(CHALLENGE);
+        let plugin = String::from_utf8_lossy(f.text()).into_owned();
+        Some(Self {
+            version,
+            thread,
+            challenge,
+            caps,
+            mariadb_caps: if caps & LONG_PASSWORD == 0 { ext } else { 0 },
+            charset,
+            status,
+            plugin: if plugin.is_empty() {
+                NATIVE.into()
+            } else {
+                plugin
+            },
+        })
+    }
+
+    /// The same greeting for the agent: another challenge, fewer options.
+    fn show(&self, challenge: &[u8], plugin: &str) -> Vec<u8> {
+        let caps = self.offered().to_le_bytes();
+        let mut b = vec![10];
+        b.extend_from_slice(&self.version);
+        b.push(0);
+        b.extend_from_slice(&self.thread);
+        b.extend_from_slice(&challenge[..8]);
+        b.push(0);
+        b.extend_from_slice(&caps[..2]);
+        b.push(self.charset);
+        b.extend_from_slice(&self.status);
+        b.extend_from_slice(&caps[2..]);
+        b.push(CHALLENGE as u8 + 1);
+        b.extend_from_slice(&[0; 6]);
+        b.extend_from_slice(&(self.mariadb_caps & MARIADB_CARRIED).to_le_bytes());
+        b.extend_from_slice(&challenge[8..]);
+        b.push(0);
+        b.extend_from_slice(plugin.as_bytes());
+        b.push(0);
+        b
+    }
+
+    fn offered(&self) -> u32 {
+        self.caps & CARRIED | PROTOCOL_41 | SECURE_CONNECTION | PLUGIN_AUTH
+    }
+
+    /// The way of proving a password to ask of the agent: the server's own if
+    /// the gate can check it, since the agent's client suits that server.
+    fn agent_plugin(&self) -> &'static str {
+        if self.plugin == SHA2 {
+            SHA2
+        } else {
+            NATIVE
+        }
+    }
+}
+
+impl Ask {
+    fn parse(b: &[u8]) -> Option<Self> {
+        let mut f = Fields(b);
+        let caps = f.u32()?;
+        if caps & PROTOCOL_41 == 0 {
+            return None;
+        }
+        let max_packet = f.array()?;
+        let charset = f.bytes(1)?.to_vec();
+        f.bytes(19)?;
+        let ext = f.u32()?;
+        let user = f.text().to_vec();
+        let answer = if caps & LENENC_AUTH != 0 {
+            let n = f.lenenc()?;
+            f.bytes(n)?
+        } else if caps & SECURE_CONNECTION != 0 {
+            let n = f.byte()?;
+            f.bytes(n as usize)?
+        } else {
+            f.text()
+        };
+        let db = if caps & CONNECT_WITH_DB != 0 {
+            f.text()
+        } else {
+            &[]
+        };
+        let plugin = if caps & PLUGIN_AUTH != 0 {
+            f.text()
+        } else {
+            &[]
+        };
+        Some(Self {
+            caps,
+            max_packet,
+            charset,
+            mariadb_caps: if caps & LONG_PASSWORD == 0 { ext } else { 0 },
+            user,
+            answer: answer.to_vec(),
+            db: db.to_vec(),
+            plugin: plugin.to_vec(),
+            attrs: attrs(f.0, caps)?,
+        })
+    }
+
+    /// `COM_CHANGE_USER`, sent on a connection with the options `caps`.
+    fn parse_change(b: &[u8], caps: u32) -> Option<Self> {
+        let mut f = Fields(b);
+        f.byte()?;
+        let user = f.text().to_vec();
+        let n = f.byte()?;
+        let answer = f.bytes(n as usize)?.to_vec();
+        let db = f.text().to_vec();
+        let charset = f.bytes(2.min(f.0.len()))?.to_vec();
+        let plugin = f.text().to_vec();
+        Some(Self {
+            caps,
+            max_packet: [0; 4],
+            charset,
+            mariadb_caps: 0,
+            user,
+            answer,
+            db,
+            plugin,
+            attrs: attrs(f.0, caps)?,
+        })
+    }
+}
+
+/// The attributes at the front of `b`, checked to be all there.
+fn attrs(b: &[u8], caps: u32) -> Option<Vec<u8>> {
+    if caps & CONNECT_ATTRS == 0 || b.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut f = Fields(b);
+    let n = f.lenenc()?;
+    f.bytes(n)?;
+    Some(b[..b.len() - f.0.len()].to_vec())
+}
+
+fn sha1(parts: &[&[u8]]) -> Vec<u8> {
+    hash(&digest::SHA1_FOR_LEGACY_USE_ONLY, parts)
+}
+
+fn sha256(parts: &[&[u8]]) -> Vec<u8> {
+    hash(&digest::SHA256, parts)
+}
+
+fn hash(how: &'static digest::Algorithm, parts: &[&[u8]]) -> Vec<u8> {
+    let mut c = digest::Context::new(how);
+    for p in parts {
+        c.update(p);
+    }
+    c.finish().as_ref().to_vec()
+}
+
+fn xor(a: &[u8], b: &[u8]) -> Vec<u8> {
+    a.iter().zip(b).map(|(a, b)| a ^ b).collect()
+}
+
+/// The answer to `challenge` that proves `password`, for the two methods that
+/// do not send it. An empty password has an empty answer.
+fn prove(plugin: &str, password: &[u8], challenge: &[u8]) -> Option<Vec<u8>> {
+    Some(match plugin {
+        _ if password.is_empty() => Vec::new(),
+        NATIVE => {
+            let once = sha1(&[password]);
+            xor(&once, &sha1(&[challenge, &sha1(&[&once])]))
+        }
+        SHA2 => {
+            let once = sha256(&[password]);
+            xor(&once, &sha256(&[&sha256(&[&once]), challenge]))
+        }
+        _ => return None,
+    })
+}
+
+/// Printable, because some clients treat a challenge as text.
+fn challenge() -> io::Result<Vec<u8>> {
+    use ring::rand::SecureRandom;
+    let mut b = vec![0u8; CHALLENGE];
+    ring::rand::SystemRandom::new()
+        .fill(&mut b)
+        .map_err(|_| io::Error::other("no randomness"))?;
+    for c in &mut b {
+        *c = b'0' + (*c & 63);
+    }
+    Ok(b)
+}
+
+fn switch(plugin: &str, challenge: &[u8]) -> Vec<u8> {
+    [&[0xfe], plugin.as_bytes(), &[0], challenge, &[0]].concat()
+}
+
+/// The two connections of one session, once the agent has shown the stand-in.
+struct Session<'a> {
+    ctx: &'a Ctx,
+    patterns: &'a Patterns,
+    local: &'a Local,
+    key: &'a [u8],
+}
+
+fn session(ctx: &Ctx, patterns: &Patterns, local: &Local, s: TcpStream) -> io::Result<()> {
+    let mut agent = Chan { s, seq: 0 };
+    let dest = &local.bind.dest;
+    let greeted = relay::dial(ctx, dest).and_then(|s| {
+        let mut up = Chan { s, seq: 0 };
+        match up.read() {
+            Ok(b) => Ok((up, b)),
+            Err(e) => Err(format!(
+                "no MySQL greeting from {}:{}: {e}",
+                dest.host, dest.port
+            )),
+        }
+    });
+    let (up, hello) = match greeted {
+        Ok(g) => g,
+        Err(e) => return agent.fail_early(&e),
+    };
+    if hello.first() == Some(&0xff) {
+        // "Too many connections", "Host is blocked".
+        return agent.write(&hello);
+    }
+    let Some(hello) = Greeting::parse(&hello) else {
+        return agent.fail_early(&format!("{} does not speak MySQL", dest.host));
+    };
+
+    let plugin = hello.agent_plugin();
+    let mine = challenge()?;
+    agent.write(&hello.show(&mine, plugin))?;
+    let b = agent.read()?;
+    let Some(mut ask) = Ask::parse(&b) else {
+        return agent.fail(
+            "the client sent a login this cannot read. The way to the gate is loopback without \
+             TLS: turn TLS off in the client",
+        );
+    };
+    // The first bit is no option but says which family the client is of.
+    ask.caps &= hello.offered() | LONG_PASSWORD;
+    ask.mariadb_caps &= hello.mariadb_caps & MARIADB_CARRIED;
+    let Some(proof) = check(&mut agent, local, &ask, Some(&mine), plugin)? else {
+        return Ok(());
+    };
+    let Some(key) = ctx.ring.unlock(dest, local.stand_in.as_bytes()) else {
+        return agent.fail("no password for this server");
+    };
+    let session = Session {
+        ctx,
+        patterns,
+        local,
+        key,
+    };
+    let (mut up, answer) = match session.log_in(up, hello, &ask) {
+        Ok(x) => x,
+        Err(e) => return agent.fail(&e),
+    };
+    if !session.pass_answer(&mut agent, &answer, proof)? {
+        return Ok(());
+    }
+
+    let mut f = Packets {
+        up_left: 0,
+        down_left: 0,
+        last_seq: 0,
+        goes_on: false,
+        change: None,
+        mask: Masker::new(patterns),
+    };
+    let mut first = Vec::new();
+    while let Some(rest) = relay::relay(&agent.s, &mut up.s, &mut f, first)? {
+        first = rest;
+        let Some(b) = f.change.take() else {
+            return Ok(());
+        };
+        agent.seq = 1;
+        if !session.change_user(&mut agent, &mut up, &b, ask.caps)? {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Has the agent proved the stand-in? If so, returns what has to go before the
+/// final OK. If not, it has been told and the connection is over. Without a
+/// `challenge` that it has answered it is sent one.
+fn check(
+    agent: &mut Chan<TcpStream>,
+    local: &Local,
+    ask: &Ask,
+    challenge: Option<&[u8]>,
+    offered: &'static str,
+) -> io::Result<Option<&'static [u8]>> {
+    let pw = local.stand_in.as_bytes();
+    let its = match ask.plugin.as_slice() {
+        b"" if ask.answer.len() == 32 => Some(SHA2),
+        b"" => Some(NATIVE),
+        p => [SHA2, NATIVE].into_iter().find(|m| m.as_bytes() == p),
+    };
+    let plugin = its.unwrap_or(offered);
+    let mut answer = ask.answer.clone();
+    let want = match challenge {
+        // An empty answer by the method offered means: no password.
+        Some(c) if its == Some(offered) || (its.is_some() && !answer.is_empty()) => {
+            prove(plugin, pw, c)
+        }
+        // The client has another method in mind. Ask again, by that one if the
+        // gate can check it.
+        _ => {
+            let fresh = self::challenge()?;
+            agent.write(&switch(plugin, &fresh))?;
+            answer = agent.read()?;
+            prove(plugin, pw, &fresh)
+        }
+    };
+    if want.is_some_and(|w| w == answer) {
+        return Ok(Some(if plugin == SHA2 { &[1, 3] } else { &[] }));
+    }
+    let user: String = String::from_utf8_lossy(&ask.user)
+        .chars()
+        .take(80)
+        .collect();
+    let using = if answer.is_empty() { "NO" } else { "YES" };
+    agent.refuse(
+        1045,
+        "28000",
+        &format!(
+            "Access denied for user '{user}'@'localhost' (using password: {using}). This is the \
+             vaulted-agent gate: the password here is the value of {} in the agent's environment",
+            local.var
+        ),
+    )?;
+    Ok(None)
+}
+
+impl Session<'_> {
+    /// Log in at the server with the key. Gives back the connection and the
+    /// server's final answer, which may be an error.
+    fn log_in(
+        &self,
+        up: Chan<TcpStream>,
+        hello: Greeting,
+        ask: &Ask,
+    ) -> Result<(Chan<Up>, Vec<u8>), String> {
+        let dest = &self.local.bind.dest;
+        let tls = relay::tls_option(&self.local.bind.query);
+        if tls == Some(true) || (tls.is_none() && !relay::is_here(&self.ctx.net, &dest.host)) {
+            return self.over_tls(up, &hello, ask);
+        }
+        let mut up = Chan {
+            s: relay::local(self.ctx, dest, up.s)?,
+            seq: up.seq,
+        };
+        match self.sign_in(&mut up, &hello, ask) {
+            Ok(answer) => return Ok((up, answer)),
+            Err(Stop::Said(e)) => return Err(e),
+            Err(Stop::NeedsTls) => {}
+        }
+        // MySQL 8 wants this the first time an account logs in after a start;
+        // later logins need no second try. The agent was shown the thread of
+        // the first connection, so it cannot cancel a query on this one.
+        relay::dial(self.ctx, dest)
+            .and_then(|s| {
+                let mut up = Chan { s, seq: 0 };
+                let hello = up.read().map_err(|e| e.to_string())?;
+                let hello = Greeting::parse(&hello).ok_or("no greeting")?;
+                self.over_tls(up, &hello, ask)
+            })
+            .map_err(|e| {
+                format!(
+                    "{}:{} asks for the password itself, not for a proof of it, and the gate \
+                     sends that over verified TLS only. Give the server a certificate that names \
+                     the host and put its CA in gate.conf (ca = /path/to/ca.pem), or use an \
+                     account with mysql_native_password. ({e})",
+                    dest.host, dest.port
+                )
+            })
+    }
+
+    fn over_tls(
+        &self,
+        mut up: Chan<TcpStream>,
+        hello: &Greeting,
+        ask: &Ask,
+    ) -> Result<(Chan<Up>, Vec<u8>), String> {
+        let dest = &self.local.bind.dest;
+        if hello.caps & SSL == 0 {
+            return Err(format!(
+                "{}:{} offers no TLS, so it gets no password. Turn TLS on at the server",
+                dest.host, dest.port
+            ));
+        }
+        // The first 32 bytes of a login, without a name: go on in TLS.
+        up.write(&self.login(hello, ask, SSL, &[], "")[..32])
+            .map_err(|e| e.to_string())?;
+        let mut up = Chan {
+            s: relay::verified(self.ctx, dest, up.s)?,
+            seq: up.seq,
+        };
+        match self.sign_in(&mut up, hello, ask) {
+            Ok(answer) => Ok((up, answer)),
+            Err(Stop::Said(e)) => Err(e),
+            Err(Stop::NeedsTls) => Err("the server asks for more than the gate can give".into()),
+        }
+    }
+
+    fn sign_in(&self, up: &mut Chan<Up>, hello: &Greeting, ask: &Ask) -> Result<Vec<u8>, Stop> {
+        let tls = if up.s.is_tls() { SSL } else { 0 };
+        let plugin = hello.agent_plugin();
+        let proof = prove(plugin, self.key, &hello.challenge).unwrap_or_default();
+        up.write(&self.login(hello, ask, tls, &proof, plugin))?;
+        self.finish(up, plugin)
+    }
+
+    fn user<'s>(&'s self, ask: &'s Ask) -> &'s [u8] {
+        match &self.local.bind.user {
+            Some(u) => u.as_bytes(),
+            None => &ask.user,
+        }
+    }
+
+    fn db<'s>(&'s self, ask: &'s Ask) -> &'s [u8] {
+        if ask.db.is_empty() {
+            self.local.bind.path.as_bytes()
+        } else {
+            &ask.db
+        }
+    }
+
+    /// The login packet: the agent's choices, the binding's account.
+    fn login(&self, hello: &Greeting, ask: &Ask, tls: u32, proof: &[u8], plugin: &str) -> Vec<u8> {
+        let db = self.db(ask);
+        let mut caps = ask.caps & !(CONNECT_WITH_DB | LENENC_AUTH | PLUGIN_AUTH);
+        caps |= PROTOCOL_41 | SECURE_CONNECTION | tls | hello.caps & PLUGIN_AUTH;
+        if !db.is_empty() {
+            caps |= CONNECT_WITH_DB;
+        }
+        let mut b = caps.to_le_bytes().to_vec();
+        b.extend_from_slice(&ask.max_packet);
+        b.extend_from_slice(&ask.charset);
+        b.extend_from_slice(&[0; 19]);
+        b.extend_from_slice(&ask.mariadb_caps.to_le_bytes());
+        b.extend_from_slice(self.user(ask));
+        b.push(0);
+        b.push(proof.len() as u8);
+        b.extend_from_slice(proof);
+        if !db.is_empty() {
+            b.extend_from_slice(db);
+            b.push(0);
+        }
+        if caps & PLUGIN_AUTH != 0 {
+            b.extend_from_slice(plugin.as_bytes());
+            b.push(0);
+        }
+        add_attrs(ask, &mut b);
+        b
+    }
+
+    /// Answer what the server asks until it says yes or no.
+    fn finish(&self, up: &mut Chan<Up>, plugin: &str) -> Result<Vec<u8>, Stop> {
+        let tls = up.s.is_tls();
+        let mut plugin = plugin.to_string();
+        // An honest server needs three rounds at most.
+        for _ in 0..8 {
+            let b = up.read()?;
+            match b.as_slice() {
+                [0 | 0xff, ..] => return Ok(b),
+                [0xfe, rest @ ..] if !rest.is_empty() => {
+                    let mut f = Fields(rest);
+                    plugin = String::from_utf8_lossy(f.text()).into_owned();
+                    let challenge = f.0.strip_suffix(&[0]).unwrap_or(f.0);
+                    let answer = match plugin.as_str() {
+                        // The password itself: what the cloud providers use
+                        // for accounts of their own.
+                        "mysql_clear_password" | "sha256_password" if tls => {
+                            [self.key, &[0]].concat()
+                        }
+                        "mysql_clear_password" | "sha256_password" => return Err(Stop::NeedsTls),
+                        p => prove(p, self.key, challenge).ok_or_else(|| {
+                            let p: String = p.chars().take(60).collect();
+                            Stop::Said(format!(
+                                "the server wants this account to log in by '{p}', which the \
+                                 gate does not know. Use caching_sha2_password or \
+                                 mysql_native_password for it"
+                            ))
+                        })?,
+                    };
+                    up.write(&answer)?;
+                }
+                // The proof was right, and the server had the account in memory.
+                [1, 3] if plugin == SHA2 => {}
+                // It had not, and wants the password itself.
+                [1, 4] if plugin == SHA2 && tls => up.write(&[self.key, &[0]].concat())?,
+                [1, 4] if plugin == SHA2 => return Err(Stop::NeedsTls),
+                _ => break,
+            }
+        }
+        Err(Stop::Said(
+            "the server went on in a way the gate does not know".into(),
+        ))
+    }
+
+    /// Hand the server's answer to the agent. Was it a yes?
+    fn pass_answer(
+        &self,
+        agent: &mut Chan<TcpStream>,
+        answer: &[u8],
+        before: &[u8],
+    ) -> io::Result<bool> {
+        let mut b = answer.to_vec();
+        self.patterns.mask_all(&mut b);
+        let yes = b.first() == Some(&0);
+        if yes && !before.is_empty() {
+            agent.write_all(&[before, &b])?;
+        } else {
+            agent.write(&b)?;
+        }
+        Ok(yes)
+    }
+
+    /// `COM_CHANGE_USER`: a second login on the same connection. PHP does this
+    /// each time it takes a persistent connection up again.
+    fn change_user(
+        &self,
+        agent: &mut Chan<TcpStream>,
+        up: &mut Chan<Up>,
+        b: &[u8],
+        caps: u32,
+    ) -> io::Result<bool> {
+        let Some(ask) = Ask::parse_change(b, caps) else {
+            agent.fail("cannot read this change of user")?;
+            return Ok(false);
+        };
+        let Some(before) = check(agent, self.local, &ask, None, NATIVE)? else {
+            return Ok(false);
+        };
+        // Names no method the server knows, so that it sends a new challenge.
+        let mut m = vec![0x11];
+        m.extend_from_slice(self.user(&ask));
+        m.extend_from_slice(&[0, 0]);
+        m.extend_from_slice(self.db(&ask));
+        m.push(0);
+        m.extend_from_slice(&ask.charset);
+        if caps & PLUGIN_AUTH != 0 {
+            m.extend_from_slice(b"none\0");
+            add_attrs(&ask, &mut m);
+        }
+        up.seq = 0;
+        up.write(&m)?;
+        let e = match self.finish(up, "") {
+            Ok(answer) => return self.pass_answer(agent, &answer, before),
+            Err(Stop::Said(e)) => e,
+            Err(Stop::NeedsTls) => {
+                "the server wants the password itself, which goes over verified TLS only".into()
+            }
+        };
+        agent.fail(&e)?;
+        Ok(false)
+    }
+}
+
+fn add_attrs(ask: &Ask, b: &mut Vec<u8>) {
+    if ask.caps & CONNECT_ATTRS != 0 {
+        if ask.attrs.is_empty() {
+            b.push(0);
+        }
+        b.extend_from_slice(&ask.attrs);
+    }
+}
+
+/// Packets once the login is done. They pass as they are, except that keys are
+/// masked in what the server sends. That goes packet by packet: a key across
+/// two packets of one message of 16 MB is missed, but SQL that arranges for that
+/// could as well ask for half of the key at a time.
+struct Packets<'a> {
+    /// Bytes left of the current packet, each way.
+    up_left: usize,
+    down_left: usize,
+    last_seq: u8,
+    /// The agent's last packet had the greatest length there is, so the next
+    /// one goes on with its message.
+    goes_on: bool,
+    /// A `COM_CHANGE_USER` to be answered by [`Session::change_user`].
+    change: Option<Vec<u8>>,
+    mask: Masker<'a>,
+}
+
+fn packet_len(b: &[u8]) -> usize {
+    u32::from_le_bytes([b[0], b[1], b[2], 0]) as usize
+}
+
+impl Filter for Packets<'_> {
+    fn up(&mut self, from: &mut Vec<u8>, to: &mut Vec<u8>) -> io::Result<()> {
+        let mut at = 0;
+        while at < from.len() && self.change.is_none() {
+            let b = &from[at..];
+            if self.up_left > 0 {
+                let n = b.len().min(self.up_left);
+                to.extend_from_slice(&b[..n]);
+                self.up_left -= n;
+                at += n;
+                continue;
+            }
+            if b.len() < 4 || (b.len() == 4 && packet_len(b) > 0) {
+                break;
+            }
+            let (len, seq) = (packet_len(b), b[3]);
+            // Commands are numbered 0, and so is every 256th packet of a file
+            // the agent uploads.
+            let command = seq == 0 && self.last_seq != 255 && !self.goes_on;
+            if command && len > 0 && b[4] == 0x11 {
+                if len > LOGIN_PACKET {
+                    return Err(io::Error::other("too long a change of user"));
+                }
+                if let Some(whole) = b.get(4..4 + len) {
+                    self.change = Some(whole.to_vec());
+                    at += 4 + len;
+                }
+                break;
+            }
+            self.last_seq = seq;
+            self.up_left = len;
+            self.goes_on = len == 0xff_ffff;
+            to.extend_from_slice(&b[..4]);
+            at += 4;
+        }
+        from.drain(..at);
+        Ok(())
+    }
+
+    fn down(&mut self, from: &mut Vec<u8>, to: &mut Vec<u8>) -> io::Result<()> {
+        let mut at = 0;
+        while at < from.len() {
+            if self.down_left > 0 {
+                let n = (from.len() - at).min(self.down_left);
+                self.down_left -= n;
+                self.mask
+                    .unit(&mut from[at..at + n], self.down_left == 0, to);
+                at += n;
+                continue;
+            }
+            let b = &from[at..];
+            if b.len() < 4 {
+                break;
+            }
+            self.down_left = packet_len(b);
+            to.extend_from_slice(&b[..4]);
+            at += 4;
+        }
+        from.drain(..at);
+        Ok(())
+    }
+
+    fn paused(&self) -> bool {
+        self.change.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "linux")]
+    use super::super::relay::tests::KEY;
+    use super::super::relay::tests::{me, session as gate_session, STAND_IN};
+    use super::*;
+
+    const SERVER: &[u8] = b"8.0.1-test";
+    const THEIRS: &[u8; CHALLENGE] = b"abcdefgh01234567ABCD";
+
+    fn greeting(caps: u32) -> Vec<u8> {
+        let g = Greeting {
+            version: SERVER.into(),
+            thread: [7, 0, 0, 0],
+            challenge: Vec::new(),
+            caps,
+            mariadb_caps: 0,
+            charset: 45,
+            status: [2, 0],
+            plugin: SHA2.into(),
+        };
+        let mut b = g.show(THEIRS, SHA2);
+        // `show` leaves out what the gate cannot carry; a server has it.
+        let at = 1 + SERVER.len() + 1 + 4 + 8 + 1;
+        b[at..at + 2].copy_from_slice(&caps.to_le_bytes()[..2]);
+        b[at + 5..at + 7].copy_from_slice(&caps.to_le_bytes()[2..]);
+        b
+    }
+
+    fn login(password: &str, plugin: &str, challenge: &[u8]) -> Vec<u8> {
+        let caps = PROTOCOL_41 | SECURE_CONNECTION | PLUGIN_AUTH;
+        let proof = prove(plugin, password.as_bytes(), challenge).unwrap();
+        let mut b = caps.to_le_bytes().to_vec();
+        b.extend_from_slice(&[0, 0, 0, 1, 45]);
+        b.extend_from_slice(&[0; 23]);
+        b.extend_from_slice(b"me\0");
+        b.push(proof.len() as u8);
+        b.extend_from_slice(&proof);
+        b.extend_from_slice(plugin.as_bytes());
+        b.push(0);
+        b
+    }
+
+    fn agent_at(gate: std::net::SocketAddr) -> Chan<TcpStream> {
+        Chan {
+            s: TcpStream::connect(gate).unwrap(),
+            seq: 0,
+        }
+    }
+
+    /// A gate in front of a server that greets with `caps` and then hands its
+    /// connection to `server`.
+    fn start<T: Send + 'static>(
+        url: &str,
+        caps: u32,
+        server: impl FnOnce(Chan<TcpStream>) -> T + Send + 'static,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<T>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let fake = std::thread::spawn(move || {
+            let mut c = Chan {
+                s: l.accept().unwrap().0,
+                seq: 0,
+            };
+            c.write(&greeting(caps)).unwrap();
+            server(c)
+        });
+        let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = gate.local_addr().unwrap();
+        let (ctx, local) = gate_session(&url.replace("PORT", &port.to_string()), me() + 1);
+        std::thread::spawn(move || serve(ctx, gate, local));
+        (at, fake)
+    }
+
+    /// All the bytes a server gets until the gate hangs up.
+    fn everything(mut c: Chan<TcpStream>) -> Vec<u8> {
+        let mut b = Vec::new();
+        let _ = c.s.read_to_end(&mut b);
+        b
+    }
+
+    #[test]
+    fn the_agent_is_offered_only_what_the_gate_can_carry() {
+        let all = greeting(u32::MAX);
+        let g = Greeting::parse(&all).unwrap();
+        assert_eq!((g.challenge.as_slice(), g.caps), (&THEIRS[..], u32::MAX));
+        let shown = Greeting::parse(&g.show(&[b'x'; CHALLENGE], SHA2)).unwrap();
+        for bit in [5, 11, 26, 28, 29] {
+            assert_eq!(shown.caps & 1 << bit, 0, "bit {bit}");
+        }
+        assert_ne!(shown.caps & 1 << 24, 0);
+        assert_eq!(shown.challenge, [b'x'; CHALLENGE]);
+        assert_eq!((shown.thread, shown.version), (g.thread, g.version));
+    }
+
+    #[test]
+    fn no_stand_in_no_login() {
+        for plugin in [NATIVE, SHA2] {
+            let url = "mysql://app@127.0.0.1:PORT/shop";
+            let (gate, server) = start(url, CARRIED, everything);
+            let mut c = agent_at(gate);
+            let g = Greeting::parse(&c.read().unwrap()).unwrap();
+            assert_ne!(g.challenge, THEIRS);
+            c.write(&login("wrong", plugin, &g.challenge)).unwrap();
+            let e = String::from_utf8_lossy(&c.read().unwrap()).into_owned();
+            assert!(e.contains("Access denied for user 'me'") && e.contains("DB"));
+            assert_eq!(server.join().unwrap(), b"");
+        }
+    }
+
+    #[test]
+    fn a_server_elsewhere_without_tls_gets_nothing() {
+        let url = "mysql://app@127.0.0.1:PORT/shop?ssl-mode=REQUIRED";
+        let (gate, server) = start(url, CARRIED, everything);
+        let mut c = agent_at(gate);
+        let g = Greeting::parse(&c.read().unwrap()).unwrap();
+        c.write(&login(STAND_IN, SHA2, &g.challenge)).unwrap();
+        let e = String::from_utf8_lossy(&c.read().unwrap()).into_owned();
+        assert!(e.contains("offers no TLS"), "{e}");
+        assert_eq!(server.join().unwrap(), b"");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")] // elsewhere the owner of the server is unknown
+    fn the_key_logs_in_and_does_not_come_back() {
+        let url = "mysql://app@127.0.0.1:PORT/shop";
+        let (gate, server) = start(url, CARRIED, |mut c| {
+            let ask = Ask::parse(&c.read().unwrap()).unwrap();
+            assert_eq!(
+                (ask.user.as_slice(), ask.db.as_slice()),
+                (&b"app"[..], &b"shop"[..])
+            );
+            assert_eq!(Some(ask.answer), prove(SHA2, KEY.as_bytes(), THEIRS));
+            // This account uses the other method.
+            c.write(&switch(NATIVE, &[b'n'; CHALLENGE])).unwrap();
+            let answer = c.read().unwrap();
+            assert_eq!(
+                Some(answer),
+                prove(NATIVE, KEY.as_bytes(), &[b'n'; CHALLENGE])
+            );
+            c.write(&[0, 0, 0, 2, 0, 0, 0]).unwrap();
+            let query = c.read().unwrap();
+            c.write(KEY.as_bytes()).unwrap();
+            // A second login, as PHP does.
+            assert_eq!(&c.read().unwrap()[..5], b"\x11app\0");
+            c.write(&switch(SHA2, &[b's'; CHALLENGE])).unwrap();
+            let answer = c.read().unwrap();
+            assert_eq!(
+                Some(answer),
+                prove(SHA2, KEY.as_bytes(), &[b's'; CHALLENGE])
+            );
+            c.write_all(&[&[1, 3], &[0, 0, 0, 2, 0, 0, 0]]).unwrap();
+            query
+        });
+        let mut c = agent_at(gate);
+        let g = Greeting::parse(&c.read().unwrap()).unwrap();
+        assert_eq!(g.thread, [7, 0, 0, 0]);
+        c.write(&login(STAND_IN, SHA2, &g.challenge)).unwrap();
+        assert_eq!(c.read().unwrap(), [1, 3]);
+        assert_eq!(c.read().unwrap()[0], 0);
+        assert_eq!(c.seq, 4);
+
+        c.seq = 0;
+        c.write(b"\x03select 1").unwrap();
+        assert_eq!(c.read().unwrap(), vec![b'*'; KEY.len()]);
+
+        c.seq = 0;
+        c.write(b"\x11me\0\0\0\x2d\0mysql_native_password\0")
+            .unwrap();
+        let b = c.read().unwrap();
+        assert_eq!(b[0], 0xfe);
+        let fresh = &b[1 + NATIVE.len() + 1..][..CHALLENGE];
+        c.write(&prove(NATIVE, STAND_IN.as_bytes(), fresh).unwrap())
+            .unwrap();
+        assert_eq!(c.read().unwrap()[0], 0);
+        assert_eq!(c.seq, 4);
+        assert_eq!(server.join().unwrap(), b"\x03select 1");
+    }
+
+    /// As a server checks it: from the double hash, never seeing the password.
+    #[test]
+    fn a_proof_is_right_for_the_password_alone() {
+        let stored = sha1(&[&sha1(&[b"pw"])]);
+        let p = prove(NATIVE, b"pw", THEIRS).unwrap();
+        assert_eq!(sha1(&[&xor(&p, &sha1(&[THEIRS, &stored]))]), stored);
+        let stored = sha256(&[&sha256(&[b"pw"])]);
+        let p = prove(SHA2, b"pw", THEIRS).unwrap();
+        assert_eq!(sha256(&[&xor(&p, &sha256(&[&stored, THEIRS]))]), stored);
+        assert_eq!(prove("client_ed25519", b"pw", THEIRS), None);
+    }
+
+    #[test]
+    fn broken_packets_are_refused_without_a_panic() {
+        let whole = login(STAND_IN, NATIVE, THEIRS);
+        for n in 0..whole.len() {
+            let _ = Ask::parse(&whole[..n]);
+            let _ = Ask::parse_change(&whole[..n], u32::MAX);
+        }
+        let whole = greeting(CARRIED);
+        for n in 0..whole.len() {
+            let _ = Greeting::parse(&whole[..n]);
+        }
+    }
+}

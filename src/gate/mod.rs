@@ -11,6 +11,7 @@
 //! - `conf`, `known`: where keys belong (`gate.conf`, and well-known names).
 //! - `net`: the gate's own outgoing connections, always verified.
 //! - `http`, `aws`, `postgres`, `mysql`, `redis`, `ssh`: one per protocol.
+//! - `relay`: what the MySQL and Redis listeners share.
 //! - `plan`: secrets in, keyring and child environment out.
 //! - `serve`: the process under the gate account.
 //! - `client`: the launcher's side of the conversation.
@@ -30,6 +31,7 @@ mod postgres;
 #[rustfmt::skip] // its proof is in comments that rustfmt would move
 mod proved;
 mod redis;
+mod relay;
 mod scrub;
 pub mod serve;
 pub mod setup;

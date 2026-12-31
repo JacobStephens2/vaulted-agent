@@ -152,6 +152,76 @@ fn via_proxy(proxy: &str, host: &str, port: u16) -> io::Result<TcpStream> {
     Ok(s)
 }
 
+/// The account that owns the other end of a connection within this machine, or
+/// `None` if that cannot be told (always so on macOS, where one ordinary
+/// account may not look at another's sockets).
+#[cfg(target_os = "linux")]
+pub fn peer_uid(s: &TcpStream) -> Option<u32> {
+    use std::net::SocketAddr;
+    let plain = |a: SocketAddr| (a.ip().to_canonical(), a.port());
+    let (here, there) = (plain(s.local_addr().ok()?), plain(s.peer_addr().ok()?));
+    if !there.0.is_loopback() {
+        return None;
+    }
+    // Listeners come before connections in these files. So one that was closed
+    // before we looked had already accepted us, and the connection has an owner.
+    let (mut listener, mut exact, mut waiting) = (None, false, false);
+    // There can be thousands of rows, and this runs for every connection.
+    let port = format!(":{:04X} ", there.1);
+    for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        for row in text.lines().filter(|r| r.contains(&port)) {
+            let w: Vec<&str> = row.split_whitespace().collect();
+            let (Some(local), Some(remote)) = (
+                w.get(1).and_then(|a| proc_addr(a)),
+                w.get(2).and_then(|a| proc_addr(a)),
+            ) else {
+                continue;
+            };
+            let (Some(state), Some(uid), Some(inode)) = (w.get(3), w.get(7), w.get(9)) else {
+                continue;
+            };
+            let uid = uid.parse().ok();
+            // In whatever state: one that is half closed can still read.
+            if local == there && remote == here {
+                if *inode != "0" {
+                    return uid;
+                }
+                // Not accepted yet: the listener's owner is the one who will.
+                waiting = true;
+            } else if *state == "0A" && local.1 == there.1 {
+                if local.0 == there.0 {
+                    (listener, exact) = (uid, true);
+                } else if local.0.is_unspecified() && !exact {
+                    listener = uid;
+                }
+            }
+        }
+    }
+    listener.filter(|_| waiting)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn peer_uid(_: &TcpStream) -> Option<u32> {
+    None
+}
+
+/// `0100007F:1F90`: address in 32-bit words of this machine's byte order.
+#[cfg(target_os = "linux")]
+fn proc_addr(s: &str) -> Option<(std::net::IpAddr, u16)> {
+    let (ip, port) = s.split_once(':')?;
+    let mut b = Vec::new();
+    for w in ip.as_bytes().chunks(8) {
+        let w = std::str::from_utf8(w).ok()?;
+        b.extend(u32::from_str_radix(w, 16).ok()?.to_ne_bytes());
+    }
+    let ip: std::net::IpAddr = match <[u8; 4]>::try_from(b.as_slice()) {
+        Ok(v4) => v4.into(),
+        Err(_) => <[u8; 16]>::try_from(b.as_slice()).ok()?.into(),
+    };
+    Some((ip.to_canonical(), u16::from_str_radix(port, 16).ok()?))
+}
+
 pub fn to_pem(der: &[u8]) -> String {
     let b = super::scrub::b64(der);
     let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
@@ -161,4 +231,30 @@ pub fn to_pem(der: &[u8]) -> String {
     }
     out.push_str("-----END CERTIFICATE-----\n");
     out
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn the_owner_of_the_other_end() {
+        // SAFETY: no arguments, cannot fail.
+        let me = unsafe { libc::geteuid() };
+        for at in ["127.0.0.1:0", "0.0.0.0:0", "[::]:0"] {
+            let Ok(l) = TcpListener::bind(at) else {
+                continue; // no IPv6 here
+            };
+            let port = l.local_addr().unwrap().port();
+            let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            assert_eq!(peer_uid(&s), Some(me), "{at}, waiting");
+            let (other, _) = l.accept().unwrap();
+            drop(l);
+            other.shutdown(std::net::Shutdown::Write).unwrap();
+            assert_eq!(peer_uid(&s), Some(me), "{at}, accepted, half closed");
+            drop(other);
+            assert_eq!(peer_uid(&s), None, "{at}, gone");
+        }
+    }
 }
