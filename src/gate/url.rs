@@ -25,12 +25,24 @@ pub struct Safe {
     pub text: String,
     /// Empty if nothing in it looked like a secret.
     pub found: Vec<Found>,
+    /// What was left in beside it: short words and numbers, which could be
+    /// weak secrets. Without those that are usual in such an address.
+    pub left: Vec<String>,
+}
+
+impl Safe {
+    /// Where the secrets in it belong, as `gate.conf` writes it.
+    pub fn host(&self) -> Option<String> {
+        let d = self.found.first()?.dests.first()?;
+        Some(super::http::authority(d))
+    }
 }
 
 /// Take the secrets out of `value`. `None` if it is not an address this can
 /// take apart; then all of it has to count as the secret. `new` makes a
-/// stand-in for the key it is given.
-pub fn hide(value: &str, new: &mut dyn FnMut(&str) -> String) -> Option<Safe> {
+/// stand-in for the key it is given. `marked` are places that hold a secret
+/// whatever it looks like.
+pub fn hide(value: &str, marked: &[Slot], new: &mut dyn FnMut(&str) -> String) -> Option<Safe> {
     let (scheme, rest) = value.split_once("://")?;
     let https = scheme.eq_ignore_ascii_case("https");
     if !https && !scheme.eq_ignore_ascii_case("http") {
@@ -60,7 +72,11 @@ pub fn hide(value: &str, new: &mut dyn FnMut(&str) -> String) -> Option<Safe> {
     let mut safe = Safe {
         text: format!("{scheme}://"),
         found: Vec::new(),
+        left: Vec::new(),
     };
+    let mut usual = USUAL_AT
+        .iter()
+        .any(|h| to.host == *h || h.starts_with('.') && to.host.ends_with(h));
     let segments: Vec<&str> = path.unwrap_or_default().split('/').collect();
 
     if let Some(login) = login {
@@ -72,6 +88,7 @@ pub fn hide(value: &str, new: &mut dyn FnMut(&str) -> String) -> Option<Safe> {
         // A Sentry DSN ends in the number of a project, and the programs send
         // its "user" in these places.
         if segments.last().is_some_and(|s| is_number(s)) {
+            usual = true;
             slots.push(Slot::Header("x-sentry-auth".into()));
             slots.push(Slot::Query("sentry_key".into()));
         }
@@ -103,10 +120,18 @@ pub fn hide(value: &str, new: &mut dyn FnMut(&str) -> String) -> Option<Safe> {
         safe.text += "/";
         let secret = |i: &usize| {
             let s = segments[*i];
+            let before = format!("/{}", segments[..*i].join("/"));
+            let is_here = |m: &Slot| matches!(m, Slot::Path(p) if p.trim_end_matches('/') == before.trim_end_matches('/'));
+            if !s.is_empty() && marked.iter().any(is_here) {
+                return true;
+            }
             let named = *i > 0 && is_secret_name(segments[*i - 1]) && s.len() >= 4;
             named || !unpercent(s).is_ok_and(|s| is_plain(&s))
         };
         let all: Vec<usize> = (0..segments.len()).filter(secret).collect();
+        let odd = |i: &usize| !all.contains(i) && !is_usual(segments[*i]);
+        let odd = (0..segments.len()).filter(odd);
+        safe.left.extend(odd.map(|i| segments[i].to_string()));
         if let (Some(&first), Some(&last)) = (all.first(), all.last()) {
             // The parts before it are the workspace and the app; programs that
             // read the address want to see them.
@@ -160,9 +185,13 @@ pub fn hide(value: &str, new: &mut dyn FnMut(&str) -> String) -> Option<Safe> {
             if v.is_empty() {
                 return None;
             }
-            let named = is_secret_name(&name) && key.len() >= 4;
+            let named = is_secret_name(&name) && key.len() >= 4
+                || marked.contains(&Slot::Query(name.clone()));
             if !named && key.split('/').all(is_plain) {
                 parts.push(kv.to_string());
+                if !name.contains("version") {
+                    safe.left.push(kv.to_string());
+                }
                 continue;
             }
             let stand_in = new(&key);
@@ -180,7 +209,29 @@ pub fn hide(value: &str, new: &mut dyn FnMut(&str) -> String) -> Option<Safe> {
     if !https && !safe.found.is_empty() {
         return None; // No secret goes out unencrypted.
     }
+    if usual || safe.found.is_empty() {
+        safe.left.clear();
+    }
     Some(safe)
+}
+
+/// Services whose addresses are known: what is left in them is no secret.
+const USUAL_AT: &[&str] = &[
+    "hooks.slack.com",
+    "discord.com",
+    "discordapp.com",
+    ".discord.com",
+    ".webhook.office.com",
+    ".logic.azure.com",
+    "maker.ifttt.com",
+];
+
+/// Is this what paths are made of everywhere?
+fn is_usual(s: &str) -> bool {
+    let words = [
+        "", "api", "rest", "services", "in", "hook", "hooks", "webhook", "webhooks",
+    ];
+    words.contains(&s) || s.strip_prefix('v').is_some_and(is_number)
 }
 
 /// Discord's libraries read the ID and the token out of the address, and put
@@ -249,7 +300,7 @@ mod tests {
 
     fn run(url: &str) -> Option<Safe> {
         let mut n = 0;
-        hide(url, &mut |_| {
+        hide(url, &[], &mut |_| {
             n += 1;
             format!("STANDIN{n}")
         })
@@ -338,6 +389,23 @@ mod tests {
             "https://hooks.example.com/a?token=%zz",
         ] {
             assert!(run(url).is_none(), "{url}");
+        }
+    }
+
+    #[test]
+    fn it_says_which_words_stayed_and_hides_those_that_are_marked() {
+        let url = "https://app:x7Gk2pQ9@h.example.com/api/v2/hook/letmein?room=7&api-version=3";
+        assert_eq!(run(url).unwrap().left, ["letmein", "room=7"]);
+        let plain = run("https://h.example.com/hook/letmein").unwrap();
+        assert!(plain.left.is_empty());
+        let slack = concat!("https://hooks.slack", ".com/services/T0/B0/x7Gk2pQ9");
+        assert!(run(slack).unwrap().left.is_empty());
+        for mark in ["/api/v2/hook", "/api/v2/hook/"] {
+            let marks = [Slot::Path(mark.into()), Slot::Query("room".into())];
+            let s = hide(url, &marks, &mut |_| "S".into()).unwrap();
+            let want = "https://app:S@h.example.com/api/v2/hook/S?room=S&api-version=3";
+            assert_eq!(s.text, want);
+            assert!(s.left.is_empty());
         }
     }
 

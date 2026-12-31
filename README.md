@@ -969,15 +969,29 @@ bind = CHAT_TOKEN = https://api.chat.example path:/bot
 open = AWS_REGION
 ```
 
-A key goes into the usual login headers. `header:NAME`, `query:NAME` and
-`path:/TEXT` after the address name another place: a header, a parameter, or the
-path right after that text.
+A key goes into the usual login headers. Words after the address name another
+place, and there may be several:
+
+| After the address | The key goes |
+|---|---|
+| `header:NAME` | into that header |
+| `query:NAME` | into that parameter: `?NAME=KEY` |
+| `path:/TEXT` | into the path, right after exactly `/TEXT` and up to the next `/`. With `path:/bot`, `/botKEY/send` works; for `/hook/KEY` write `path:/hook/` |
 
 A web address with a secret inside needs no line either: a Slack, Discord or
 Teams webhook, a Sentry DSN, `https://user:password@host/?token=...`. The agent
 gets the same address with stand-ins in the secret parts. Short words, numbers
-and version names in it count as not secret. An address with nothing else in it
-is given to the agent as it is, and the launch says so.
+and version names in it count as not secret, and the launch names those that stay
+readable beside a hidden part. If one is a secret after all
+(`https://app:PASSWORD@host/hook/letmein`), name the text before it:
+
+```ini
+bind = HOOK_URL = https://host path:/hook/
+```
+
+The same line without `path:` says that you have looked. An address with
+nothing secret-looking in it is given to the agent as it is, and the launch says
+so.
 
 `va doctor` lists each variable and where its key may go, Harness by Harness:
 the answer to "what can this agent reach?". For Manifests your account cannot
