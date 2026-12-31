@@ -587,6 +587,17 @@ mod tests {
             }
             assert_eq!(pair("127.0.0.1", "far.example"), own);
         }
+        // The gate connects by TCP only. A socket named in an option changes nothing,
+        // and one in place of the host is no binding.
+        let socket = "mysql://rpt:iloveyou@localhost/y?socket=/run/mysqld/mysqld.sock";
+        assert_eq!(who(["mysql://admin@127.0.0.1", socket]), both);
+        for url in [
+            "mysql://rpt:iloveyou@/y?socket=/run/mysqld/mysqld.sock",
+            "postgres://rpt:iloveyou@/y?host=/run/postgresql",
+            "postgres://rpt:iloveyou@%2Frun%2Fpostgresql/y",
+        ] {
+            assert!(split_url(url).is_err(), "{url}");
+        }
         let mixed = ["mysql://a@h:7", "postgres://b:iloveyou@h:7"];
         assert_eq!(who(mixed), own);
         // An IAM login has no password of its own that could be short.
