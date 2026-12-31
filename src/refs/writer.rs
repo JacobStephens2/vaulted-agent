@@ -8,8 +8,8 @@ use std::path::Path;
 
 use super::{MappingWrite, RefsFile, RefsSnapshot, EXCLUDE_KEYWORD};
 use crate::bitwarden::{
-    key_to_var, name_line, recorded_uuid, reference_of, split_glued_bitwarden_line, BwListing,
-    BwRef, BwSecret,
+    key_fits_name_form, key_to_var, mapping_line, recorded_uuid, reference_of,
+    split_glued_bitwarden_line, BwListing, BwRef, BwSecret,
 };
 use crate::error::Result;
 use crate::onepassword::OpRef;
@@ -68,20 +68,17 @@ impl Mapping {
     /// A Bitwarden secret's mapping, carrying its source recording (ADR-0004).
     pub fn bitwarden(secret: &BwSecret) -> Mapping {
         let (id, key) = (secret.id.as_str(), secret.key.as_str());
-        let shaped = !key.is_empty()
-            && key
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-'));
-        let (var, line) = if shaped {
-            // The recording is what makes a later rename reportable rather than
-            // a dangling ref plus an unrelated-looking new line (ADR-0004). The
-            // UUID-form fallback below already carries the identity in the value.
-            let var = key_to_var(key);
-            let line = name_line(&var, key, id);
-            (var, line)
+        // The recording on a `name:` line is what makes a later rename
+        // reportable rather than a dangling ref plus an unrelated-looking new
+        // line (ADR-0004). A key outside the `name:` shape has no variable to
+        // derive either, so it is mapped as `SECRET` in the UUID form, which
+        // already carries the identity in the value.
+        let var = if key_fits_name_form(key) {
+            key_to_var(key)
         } else {
-            ("SECRET".to_string(), format!("SECRET={id}"))
+            "SECRET".to_string()
         };
+        let line = mapping_line(&var, key, id);
         Mapping {
             var,
             line,

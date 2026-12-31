@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::bitwarden::{name_line, recorded_uuid, reference_of, BwListing, BwSecret, Lookup};
+use crate::bitwarden::{mapping_line, recorded_uuid, reference_of, BwListing, BwSecret, Lookup};
 use crate::error::{Error, Result};
 use crate::file_replace::{self, Perms};
 use crate::manifest_entry::{self, Entry, Kind, Span};
@@ -153,10 +153,15 @@ impl ScannedRef {
     /// and with any harness `alias =` reading it; the vault-side key is only
     /// how the secret is addressed. Rewriting the VAR would break the consumer
     /// silently, which is the failure ADR-0004 set out to remove.
+    ///
+    /// The new key is addressed the way the generate path would address it:
+    /// in `name:` form when it fits that shape, and in the UUID form when it
+    /// does not, so a key refresh did not choose cannot write a malformed
+    /// reference or a further mapping into the file.
     pub fn repaired_line(&self) -> Option<String> {
         let key = self.renamed_to.as_deref()?;
         let uuid = recorded_uuid(&self.reference)?;
-        Some(name_line(&self.var, key, uuid))
+        Some(mapping_line(&self.var, key, uuid))
     }
 }
 
@@ -1179,6 +1184,53 @@ mod tests {
             scan[0].repaired_line().unwrap(),
             format!("ASSEMBLY_API_KEY=name:ASSEMBLY_AI_API_KEY # uuid:{u}")
         );
+    }
+
+    #[test]
+    fn a_rename_to_a_key_outside_the_name_shape_repairs_to_the_uuid_form() {
+        let u = "00000000-0000-0000-0000-000000000001";
+        // The generate path writes only keys in the `name:` shape and falls
+        // back to the UUID form otherwise (`Mapping::bitwarden`). Repair must
+        // do the same: a key like these written verbatim after `name:` would
+        // be malformed at best and, with a newline, would write a second
+        // mapping into the file.
+        for key in [
+            "has spaces",
+            "a=b",
+            "x\nINJECTED=name:OTHER",
+            "x\rINJECTED=name:OTHER",
+            "key # uuid:00000000-0000-0000-0000-000000000099",
+            "",
+        ] {
+            let secrets = BwListing::new(vec![BwSecret::new(u, key, "tools")]);
+            let text = format!("ASSEMBLY_API_KEY=name:ASSEMBLY_API_KEY # uuid:{u}\n");
+            let scan = scan_bitwarden_refs(&text, &secrets);
+            assert_eq!(scan[0].fate, RefFate::Renamed, "key {key:?}");
+            assert_eq!(
+                scan[0].repaired_line().unwrap(),
+                format!("ASSEMBLY_API_KEY={u}"),
+                "key {key:?} must fall back to the UUID form, keeping the VAR"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rename_to_a_punctuated_key_inside_the_name_shape_stays_in_name_form() {
+        let u = "00000000-0000-0000-0000-000000000001";
+        // The shape the generate path accepts is not the variable-name shape:
+        // `.`, `/` and `-` keys are written in `name:` form there, so repair
+        // keeps them too.
+        for key in ["openai-api-key", "a/b", "openai.api.key", "A_KEY-1.2"] {
+            let secrets = BwListing::new(vec![BwSecret::new(u, key, "tools")]);
+            let text = format!("ASSEMBLY_API_KEY=name:ASSEMBLY_API_KEY # uuid:{u}\n");
+            let scan = scan_bitwarden_refs(&text, &secrets);
+            assert_eq!(scan[0].fate, RefFate::Renamed, "key {key:?}");
+            assert_eq!(
+                scan[0].repaired_line().unwrap(),
+                format!("ASSEMBLY_API_KEY=name:{key} # uuid:{u}"),
+                "key {key:?}"
+            );
+        }
     }
 
     #[test]
