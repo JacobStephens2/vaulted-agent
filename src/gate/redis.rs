@@ -17,8 +17,11 @@
 //!   is masked on that connection.
 //! - Scripts could turn a reply around before it is masked, but Redis refuses
 //!   `CONFIG` and `ACL` in scripts.
+//! - A Redis before version 6 does not know `HELLO` and repeats its arguments.
+//!   They are cut off.
 //! - `REPLICAOF` and its relatives make the server send `masterauth` to an
-//!   address of the caller's choice. Refused, though in cluster mode a script
+//!   address of the caller's choice (`FAILOVER` alone too: to a replica, which
+//!   anyone can claim to be). Refused, though in cluster mode a script
 //!   can still call `CLUSTER`: give an agent an account without `@admin` there.
 //! - `ACL SETUSER` and `CONFIG SET requirepass` make a new password the agent
 //!   would know. Refused, as making keys is everywhere in the gate.
@@ -31,7 +34,7 @@ use std::sync::Arc;
 
 use super::plan::Local;
 use super::relay::{self, Filter, Link, Masker};
-use super::scrub::Patterns;
+use super::scrub::{self, Patterns};
 use super::{Ctx, Shared};
 
 /// Most a command may take up that the gate has to read whole, and anything
@@ -208,6 +211,12 @@ const LOOKED_AT: &[&[u8]] = &[
     b"PSYNC",
 ];
 
+/// Does Redis take `name` for one of them?
+fn is_looked_at(name: &[u8]) -> bool {
+    let name = name.split(|&c| c == 0).next().unwrap_or_default();
+    LOOKED_AT.iter().any(|c| c.eq_ignore_ascii_case(name))
+}
+
 /// Settings whose value `CONFIG GET` shows and nobody should see.
 const SECRET_SETTINGS: &[&[u8]] = &[
     b"requirepass",
@@ -258,6 +267,15 @@ impl Resp<'_> {
             args.get(i)
                 .is_some_and(|a| a.eq_ignore_ascii_case(s.as_bytes()))
         };
+        // Redis compares names as C does, up to a zero byte: to it, `GET\0x` can
+        // be `GET`.
+        let login = matches!(name(&args).as_slice(), b"AUTH" | b"HELLO");
+        let names = if login { 1 } else { args.len() };
+        if args.first().is_some_and(|a| is_looked_at(a))
+            && args.iter().take(names).any(|a| a.contains(&0))
+        {
+            return vec![b"A zero byte here is refused by the vaulted-agent gate".to_vec()];
+        }
         let refused = match name(&args).as_slice() {
             b"AUTH" | b"HELLO" => {
                 self.sign_in(&mut args);
@@ -273,10 +291,15 @@ impl Resp<'_> {
                     .then_some("CONFIG SET requirepass")
             }
             b"REPLICAOF" | b"SLAVEOF" => (!(is(1, "NO") && is(2, "ONE"))).then_some("REPLICAOF"),
-            b"FAILOVER" => (1..args.len())
-                .any(|i| is(i, "TO"))
-                .then_some("FAILOVER TO"),
+            b"FAILOVER" => (!is(1, "ABORT")).then_some("FAILOVER"),
             b"CLUSTER" => is(1, "MEET").then_some("CLUSTER MEET"),
+            b"SYNC" | b"PSYNC" if self.by_place() => {
+                return vec![
+                    b"Replication is refused by the vaulted-agent gate: with a password of \
+                      fewer than 16 characters, or after CONFIG GET"
+                        .to_vec(),
+                ];
+            }
             b"SYNC" | b"PSYNC" => {
                 self.raw_next = true;
                 None
@@ -295,6 +318,12 @@ impl Resp<'_> {
             .into_bytes()],
             _ => args,
         }
+    }
+
+    /// Is something hidden by where it stands in a reply? Then every reply has
+    /// to be read as what it is, not as [`Reply::Raw`].
+    fn by_place(&self) -> bool {
+        self.settings || scrub::secret_part(self.key).len() < scrub::BYTES
     }
 
     fn sign_in(&self, args: &mut Vec<Vec<u8>>) {
@@ -324,7 +353,13 @@ impl Resp<'_> {
             // Text.
             b'+' | b'-' => {
                 to.push(b[0]);
-                self.mask.unit(&mut b[1..end], true, to);
+                let mut text = &mut b[1..end];
+                if text.starts_with(b"ERR unknown command") {
+                    let args = b", with args beginning with";
+                    let n = text.windows(args.len()).position(|w| w == args);
+                    text = &mut text[..n.unwrap_or(end - 1)];
+                }
+                self.mask.unit(text, true, to);
                 to.extend_from_slice(b"\r\n");
             }
             // A length, and a string (or a piece of one) after it.
@@ -415,6 +450,12 @@ impl Filter for Resp<'_> {
         let mut at = 0;
         while at < from.len() {
             match self.reply {
+                // An answer of more than a megabyte in one line gets here, and
+                // so does CONFIG GET after PSYNC.
+                Reply::Raw if self.by_place() => {
+                    let text = "a reply the gate cannot read, on a connection where it must";
+                    return Err(io::Error::other(text));
+                }
                 Reply::Raw => {
                     self.mask.unit(&mut from[at..], false, to);
                     at = from.len();
@@ -541,13 +582,12 @@ fn peek(b: &[u8]) -> Result<Peek, &'static str> {
         return Ok(Peek::Wait);
     };
     let start = header + line;
-    if LOOKED_AT.iter().any(|c| c.len() as u64 == n) {
-        let Some(got) = b.get(start..start + n as usize) else {
-            return Ok(Peek::Wait);
-        };
-        if LOOKED_AT.iter().any(|c| c.eq_ignore_ascii_case(got)) {
-            return Ok(Peek::Whole);
-        }
+    // Ten bytes: the longest of the names, and a zero byte that ends it for Redis.
+    let Some(got) = b.get(start..start + n.min(10) as usize) else {
+        return Ok(Peek::Wait);
+    };
+    if is_looked_at(got) {
+        return Ok(Peek::Whole);
     }
     Ok(Peek::Pass { header, args })
 }
@@ -759,9 +799,19 @@ mod tests {
             &["HELLO", "3", "SETNAME", STAND_IN],
             &["CONFIG", "GET", "requirepass"],
             &["REPLICAOF", "NO", "ONE"],
+            &["FAILOVER", "ABORT"],
+            &["SET", "k", "a\0b"],
         ] {
             assert_eq!(up(url, &cmd(other)), cmd(other));
         }
+    }
+
+    #[test]
+    fn a_zero_byte_in_a_value_is_no_name() {
+        assert_eq!(
+            up("redis://127.0.0.1", b"SET k \"a\\x00b\"\r\n"),
+            cmd(&["SET", "k", "a\0b"])
+        );
     }
 
     #[test]
@@ -791,6 +841,14 @@ mod tests {
             &["ACL", "SETUSER", "me", "on"],
             &["CONFIG", "SET", "maxmemory", "0", "RequirePass", "x"],
             &["FAILOVER", "TO", "h", "1"],
+            &["FAILOVER"],
+            &["FAILOVER", "TIMEOUT", "9"],
+            // To Redis, a name ends at a zero byte.
+            &["replicaof\0x", "h", "1"],
+            &["ACL", "SETUSER\0", "me", "on"],
+            &["CONFIG", "SET", "requirepass\0", "x"],
+            &["CONFIG", "GET\0", "requirepass"],
+            &["AUTH\0", STAND_IN],
             &["CLUSTER", "MEET", "h", "1"],
         ] {
             let got = up("redis://127.0.0.1", &cmd(c));
@@ -869,6 +927,49 @@ mod tests {
             });
             assert_eq!(String::from_utf8(to).unwrap(), want, "pieces of {size}");
         }
+    }
+
+    #[test]
+    fn a_short_password_has_no_other_way_out() {
+        let p = port("redis://127.0.0.1");
+        let short = |f: &mut Resp, sent: &[&str], reply: String| {
+            f.key = b"abc";
+            f.up(&mut cmd(sent), &mut Vec::new()).unwrap();
+            let mut to = Vec::new();
+            let ok = f.down(&mut reply.into_bytes(), &mut to).is_ok();
+            (ok, String::from_utf8(to).unwrap())
+        };
+        // Redis 5 answers so.
+        let echo = "-ERR unknown command `HELLO`, with args beginning with: `3`, `AUTH`, \
+                    `default`, `abc`, \r\n";
+        with(&p, |f| {
+            let (ok, to) = short(f, &["HELLO", "3", "AUTH", "default", STAND_IN], echo.into());
+            assert!(ok);
+            assert_eq!(to, "-ERR unknown command `HELLO`\r\n");
+        });
+        // Replies are not read one by one after these, so nothing else may come.
+        let secret = "*2\r\n$11\r\nrequirepass\r\n$3\r\nabc\r\n";
+        with(&p, |f| {
+            let mut to = Vec::new();
+            f.key = b"abc";
+            f.up(&mut cmd(&["PSYNC"]), &mut to).unwrap();
+            assert!(String::from_utf8(to).unwrap().contains("refused by"));
+            let (_, to) = short(f, &["CONFIG", "GET", "*"], secret.into());
+            assert!(!to.contains("abc"), "{to}");
+        });
+        with(&p, |f| {
+            let (ok, _) = short(f, &["EVAL"], format!("+{}", "x".repeat(17 * SMALL)));
+            assert!(!ok);
+        });
+        // The key is long, but the server's own password may not be.
+        with(&p, |f| {
+            f.up(&mut cmd(&["PSYNC"]), &mut Vec::new()).unwrap();
+            f.up(&mut cmd(&["CONFIG", "GET", "*"]), &mut Vec::new())
+                .unwrap();
+            let mut to = Vec::new();
+            assert!(f.down(&mut secret.into(), &mut to).is_err());
+            assert!(to.is_empty());
+        });
     }
 
     /// The whole way, against a server that says what it was sent.
