@@ -52,6 +52,7 @@ const STARTER_CONF: &str = "\
 # bind = CORP_API_KEY = https://api.example.com
 # bind = CORP_API_KEY = https://api.example.com header:X-Corp-Key
 # bind = DB_PASSWORD = postgres://app@db.internal:5432/app?sslmode=verify-full
+# bind = AWS_SECRET_ACCESS_KEY = postgres://app@db1.x.eu-west-1.rds.amazonaws.com/app?iam=eu-west-1
 # bind = CACHE_PASSWORD = redis://default@cache.internal:6379
 # bind = DEPLOY_KEY = ssh://git@github.com
 # known_host = github.com ssh-ed25519 AAAA...
@@ -60,7 +61,13 @@ const STARTER_CONF: &str = "\
 # open = AWS_REGION
 #
 # The gate's own way out:
-# ca = /etc/vaulted-agent/extra-ca.pem
+# Extra roots. A plain line counts for all hosts but the public services the
+# gate knows by itself (api.openai.com, github.com, *.amazonaws.com, ...); behind
+# a proxy that opens TLS, say `for *`. A file named `for` some hosts counts for
+# those only, and only when the gate connects: the agent's own programs do not
+# trust it.
+# ca = /etc/vaulted-agent/corp-ca.pem
+# ca = /etc/vaulted-agent/rds.pem for *.rds.amazonaws.com
 # upstream_proxy = http://proxy.internal:3128
 ";
 
@@ -356,6 +363,8 @@ fn close_home(gate: &str) -> Result<()> {
 enum Owner {
     Root,
     Gate,
+    /// Root's, and the gate account's group may read it.
+    RootForGate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -392,8 +401,9 @@ impl Step {
                 "give {} to {} (mode {mode:04o}): {why}",
                 path.display(),
                 match owner {
-                    Owner::Root => "root",
-                    Owner::Gate => gate,
+                    Owner::Root => "root".to_string(),
+                    Owner::Gate => gate.to_string(),
+                    Owner::RootForGate => format!("root and the group of {gate}"),
                 },
             ),
             Step::StarterConf(p) => {
@@ -433,7 +443,12 @@ fn holds_keys(text: &str, read_by: &[Backend]) -> bool {
 }
 
 /// Every change to files that are there already, and what this cannot settle.
-fn file_steps(paths: &Paths, agent_uid: u32, gate_uid: u32) -> Result<(Vec<Step>, Vec<String>)> {
+fn file_steps(
+    paths: &Paths,
+    agent_uid: u32,
+    gate_uid: u32,
+    gate_gid: u32,
+) -> Result<(Vec<Step>, Vec<String>)> {
     let mut steps = Vec::new();
     let mut advice = Vec::new();
     let inventory = Inventory::load(paths)?;
@@ -468,42 +483,44 @@ fn file_steps(paths: &Paths, agent_uid: u32, gate_uid: u32) -> Result<(Vec<Step>
             manifests.push(m.clone());
         }
     }
-    let mut keys = Vec::new();
-    let mut to_open = Vec::new();
+    let mut unreadable = Vec::new();
     for p in &manifests {
         let read_by = inventory.backends_reading(p);
         let text = String::from_utf8_lossy(&fs::read(p).map_err(io_err(p))?).into_owned();
         if holds_keys(&text, &read_by) {
             close(p, "it holds keys")?;
-            keys.push(p.clone());
-        } else if fs::metadata(p).map_err(io_err(p))?.mode() & 0o004 == 0 {
-            let plain = read_by.contains(&Backend::OnePassword)
-                && crate::manifest_entry::parse(&text)
-                    .entries
-                    .iter()
-                    .any(|e| !e.value.contains("op://"));
-            if plain {
-                advice.push(format!(
-                    "{} mixes references with plain values, and is closed. If none of the plain \
-                     values is a secret: sudo chmod 644 {0}",
-                    p.display()
-                ));
-            } else {
-                to_open.push(p.clone());
-            }
+            continue;
+        }
+        let m = fs::metadata(p).map_err(io_err(p))?;
+        if !account::may_read(&m, gate_uid, gate_gid) {
+            unreadable.push(p.clone());
+        }
+        let plain: Vec<String> = crate::manifest_entry::parse(&text)
+            .entries
+            .into_iter()
+            .filter(|e| !e.value.contains("op://"))
+            .map(|e| e.var)
+            .collect();
+        if m.mode() & 0o004 == 0 && read_by.contains(&Backend::OnePassword) && !plain.is_empty() {
+            advice.push(format!(
+                "{} is closed and has values of its own ({}). Any of them that may be a secret \
+                 is kept from the agent. For one that is not: open = NAME in gate.conf",
+                p.display(),
+                plain.join(", ")
+            ));
         }
     }
-    for p in to_open {
+    for path in unreadable {
         steps.push(Step::Own {
-            path: p,
-            owner: Owner::Root,
-            mode: 0o644,
+            path,
+            owner: Owner::RootForGate,
+            mode: 0o640,
             undo: true,
-            why: "it holds references only, and the gate has to read it",
+            why: "it holds references, and the gate has to read it",
         });
     }
 
-    // What decides where keys go must be root's.
+    // What decides where keys go must be root's, and the gate must get at it.
     let mut config = vec![
         paths.config_dir.clone(),
         paths.harness_dir.clone(),
@@ -512,22 +529,52 @@ fn file_steps(paths: &Paths, agent_uid: u32, gate_uid: u32) -> Result<(Vec<Step>
         paths.config_dir.join("gate.conf"),
     ];
     config.extend(files_in(&paths.harness_dir)?);
-    config.extend(manifests.iter().filter(|p| !keys.contains(p)).cloned());
-    for p in config {
+    let own_files = config.len();
+    // One that is made root's above needs no second step.
+    let made_roots: Vec<PathBuf> = steps
+        .iter()
+        .filter_map(|s| match s {
+            Step::Own { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    config.extend(
+        manifests
+            .iter()
+            .filter(|p| !made_roots.contains(p))
+            .cloned(),
+    );
+    for (i, p) in config.into_iter().enumerate() {
         let Ok(m) = fs::metadata(&p) else { continue };
-        if let Some(why) = account::fault(&p, &m, agent_uid, gate_uid) {
-            steps.push(Step::Own {
-                path: p,
-                owner: Owner::Root,
-                mode: m.mode() & 0o7777 & !0o022,
-                undo: false,
-                why: if why.contains("owned") {
-                    "it decides where keys go, and belongs to another account"
-                } else {
-                    "it decides where keys go, and others can write it"
-                },
-            });
+        let mode = m.mode() & 0o7777;
+        let fault = account::fault(&p, &m, agent_uid, gate_uid);
+        let shut = i < own_files && !account::may_read(&m, gate_uid, gate_gid);
+        if fault.is_none() && !shut {
+            continue;
         }
+        // Agents read these too, so the group is taken: open them to all, a
+        // directory no further than to files whose names are known.
+        let more = match (shut, m.is_dir()) {
+            (false, _) => 0,
+            (true, true) => 0o001,
+            (true, false) => 0o004,
+        };
+        steps.push(Step::Own {
+            path: p,
+            owner: Owner::Root,
+            mode: (mode & !0o022) | more,
+            undo: shut,
+            why: match fault {
+                Some(w) if w.contains("owned") => {
+                    "it decides where keys go, and belongs to another account"
+                }
+                Some(_) => "it decides where keys go, and others can write it",
+                None if m.is_dir() => {
+                    "the gate has to open files in it (it stays closed to listing)"
+                }
+                None => "it holds no secrets, and the gate has to read it",
+            },
+        });
     }
 
     for t in inventory.validate_targets() {
@@ -770,7 +817,8 @@ fn on(paths: &Paths, opts: &Opts) -> Result<()> {
     if rule_now != rule_text(&agents, &gate, &launcher) {
         steps.push(Step::Rule(agents));
     }
-    let (files, mut advice) = file_steps(paths, a, g)?;
+    let gate_gid = gid_of(&gate).unwrap_or(u32::MAX - 2);
+    let (files, mut advice) = file_steps(paths, a, g, gate_gid)?;
     steps.extend(files);
     if sets_service_user {
         steps.push(Step::Default("service_user", agent.clone()));
@@ -866,6 +914,23 @@ fn standing_advice(paths: &Paths, agent: &str, gate: &str) -> Vec<String> {
     let (Some(a), Some(g)) = (uid_of(agent), uid_of(gate)) else {
         return out;
     };
+    for m in Inventory::load(paths).iter().flat_map(|i| i.loaded()) {
+        let m = &m.binding.manifest;
+        // A directory above it may be closed, which its own mode cannot show.
+        let read = Command::new("sudo")
+            .args(["-n", "-u", gate, "--", "test", "-r"])
+            .arg(m)
+            .stderr(Stdio::null())
+            .status();
+        if m.is_file() && !read.is_ok_and(|s| s.success()) {
+            out.push(format!(
+                "{gate} cannot read {}, so launches that need it are refused. Open the \
+                 directories above it, or move it to {}",
+                m.display(),
+                paths.manifest_dir.display()
+            ));
+        }
+    }
     let path = account::gate_path(a, g);
     let mut seen = Vec::new();
     for v in Inventory::load(paths).iter().flat_map(|i| i.loaded()) {
@@ -926,6 +991,7 @@ fn apply(
                 }
                 let (uid, gid) = match owner {
                     Owner::Root => (Some(0), None),
+                    Owner::RootForGate => (Some(0), gid_of(gate)),
                     Owner::Gate => (uid_of(gate), gid_of(gate)),
                 };
                 if uid.is_none() {
@@ -1394,7 +1460,7 @@ mod tests {
     }
 
     #[test]
-    fn file_steps_close_keys_open_references_and_say_nothing_twice() {
+    fn file_steps_close_keys_and_leave_what_is_right() {
         let t = tempfile::tempdir().unwrap();
         let paths = Paths::from_config_dir(t.path().join("etc"));
         fs::create_dir_all(&paths.manifest_dir).unwrap();
@@ -1423,9 +1489,9 @@ mod tests {
             "backend = plainfile\nmanifest = plain.env\ncommand = b\n",
             0o644,
         );
-        // This account stands in for the gate's.
+        // This account stands in for the gate's, so it can read refs.env.
         let me = fs::metadata(t.path()).unwrap().uid();
-        let (steps, advice) = file_steps(&paths, me + 1, me).unwrap();
+        let (steps, advice) = file_steps(&paths, me + 1, me, u32::MAX - 2).unwrap();
         let got: Vec<(String, bool, u32)> = steps
             .iter()
             .map(|s| match s {
@@ -1444,7 +1510,6 @@ mod tests {
             [
                 ("bws.env".to_string(), true, 0o600),
                 ("plain.env".to_string(), true, 0o600),
-                ("refs.env".to_string(), false, 0o644),
                 ("defaults.conf".to_string(), false, 0o644),
             ]
         );

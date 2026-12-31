@@ -26,6 +26,11 @@ the last step, towards the service it is bound to, and ends with the agent.
   or in the built-in table, only in a header or login step that exists to carry
   a key. A key with no known service gets a stand-in that works nowhere, and
   the launch says so. It does not fall back to handing over the key.
+- **A private CA vouches for its own hosts.** `ca = PATH for HOST` limits it. A
+  plain `ca = PATH` never counts for hosts of the built-in table, or one leaked
+  company CA could collect every key. Behind a proxy that opens TLS that is what
+  the operator wants, and `for *` says so. The agent's bundle holds only the
+  unlimited ones, because a bundle has no way to name hosts.
 - **Own process for the key, small pure core for the rule.** `src/gate/proved.rs`
   decides where a key may go and masks replies. It has no I/O and is proved
   (proof/README.md).
@@ -42,8 +47,8 @@ the last step, towards the service it is bound to, and ends with the agent.
    files or memory. A Manager token typed at the prompt passes through the
    launcher before the agent exists, and nowhere else.
 2. Everything that decides where a key goes (`defaults.conf`, `gate.conf`, the
-   Harness, the Manifest) must be unwritable by the agent account. The gate
-   checks this itself, each launch.
+   Harness, the Manifest, the `ca =` files) must be unwritable by the agent
+   account. The gate checks this itself, each launch.
 3. The gate sends a key only to a host that TLS has verified, or over loopback to
    a listener it knows not to be the agent's. Over a link that is not verified it
    will at most prove knowledge of a password (Postgres SCRAM, 4096 rounds or

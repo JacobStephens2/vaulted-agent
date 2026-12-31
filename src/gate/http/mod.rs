@@ -20,12 +20,13 @@ mod ws;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rcgen::{CertificateParams, DnType, KeyPair};
 use rustls::pki_types::PrivatePkcs8KeyDer;
-use rustls::{ServerConfig, ServerConnection};
+use rustls::{NamedGroup, ServerConfig, ServerConnection};
 
 use super::conf::{is_loopback, normal_host, GateConf};
 use super::core::{Dest, Scheme};
@@ -102,7 +103,13 @@ impl Ca {
         let cert = p
             .signed_by(&self.leaf, &self.cert, &self.key)
             .map_err(|x| e(&x))?;
-        ServerConfig::builder_with_provider(net::provider())
+        // A rustls server insists on the strongest group it knows, and few clients
+        // begin with P-384: a round trip more, and slow. Every client knows these.
+        let mut provider = (*net::provider()).clone();
+        provider
+            .kx_groups
+            .retain(|g| g.name() != NamedGroup::secp384r1);
+        ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .and_then(|b| {
                 b.with_no_client_auth().with_single_cert(
@@ -173,20 +180,34 @@ pub fn serve(ctx: Shared, listener: TcpListener, ca: Ca) {
             let _ = web.ca.server(&b.dest.host);
         }
     }
-    for s in listener.incoming() {
-        let Ok(s) = s else {
-            // Out of files, most likely. Some will be closed soon.
-            std::thread::sleep(Duration::from_millis(50));
-            continue;
-        };
-        if !net::is_from(&s, web.ctx.agent_uid) {
-            continue;
+    // Threads wait in `accept` themselves: handing a connection to another
+    // thread takes milliseconds on a busy machine.
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let listener = Arc::new(listener);
+    loop {
+        while waiting.load(Relaxed) < WAITING {
+            waiting.fetch_add(1, Relaxed);
+            let (web, listener) = (web.clone(), listener.clone());
+            let taken = Taken(waiting.clone(), std::thread::current());
+            // Without a thread the connection waits in the queue.
+            let _ = std::thread::Builder::new()
+                .stack_size(512 * 1024)
+                .spawn(move || web.wait(&listener, taken));
         }
-        let web = web.clone();
-        // A connection that gets no thread is dropped, and the gate lives on.
-        let _ = std::thread::Builder::new()
-            .stack_size(512 * 1024)
-            .spawn(move || web.connection(s));
+        std::thread::park_timeout(Duration::from_secs(1));
+    }
+}
+
+/// How many threads wait for a connection at any time.
+const WAITING: usize = 8;
+
+/// Dropped when a thread stops waiting, also if it never began.
+struct Taken(Arc<AtomicUsize>, std::thread::Thread);
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+        self.1.unpark();
     }
 }
 
@@ -218,6 +239,19 @@ fn say(mut s: TcpStream, status: u16, why: &str) -> io::Result<()> {
 }
 
 impl Web {
+    fn wait(&self, listener: &TcpListener, taken: Taken) {
+        let s = loop {
+            match listener.accept() {
+                Ok((s, _)) if net::is_from(&s, self.ctx.agent_uid) => break s,
+                Ok(_) => {}
+                // Out of files, most likely. Some will be closed soon.
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        drop(taken);
+        let _ = self.connection(s);
+    }
+
     fn connection(&self, mut s: TcpStream) -> io::Result<()> {
         s.set_nodelay(true)?;
         s.set_read_timeout(Some(Duration::from_secs(60)))?;
@@ -290,9 +324,13 @@ impl Web {
             Err(_) => "internal error".into(),
         };
         let hint = if failed.contains("UnknownIssuer") {
-            ". If it uses a private certificate authority, name its file in gate.conf: ca = PATH"
+            format!(
+                ". If a private certificate authority vouches for it, name that one's file in \
+                 gate.conf: ca = PATH for {}",
+                to.host
+            )
         } else {
-            ""
+            String::new()
         };
         let why = format!("cannot reach {} safely: {failed}{hint}", to.host);
         relay::refuse_all(self, client, request, &refuse(502, why));

@@ -100,6 +100,9 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
             })
         }
     };
+    for ca in &conf.ca {
+        account::trusted(Path::new(&ca.path), agent_uid)?;
+    }
     let secrets = resolve(paths, &defaults, &binding, agent_uid)?;
     let literals = literals(&binding);
 
@@ -191,6 +194,8 @@ fn select(
         }
     }
     let run_allowed = defaults.allow_run || defaults.service_user.is_none();
+    // Did the agent's account choose the file, or the configuration?
+    let mut configured = false;
     let (backend, manifest, aliases) = match (name, backend, manifest) {
         (Some(name), None, chosen) => {
             // The name is checked before it becomes part of a path.
@@ -205,6 +210,9 @@ fn select(
             if let Some(m) = &chosen {
                 on_offer(paths, m)?;
             }
+            configured = chosen
+                .as_ref()
+                .is_none_or(|m| paths.resolve_manifest(m) == paths.resolve_manifest(&h.manifest));
             (backend, chosen.unwrap_or(h.manifest), h.aliases)
         }
         (None, Some(b), Some(m)) if run_allowed => {
@@ -218,24 +226,34 @@ fn select(
         manifest: paths.resolve_manifest(manifest),
     };
     account::trusted(&binding.manifest, agent_uid)?;
-    let mode = std::fs::metadata(&binding.manifest)
-        .map_err(|e| Error::Io {
-            path: binding.manifest.clone(),
+    if let Err(e) = std::fs::File::open(&binding.manifest) {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            return Err(Error::Message(format!(
+                "gate: the gate account cannot read {}. To let it: sudo vaulted-agent setup gate",
+                binding.manifest.display()
+            )));
+        }
+        return Err(Error::Io {
+            path: binding.manifest,
             source: e,
-        })?
-        .permissions()
-        .mode();
-    // References are quoted in error messages, and plain text in a refs file
-    // goes to the agent as it is. So a file that is closed to others, because
-    // it holds keys, is never read as one.
-    if !backend.manifest_holds_secret_values() && mode & 0o004 == 0 {
+        });
+    }
+    // References are quoted in error messages, so the caller cannot have a
+    // closed file read as one: it may hold keys. In a Harness's own Manifest
+    // the configuration says that these are references.
+    if !configured && !backend.manifest_holds_secret_values() && !is_open(&binding.manifest) {
         return Err(Error::Message(format!(
-            "gate: {} is closed to other accounts, so it is taken to hold keys, not references. \
-             If it holds references only: sudo chmod 644 {0}",
+            "gate: {} is closed to other accounts, so as a manifest chosen with -m it is taken \
+             to hold keys, not references. Name it in a harness, or if it holds references \
+             only: sudo chmod 644 {0}",
             binding.manifest.display()
         )));
     }
     Ok((binding, aliases))
+}
+
+fn is_open(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.mode() & 0o004 != 0)
 }
 
 /// May the caller choose this Manifest? One in the manifest directory, or one
@@ -307,7 +325,9 @@ fn resolve(
 /// Lines of a 1Password refs file with no `op://` in them hold plain text the
 /// operator wrote there (a region, a URL). Those are not secrets.
 fn literals(binding: &Binding) -> Vec<String> {
-    if binding.backend != Backend::OnePassword {
+    // In a file that is closed to others a plain value may be a secret. The
+    // agent then gets a stand-in, and a note that names `open =`.
+    if binding.backend != Backend::OnePassword || !is_open(&binding.manifest) {
         return Vec::new();
     }
     crate::validate::validate_manifest_file(binding)

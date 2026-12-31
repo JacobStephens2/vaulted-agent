@@ -493,3 +493,33 @@ fn only_a_bound_loopback_name_goes_through_the_proxy() {
     assert_eq!(c("bind = K = https://api.test"), "localhost,127.0.0.1,::1");
     assert_eq!(c("bind = K = https://localhost:8443"), "127.0.0.1,::1");
 }
+
+#[test]
+fn an_ordinary_client_is_not_asked_for_another_key_share() {
+    let ca = Ca::new().unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca.cert.der().clone()).unwrap();
+    let client = rustls::ClientConfig::builder_with_provider(net::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = "api.test".try_into().unwrap();
+    let mut c = rustls::ClientConnection::new(client.into(), name).unwrap();
+    let mut s = ServerConnection::new(ca.server("api.test").unwrap()).unwrap();
+    while c.is_handshaking() || s.is_handshaking() {
+        let mut wire = Vec::new();
+        while c.wants_write() {
+            c.write_tls(&mut wire).unwrap();
+        }
+        s.read_tls(&mut &wire[..]).unwrap();
+        s.process_new_packets().unwrap();
+        wire.clear();
+        while s.wants_write() {
+            s.write_tls(&mut wire).unwrap();
+        }
+        c.read_tls(&mut &wire[..]).unwrap();
+        c.process_new_packets().unwrap();
+    }
+    assert_eq!(s.handshake_kind(), Some(rustls::HandshakeKind::Full));
+}

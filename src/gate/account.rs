@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::error::{Error, Result};
+use crate::privilege::{self, Who};
 
 fn err(what: &str) -> Error {
     Error::Message(format!("gate: {what}: {}", std::io::Error::last_os_error()))
@@ -51,7 +52,7 @@ pub fn harden() -> Result<()> {
         libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0);
         libc::umask(0o077);
     }
-    let home = crate::privilege::account_home(&crate::privilege::current_user());
+    let home = privilege::account_home(&privilege::current_user());
     std::env::set_var("HOME", home.unwrap_or_else(|| "/nonexistent".into()));
     Ok(())
 }
@@ -219,6 +220,20 @@ fn walk(
         todo.extend(steps(&target));
     }
     Ok(real)
+}
+
+/// May an account read this file (or use this directory), going by owner,
+/// group and mode? An access list can allow more than this knows of.
+pub fn may_read(m: &std::fs::Metadata, uid: u32, gid: u32) -> bool {
+    let bit = if m.is_dir() { 0o1 } else { 0o4 };
+    let class = if m.uid() == uid {
+        6
+    } else if m.gid() == gid {
+        3
+    } else {
+        0
+    };
+    m.mode() & (bit << class) != 0
 }
 
 /// Is this file readable by the gate's account alone? Group bits count even
@@ -714,6 +729,9 @@ pub fn sudo_listing(other: Option<&str>) -> String {
 }
 
 pub fn group_names(user: Option<&str>) -> Vec<String> {
+    if let (None, Some(names)) = (user, own_groups()) {
+        return names;
+    }
     Command::new("id")
         .arg("-Gn")
         .args(user)
@@ -725,6 +743,60 @@ pub fn group_names(user: Option<&str>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(target_os = "macos")]
+type GroupId = libc::c_int;
+#[cfg(not(target_os = "macos"))]
+type GroupId = libc::gid_t;
+
+/// The groups this process is in, and those its account is in: a member who
+/// has not logged in again needs only `sg` to join. `None` if one has no name
+/// here, so that `id` is asked.
+fn own_groups() -> Option<Vec<String>> {
+    use std::ffi::CStr;
+    const MOST: usize = 1024;
+    let me = privilege::account(Who::Uid(unsafe { libc::geteuid() }))?;
+    let name = CString::new(me.name).ok()?;
+    let mut now = [0 as libc::gid_t; MOST];
+    let mut listed = [0 as GroupId; MOST];
+    let mut n = MOST as libc::c_int;
+    // SAFETY: both arrays have the length given.
+    let (have, ok) = unsafe {
+        (
+            libc::getgroups(n, now.as_mut_ptr()),
+            libc::getgrouplist(
+                name.as_ptr(),
+                me.gid as GroupId,
+                listed.as_mut_ptr(),
+                &mut n,
+            ),
+        )
+    };
+    if have < 0 || ok < 0 || n < 0 {
+        return None;
+    }
+    let mut ids: Vec<libc::gid_t> = now[..have as usize].to_vec();
+    ids.push(unsafe { libc::getegid() });
+    ids.extend(listed[..n as usize].iter().map(|g| *g as libc::gid_t));
+    ids.sort_unstable();
+    ids.dedup();
+    let mut buf = vec![0 as libc::c_char; 1 << 18];
+    ids.into_iter()
+        .map(|id| {
+            // SAFETY: as in `privilege::account`.
+            unsafe {
+                let mut entry: libc::group = std::mem::zeroed();
+                let mut found = std::ptr::null_mut();
+                let failed =
+                    libc::getgrgid_r(id, &mut entry, buf.as_mut_ptr(), buf.len(), &mut found);
+                if failed != 0 || found.is_null() || entry.gr_name.is_null() {
+                    return None;
+                }
+                Some(CStr::from_ptr(entry.gr_name).to_string_lossy().into_owned())
+            }
+        })
+        .collect()
 }
 
 /// Root-run sockets this process may write to. A rootless service's socket
@@ -741,6 +813,22 @@ pub fn open_sockets() -> Vec<String> {
         })
         .map(|s| s.to_string())
         .collect()
+}
+
+/// Is starting the gate all that sudo allows? Anything unfamiliar in the
+/// listing counts as no.
+fn only_gate_rule(listing: &str, gate_user: &str, launcher: &Path) -> bool {
+    let rules: Vec<&str> = listing
+        .lines()
+        .skip_while(|l| !l.contains("may run the following commands"))
+        .skip(1)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    !rules.is_empty()
+        && rules.iter().all(|l| {
+            let g = grants(l);
+            g.len() == 1 && !l.contains(", ") && g[0].is_gate_rule(gate_user, launcher)
+        })
 }
 
 /// The refusal, with the way out.
@@ -765,7 +853,7 @@ pub fn check_agent_account(gate_user: &str) -> Result<()> {
                 .into(),
         ));
     }
-    let quiet = |args: &[&str]| {
+    let sudo = |args: &[&str]| {
         Command::new("sudo")
             .args(args)
             .stdin(Stdio::null())
@@ -774,21 +862,32 @@ pub fn check_agent_account(gate_user: &str) -> Result<()> {
             .status()
             .is_ok_and(|s| s.success())
     };
-    // Forget passwords typed a moment ago, in this terminal or another one the
-    // agent's account could reach into.
-    quiet(&["-K"]);
-    let user = crate::privilege::current_user();
+    let user = privilege::current_user();
+    let launcher = launcher();
+    let listing = sudo_listing(None);
     let mut verdict = judge(
-        &grants(&sudo_listing(None)),
+        &grants(&listing),
         &group_names(None),
         &open_sockets(),
         gate_user,
-        &launcher(),
+        &launcher,
     );
-    if verdict.refuse.is_empty() {
-        // Whatever the listing says, this is the question.
-        for who in ["root", gate_user] {
-            if quiet(&["-n", "-u", who, "--", "true"]) {
+    // With the gate's rule and no other, sudo gives nothing more, password or
+    // not. Otherwise the listing is not the last word (`Defaults !authenticate`
+    // frees every rule in it), so try. `-k` with a command: as if no password had been
+    // typed yet. `-K`: forget those that were, in this terminal or another one
+    // the agent's account could reach into.
+    if verdict.refuse.is_empty() && !only_gate_rule(&listing, gate_user, &launcher) {
+        let gets = |who| sudo(&["-k", "-n", "-u", who, "--", "true"]);
+        let (root, gate) = std::thread::scope(|s| {
+            s.spawn(|| sudo(&["-K"]));
+            let root = s.spawn(|| gets("root"));
+            let gate = gets(gate_user);
+            // No answer counts as the bad one.
+            (root.join().unwrap_or(true), gate)
+        });
+        for (who, can) in [("root", root), (gate_user, gate)] {
+            if can {
                 verdict
                     .refuse
                     .push(format!("sudo lets it become {who} without a password"));
@@ -804,16 +903,22 @@ pub fn check_agent_account(gate_user: &str) -> Result<()> {
 
 /// The installed launcher, as the sudoers rule names it.
 pub fn launcher() -> PathBuf {
-    crate::privilege::bin_dir().join("vaulted-agent")
+    privilege::bin_dir().join("vaulted-agent")
 }
 
 /// The uid of a named account.
 pub fn uid_of(user: &str) -> Option<u32> {
-    id_number("-u", user)
+    match privilege::account(Who::Name(user)) {
+        Some(a) => Some(a.uid),
+        None => id_number("-u", user),
+    }
 }
 
 pub fn gid_of(user: &str) -> Option<u32> {
-    id_number("-g", user)
+    match privilege::account(Who::Name(user)) {
+        Some(a) => Some(a.gid),
+        None => id_number("-g", user),
+    }
 }
 
 fn id_number(flag: &str, user: &str) -> Option<u32> {
@@ -971,5 +1076,61 @@ User dev may run the following commands on vm:
         child.kill().unwrap();
         child.wait().unwrap();
         rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    }
+
+    #[test]
+    fn only_the_bare_gate_rule_spares_the_other_questions() {
+        let l = Path::new("/usr/local/bin/vaulted-agent");
+        let head = "Matching Defaults entries for a on h:\n    env_reset\n\n\
+                    User a may run the following commands on h:\n";
+        let rule = "    (va-gate) NOPASSWD: /usr/local/bin/vaulted-agent gate serve *\n";
+        let only = |rules: &str| only_gate_rule(&format!("{head}{rules}"), "va-gate", l);
+        assert!(only(rule));
+        assert!(only(&format!("{rule}{rule}")));
+        for more in [
+            "    (ALL : ALL) ALL\n",
+            "    (root) /usr/bin/make\n",
+            "    (va-gate) /bin/sh\n",
+            "        /usr/bin/a-wrapped-line\n",
+        ] {
+            assert!(!only(&format!("{rule}{more}")), "{more}");
+        }
+        assert!(!only(&format!("{}, /bin/sh\n", rule.trim_end())));
+        assert!(!only(""));
+        assert!(!only_gate_rule("", "va-gate", l));
+        assert!(!only_gate_rule(rule, "va-gate", l));
+    }
+
+    #[test]
+    fn groups_are_those_that_id_names() {
+        let mut ours = group_names(None);
+        let out = Command::new("id").arg("-Gn").output().unwrap().stdout;
+        let theirs = String::from_utf8(out).unwrap();
+        ours.sort();
+        for g in theirs.split_whitespace() {
+            assert!(ours.iter().any(|o| o == g), "{g} is missing from {ours:?}");
+        }
+    }
+
+    #[test]
+    fn who_may_read_goes_by_the_first_class_that_fits() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("f");
+        std::fs::write(&f, "x").unwrap();
+        let can = |p: &Path, mode, own, grp| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+            let m = std::fs::metadata(p).unwrap();
+            let uid = if own { m.uid() } else { m.uid() + 1 };
+            let gid = if grp { m.gid() } else { m.gid() + 1 };
+            may_read(&m, uid, gid)
+        };
+        assert!(can(&f, 0o600, true, false));
+        assert!(!can(&f, 0o600, false, true));
+        assert!(can(&f, 0o640, false, true));
+        assert!(!can(&f, 0o640, false, false));
+        assert!(can(&f, 0o604, false, false));
+        assert!(!can(&f, 0o604, false, true));
+        assert!(!can(&t.path().join("."), 0o744, false, false));
+        assert!(can(&t.path().join("."), 0o711, false, false));
     }
 }

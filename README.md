@@ -15,7 +15,7 @@ auth**: paste the vault token at each launch so even the manager token need not
 live on disk. Same scrub/resolve/exec path for one-shot tools via `va run`.
 
 **macOS and Linux.** Product page: [vaultedagent.com](https://vaultedagent.com/) ·
-Latest: [v0.4.26](https://github.com/JacobStephens2/vaulted-agent/releases/tag/v0.4.26)
+Latest: [v0.4.27](https://github.com/JacobStephens2/vaulted-agent/releases/tag/v0.4.27)
 (Rust runtime; Bash retired — see [MIGRATION.md](MIGRATION.md))
 
 ## Contents
@@ -37,7 +37,7 @@ curl -fsSL https://vaultedagent.com/install.sh | bash
 
 Installs `vaulted-agent` and `va`, detects agents on PATH (`claude`, `codex`,
 `grok`, `kimi`, `agy`, `muse`) and `bash`, and can ask for a vault backend + auth mode. Pin:
-`VAULTED_AGENT_VERSION=v0.4.26` (or `latest`).
+`VAULTED_AGENT_VERSION=v0.4.27` (or `latest`).
 
 ### 2. Wire a vault
 
@@ -113,7 +113,7 @@ va edit-manifest          # open a refs file in $EDITOR; check on save
 va auth-mode prompt       # or: file
 va update                 # update the binary and add missing detected Harnesses
 va update --sync-harnesses # add missing Harnesses without downloading a binary
-va update v0.4.26         # pin; --check / --dry-run do not write
+va update v0.4.27         # pin; --check / --dry-run do not write
 sudo va uninstall
 ```
 
@@ -260,7 +260,7 @@ you $ va claude --resume <session-id>
 blast-radius control, not containment.
 
 Writeup: [One vault, three agents](https://stephens.page/blog/one-vault-three-agents-writing-the-pattern-down-found-five-bugs/) ·
-Latest: [v0.4.26](https://github.com/JacobStephens2/vaulted-agent/releases/tag/v0.4.26)
+Latest: [v0.4.27](https://github.com/JacobStephens2/vaulted-agent/releases/tag/v0.4.27)
 
 ## The honest claim
 
@@ -968,8 +968,35 @@ bind = DB_PASSWORD = postgres://app@db.internal:5432/app?sslmode=verify-full
 open = AWS_REGION
 ```
 
-`va doctor` lists each variable and where its key may go. A key with no known
+`va doctor` lists each variable and where its key may go, Harness by Harness:
+the answer to "what can this agent reach?". For Manifests your account cannot
+read, `sudo vaulted-agent secrets which` gives the same. A key with no known
 service gets a stand-in that works nowhere, and the launch says so.
+
+A Refs file may stay closed to other accounts, and `setup gate` lets the gate's
+group read it. An agent cannot choose a closed file with `-m`, because it may
+hold keys. A plain value in a closed file counts as a possible secret unless
+`open =` names it.
+
+A PostgreSQL user on RDS or Aurora that logs in with IAM has no password. Bind
+the AWS secret with the region, and the gate makes a login token for each
+connection. The agent finds the database under `PGHOST`, `PGPORT` and so on:
+
+```ini
+bind = AWS_SECRET_ACCESS_KEY = postgres://app@db1.x.eu-west-1.rds.amazonaws.com:5432/app?iam=eu-west-1
+ca = /etc/vaulted-agent/rds.pem for *.rds.amazonaws.com
+```
+
+**Private certificate authorities.** Whoever runs a CA that the gate trusts could
+pose as any service that CA counts for, and collect its key. So say how far it goes:
+
+| Line in `gate.conf` | Counts for |
+|---|---|
+| `ca = PATH for db.internal, *.corp.example` | those hosts, when the gate connects. The agent's own programs do not trust it, because a file of roots cannot be limited to some hosts |
+| `ca = PATH` | every host except the public services the gate knows by itself (`api.openai.com`, `github.com`, `*.amazonaws.com`, ...) |
+| `ca = PATH for *` | every host. Needed behind a company proxy that opens TLS |
+
+The file must be unwritable by the agent's account, like `gate.conf`.
 
 **Which account agents run as.** It must not be able to become root without a
 password, so passwordless `sudo` and the `docker`, `lxd`, `libvirt` and `disk`

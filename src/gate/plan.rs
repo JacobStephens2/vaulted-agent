@@ -119,6 +119,7 @@ pub fn plan(
         }
         let mut slots: Vec<Slot> = Vec::new();
         for b in &binds {
+            aws::rds::check(var, b).map_err(|e| Error::Message(format!("gate.conf: {e}")))?;
             for s in &b.slots {
                 if !slots.contains(s) {
                     slots.push(s.clone());
@@ -126,6 +127,8 @@ pub fn plan(
             }
             match b.dest.scheme {
                 Scheme::Ssh => p.ssh.push((var.clone(), b.clone())),
+                // The ID and the token of an AWS login: its secret has the listener.
+                Scheme::Postgres if aws::rds::is_for(b) && aws::rds::parts(var).is_none() => {}
                 Scheme::Postgres | Scheme::Mysql | Scheme::Redis => p.locals.push(Local {
                     var: var.clone(),
                     bind: b.clone(),
@@ -256,12 +259,19 @@ pub fn finish(p: &mut Plan, ports: &[u16], aliases: &[(String, String)]) {
             continue;
         }
         let set: Vec<(String, String)> = match l.bind.dest.scheme {
-            Scheme::Postgres if l.var == "PGPASSWORD" => vec![
-                ("PGHOST".into(), "127.0.0.1".into()),
-                ("PGPORT".into(), port.to_string()),
-                ("PGUSER".into(), user),
-                ("PGDATABASE".into(), l.bind.path.clone()),
-            ],
+            // With an AWS login there is no password whose name says more.
+            Scheme::Postgres
+                if l.var == "PGPASSWORD"
+                    || aws::rds::is_for(&l.bind) && !p.env.contains_key("PGPASSWORD") =>
+            {
+                vec![
+                    ("PGPASSWORD".into(), l.stand_in.clone()),
+                    ("PGHOST".into(), "127.0.0.1".into()),
+                    ("PGPORT".into(), port.to_string()),
+                    ("PGUSER".into(), user),
+                    ("PGDATABASE".into(), l.bind.path.clone()),
+                ]
+            }
             Scheme::Mysql if l.var == "MYSQL_PWD" => vec![
                 ("MYSQL_HOST".into(), "127.0.0.1".into()),
                 ("MYSQL_TCP_PORT".into(), port.to_string()),

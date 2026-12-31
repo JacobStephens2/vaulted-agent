@@ -12,13 +12,13 @@ Also hosted: https://vaultedagent.com/AGENTS.md
 
 Glossary for domain terms (harness, manifest, backend, …): [CONTEXT.md](CONTEXT.md).
 
-Current release pin (product install): **v0.4.26**
+Current release pin (product install): **v0.4.27**
 
 ```bash
 curl -fsSL https://vaultedagent.com/install.sh | bash
 # pin:
-VAULTED_AGENT_VERSION=v0.4.26 curl -fsSL https://vaultedagent.com/install.sh | bash
-vaulted-agent version   # expect 0.4.26 (git stamp may appear in parentheses)
+VAULTED_AGENT_VERSION=v0.4.27 curl -fsSL https://vaultedagent.com/install.sh | bash
+vaulted-agent version   # expect 0.4.27 (git stamp may appear in parentheses)
 ```
 
 ## What you must not do
@@ -89,7 +89,7 @@ elevated launches always read the machine config dir).
 | Wire day-one Harnesses to a Backend, no token | `sudo va setup bitwarden --wire-only` (also `onepassword`, `pass`; `sops` records `default_backend` only). Asks no questions and never touches the token |
 | Store / rotate the manager token | `printf %s "$TOKEN" \| sudo va setup bitwarden --set-token` |
 | Keep keys away from agents | `sudo va setup gate [--agent-user NAME] [--gate-user NAME] [--yes]`; back with `sudo va setup gate --off` |
-| Replace the installed launcher binary | `va update` (latest GitHub release) / `va update v0.4.26` |
+| Replace the installed launcher binary | `va update` (latest GitHub release) / `va update v0.4.27` |
 | Uninstall | `sudo va uninstall` |
 
 Launcher flags **before** the harness name: `-p` / `--prompt-auth`,
@@ -307,6 +307,8 @@ Interpret carefully:
 | `the gate did not start as …` | The line above it is the reason. If it mentions sudo: `sudo vaulted-agent setup gate` |
 | `the account … is as good as root` | Passwordless sudo, or a group such as `docker`. Take it away, or `sudo vaulted-agent setup gate --agent-user va-agent` |
 | `no known service for X` | The key has nowhere to go: add `bind = X = https://host` to `gate.conf`, or `open = X` if it is not a secret |
+| `… is closed to other accounts, so as a manifest chosen with -m …` | An agent cannot pick a closed file. Name it in a Harness, or `chmod 644` it if it holds references only |
+| `the gate account cannot read …` | `sudo vaulted-agent setup gate` gives it access |
 | `gate: … can be changed by …` / `… other accounts may read it` | Ownership or mode has drifted. `sudo vaulted-agent setup gate` repairs it |
 | `op.env: missing` | File really absent (or not a file) |
 | `op.env: unreadable` (`… exists but cannot be read as …`) | Present but EACCES - often need `service_user` or group/ACL, **not** a paste of the vault SA token |
