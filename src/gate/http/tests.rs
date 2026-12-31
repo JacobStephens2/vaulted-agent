@@ -477,8 +477,8 @@ fn a_key_broken_over_lines_does_not_get_out_at_a_pause() {
             let piece = std::str::from_utf8(piece).unwrap();
             assert!(!got.contains(piece), "{path}: {got}");
         }
-        // The lines may come in one chunk or in several.
-        let masked = got.contains("sk-proj-**********\r\n") && !got.contains("502 ");
+        // All of it, in however many chunks it comes.
+        let masked = got.matches('*').count() == SECRET.len();
         // A folded header is refused.
         let refused = path == "/folded" && got.starts_with("HTTP/1.1 502 ");
         assert!(masked || refused, "{path}: {got}");
