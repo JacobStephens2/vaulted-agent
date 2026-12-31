@@ -251,7 +251,7 @@ fn pct(s: &str) -> String {
 /// Public prefixes that programs check before they will use a key. Keeping one
 /// tells the agent only which service issued the key, which the variable name
 /// says already. Longest first.
-const PREFIXES: &[(&str, usize)] = &[
+pub(super) const PREFIXES: &[(&str, usize)] = &[
     ("sk-ant-api03-", 95),
     ("sk-ant-oat01-", 95),
     ("sk-ant-", 95),

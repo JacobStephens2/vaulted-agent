@@ -16,6 +16,7 @@
 //! reading.
 
 use super::proved;
+use super::scrub::{self, secret_part, Patterns};
 
 /// The protocol a destination speaks. Part of its identity: a key bound to
 /// `https://db.example.com` is not usable for Postgres on the same host.
@@ -177,10 +178,34 @@ impl Keyring {
         f(&rows)
     }
 
-    /// The scrubber for replies on their way to the agent. It knows every key
-    /// of the session, not only those bound to the replying host.
-    pub fn scrubber(&self) -> super::scrub::Patterns {
-        super::scrub::Patterns::new(self.entries.iter().map(|e| e.key.as_slice()))
+    /// The scrubber for anything that goes to the agent: every key that is ever
+    /// sent anywhere. An ssh key only signs, and a key without a place stays here.
+    pub fn scrubber(&self) -> Patterns {
+        self.patterns(|e| e.dests.iter().any(|d| d.scheme != Scheme::Ssh))
+    }
+
+    /// The scrubber for replies of web services: every key that one may be sent.
+    pub fn web_scrubber(&self) -> Patterns {
+        use Scheme::{Aws, HttpLoopback, Https};
+        self.patterns(|e| {
+            let web = |d: &Dest| matches!(d.scheme, Https | HttpLoopback | Aws);
+            e.dests.iter().any(web)
+        })
+    }
+
+    /// The scrubber for replies of the database at `to`. It leaves passwords of
+    /// fewer than 16 characters alone. Someone who can query a database can have
+    /// it repeat a whole list of guesses, and a mask would point out the right
+    /// one; and a database does not repeat the password it was given.
+    pub fn scrubber_for(&self, to: &Dest) -> Patterns {
+        self.patterns(|e| {
+            e.dests.iter().any(|d| d.covers(to)) && secret_part(&e.key).len() >= scrub::BYTES
+        })
+    }
+
+    fn patterns(&self, wanted: impl Fn(&Entry) -> bool) -> Patterns {
+        let keys = self.entries.iter().filter(|e| wanted(e));
+        Patterns::new(keys.map(|e| e.key.as_slice()))
     }
 }
 
@@ -288,6 +313,41 @@ mod tests {
         assert_eq!(r.unlock(&https("api.example.com"), b"va-standin-2"), None);
         assert_eq!(r.unlock_var(&db, "DB"), Some(&b"dbpass"[..]));
         assert_eq!(r.unlock_var(&db, "API"), None);
+    }
+
+    #[test]
+    fn each_scrubber_knows_the_keys_that_matter_there() {
+        let at = |scheme, host: &str| Dest {
+            scheme,
+            host: host.into(),
+            port: 1,
+        };
+        let mut r = Keyring::new();
+        let web = at(Scheme::Https, "web");
+        let db = at(Scheme::Postgres, "db");
+        for (key, dests) in [
+            ("web-key-0123456789", vec![web]),
+            ("db-long-0123456789", vec![db.clone()]),
+            ("db-weak", vec![db.clone()]),
+            ("ssh-key-0123456789", vec![at(Scheme::Ssh, "ssh")]),
+            ("no-place-0123456789", vec![]),
+        ] {
+            r.add("V", vec![], key.into(), dests, vec![]);
+        }
+        let masked = |p: Patterns| -> Vec<bool> {
+            let hidden = |e: &Entry| {
+                let mut b = e.key.clone();
+                p.mask_all(&mut b);
+                b != e.key
+            };
+            r.entries.iter().map(hidden).collect()
+        };
+        assert_eq!(masked(r.scrubber()), [true, true, true, false, false]);
+        assert_eq!(masked(r.web_scrubber()), [true, false, false, false, false]);
+        assert_eq!(
+            masked(r.scrubber_for(&db)),
+            [false, true, false, false, false]
+        );
     }
 
     #[test]

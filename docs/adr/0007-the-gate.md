@@ -29,7 +29,11 @@ the last step, towards the service it is bound to, and ends with the agent.
 - **Own process for the key, small pure core for the rule.** `src/gate/proved.rs`
   decides where a key may go. It has no I/O and is proved (proof/README.md).
 - **Replies are scrubbed** of the key and its common encodings, because services
-  echo requests.
+  echo requests. A mask also answers a guess, so only runs that
+  carry 16 characters of a key's secret part are masked, or the whole of a
+  shorter one. Database replies leave keys shorter than that alone: a query can
+  repeat a word list, and the mask would show which word is the password, while a
+  database does not repeat the password it was given.
 
 ## Invariants (additions to CONTEXT.md)
 
