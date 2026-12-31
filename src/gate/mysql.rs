@@ -486,6 +486,7 @@ fn session(ctx: &Ctx, patterns: &Patterns, local: &Local, s: TcpStream) -> io::R
     let mut f = Packets {
         up_left: 0,
         down_left: 0,
+        down_goes_on: false,
         last_seq: 0,
         goes_on: false,
         change: None,
@@ -804,6 +805,8 @@ struct Packets<'a> {
     /// Bytes left of the current packet, each way.
     up_left: usize,
     down_left: usize,
+    /// The server is inside a message, or a packet's header.
+    down_goes_on: bool,
     last_seq: u8,
     /// The agent's last packet had the greatest length there is, so the next
     /// one goes on with its message.
@@ -815,6 +818,14 @@ struct Packets<'a> {
 
 fn packet_len(b: &[u8]) -> usize {
     u32::from_le_bytes([b[0], b[1], b[2], 0]) as usize
+}
+
+/// A client changes user when it has read the whole answer to its last command.
+/// One that does not wait would have the gate take the rest of that answer, say
+/// a text the agent selected, for the server's request for the password. And the
+/// server could be reading what the gate then sends into a table (`LOAD DATA`).
+fn mid_answer() -> io::Error {
+    io::Error::other("a change of user in the middle of an answer")
 }
 
 impl Filter for Packets<'_> {
@@ -840,6 +851,9 @@ impl Filter for Packets<'_> {
                 if len > LOGIN_PACKET {
                     return Err(io::Error::other("too long a change of user"));
                 }
+                if self.down_left > 0 || self.down_goes_on {
+                    return Err(mid_answer());
+                }
                 if let Some(whole) = b.get(4..4 + len) {
                     self.change = Some(whole.to_vec());
                     at += 4 + len;
@@ -857,6 +871,9 @@ impl Filter for Packets<'_> {
     }
 
     fn down(&mut self, from: &mut Vec<u8>, to: &mut Vec<u8>) -> io::Result<()> {
+        if self.change.is_some() && !from.is_empty() {
+            return Err(mid_answer());
+        }
         let mut at = 0;
         while at < from.len() {
             if self.down_left > 0 {
@@ -869,9 +886,11 @@ impl Filter for Packets<'_> {
             }
             let b = &from[at..];
             if b.len() < 4 {
+                self.down_goes_on = true;
                 break;
             }
             self.down_left = packet_len(b);
+            self.down_goes_on = self.down_left == 0xff_ffff;
             to.extend_from_slice(&b[..4]);
             at += 4;
         }
@@ -1062,6 +1081,59 @@ mod tests {
         assert_eq!(c.read().unwrap()[0], 0);
         assert_eq!(c.seq, 4);
         assert_eq!(server.join().unwrap(), b"\x03select 1");
+    }
+
+    /// A text the agent selects can look like a request for the password.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_answer_still_under_way_is_not_taken_for_a_login_step() {
+        for early in [false, true] {
+            let url = "mysql://app@127.0.0.1:PORT/shop";
+            let (gate, server) = start(url, CARRIED, move |mut c| {
+                c.read().unwrap();
+                c.write(&[0, 0, 0, 2, 0, 0, 0]).unwrap();
+                c.read().unwrap();
+                let forged = switch(NATIVE, &[b'n'; CHALLENGE]);
+                let len = [forged.len() as u8, 0, 0, 1];
+                let row = [&len[..], &forged].concat();
+                // The row is one packet, and holds what looks like another.
+                let head = [row.len() as u8, 0, 0, 1];
+                if early {
+                    c.s.write_all(&head).unwrap();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                if !early {
+                    c.s.write_all(&head[..2]).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    let _ = c.s.write_all(&head[2..]);
+                }
+                let _ = c.s.write_all(&row);
+                everything(c)
+            });
+            let mut c = agent_at(gate);
+            let g = Greeting::parse(&c.read().unwrap()).unwrap();
+            c.write(&login(STAND_IN, SHA2, &g.challenge)).unwrap();
+            c.read().unwrap();
+            c.read().unwrap();
+            c.seq = 0;
+            c.write(b"\x03select it").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(if early {
+                100
+            } else {
+                400
+            }));
+            c.seq = 0;
+            c.write(b"\x11me\0\0\0\x2d\0mysql_native_password\0")
+                .unwrap();
+            if early {
+                c.s.read_exact(&mut [0; 4]).unwrap();
+            }
+            if let Ok(b) = c.read() {
+                let fresh = &b[1 + NATIVE.len() + 1..][..CHALLENGE];
+                let _ = c.write(&prove(NATIVE, STAND_IN.as_bytes(), fresh).unwrap());
+            }
+            assert_eq!(server.join().unwrap(), b"", "early: {early}");
+        }
     }
 
     /// As a server checks it: from the double hash, never seeing the password.
