@@ -104,6 +104,7 @@ fn main() {
                 Verb::Uninstall => commands::cmd_uninstall(&paths, &args),
                 Verb::Update => vaulted_agent::update::cmd_update(&args),
                 Verb::Run => launch::run(&paths, &args, prompt_auth),
+                Verb::Gate => vaulted_agent::gate::serve::cmd(&args),
                 Verb::EditManifest => commands::cmd_edit_manifest(&paths, &args),
                 Verb::Pick => pick(
                     &paths,

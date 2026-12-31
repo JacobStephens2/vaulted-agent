@@ -1,0 +1,378 @@
+//! Secrets in, keyring and child environment out. No sockets: a database
+//! binding is returned as a [`Local`] for `serve` to open, and the port it gets
+//! is filled into the environment afterwards.
+
+use std::collections::{BTreeMap, HashMap};
+
+use super::conf::{split_url, Bind, GateConf};
+use super::core::{Keyring, Scheme, Slot};
+use crate::error::{Error, Result};
+use crate::secret::SecretValue;
+
+/// A listener the session needs, and the variables that must name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Local {
+    pub var: String,
+    pub bind: Bind,
+    pub stand_in: String,
+    /// The secret was a whole URL, so the variable gets a URL back.
+    pub was_url: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct Plan {
+    pub ring: Keyring,
+    pub env: BTreeMap<String, String>,
+    /// Database and cache listeners.
+    pub locals: Vec<Local>,
+    /// Variables that hold an ssh private key, with where each may sign in.
+    pub ssh: Vec<(String, Bind)>,
+    pub notes: Vec<String>,
+}
+
+/// Build the session. `random` returns that many random hex characters.
+pub fn plan(
+    secrets: &HashMap<String, SecretValue>,
+    literals: &[String],
+    aliases: &[(String, String)],
+    conf: &GateConf,
+    random: &mut dyn FnMut(usize) -> String,
+) -> Result<Plan> {
+    let mut p = Plan::default();
+    let mut unbound = Vec::new();
+    let mut names: Vec<_> = secrets.keys().collect();
+    names.sort();
+    for var in names {
+        let value = secrets[var].expose();
+        if value.is_empty() || conf.open.contains(var) || literals.contains(var) {
+            p.env.insert(var.clone(), value.to_string());
+            continue;
+        }
+        let stand_in = stand_in(value, random);
+        // A URL that carries its own password says where it belongs.
+        if let Some((scheme, _)) = value.split_once("://") {
+            if let Ok((bind, Some(password))) = split_url(value) {
+                match bind.dest.scheme {
+                    Scheme::Postgres | Scheme::Mysql | Scheme::Redis => {
+                        p.ring.add(
+                            var,
+                            stand_in.clone().into_bytes(),
+                            password.into_bytes(),
+                            vec![bind.dest.clone()],
+                            vec![Slot::Login],
+                        );
+                        p.locals.push(Local {
+                            var: var.clone(),
+                            bind,
+                            stand_in,
+                            was_url: Some(scheme.to_string()),
+                        });
+                        continue;
+                    }
+                    Scheme::Https => {
+                        let user = bind.user.clone().unwrap_or_default();
+                        p.env.insert(
+                            var.clone(),
+                            value.replacen(
+                                value
+                                    .split_once("://")
+                                    .and_then(|(_, r)| r.split_once('@'))
+                                    .map(|(a, _)| a)
+                                    .unwrap_or_default(),
+                                &format!("{user}:{stand_in}"),
+                                1,
+                            ),
+                        );
+                        p.ring.add(
+                            var,
+                            stand_in.into_bytes(),
+                            password.into_bytes(),
+                            vec![bind.dest],
+                            bind.slots,
+                        );
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let binds = conf.binds_for(var);
+        if binds.is_empty() {
+            unbound.push(var.clone());
+        }
+        let mut slots: Vec<Slot> = Vec::new();
+        for b in &binds {
+            for s in &b.slots {
+                if !slots.contains(s) {
+                    slots.push(s.clone());
+                }
+            }
+            match b.dest.scheme {
+                Scheme::Ssh => p.ssh.push((var.clone(), b.clone())),
+                Scheme::Postgres | Scheme::Mysql | Scheme::Redis => p.locals.push(Local {
+                    var: var.clone(),
+                    bind: b.clone(),
+                    stand_in: stand_in.clone(),
+                    was_url: None,
+                }),
+                _ => {}
+            }
+        }
+        // Slots are kept per destination: a header allowed at one host is not
+        // thereby allowed at another.
+        if binds.len() <= 1 {
+            let dests = binds.iter().map(|b| b.dest.clone()).collect();
+            p.ring.add(
+                var,
+                stand_in.clone().into_bytes(),
+                value.as_bytes().to_vec(),
+                dests,
+                slots,
+            );
+        } else {
+            for b in &binds {
+                p.ring.add(
+                    var,
+                    stand_in.clone().into_bytes(),
+                    value.as_bytes().to_vec(),
+                    vec![b.dest.clone()],
+                    b.slots.clone(),
+                );
+            }
+        }
+        p.env.insert(var.clone(), stand_in);
+    }
+    if !unbound.is_empty() {
+        p.notes.push(format!(
+            "no known service for {}: the agent gets a stand-in that works nowhere. \
+             Name the service in gate.conf (bind = NAME = https://host), or list it under open = if it is not a secret.",
+            unbound.join(", ")
+        ));
+    }
+    for (target, source) in aliases {
+        if !secrets.contains_key(source) {
+            return Err(Error::Message(format!(
+                "alias {target} = {source}: source is not in the resolved manifest"
+            )));
+        }
+    }
+    Ok(p)
+}
+
+/// Fill in what needed a port: the address of each database listener. Then
+/// apply aliases, which copy the finished value (never a key).
+pub fn finish(p: &mut Plan, ports: &[u16], aliases: &[(String, String)]) {
+    for (l, port) in p.locals.iter().zip(ports) {
+        let user = l.bind.user.clone().unwrap_or_default();
+        if let Some(scheme) = &l.was_url {
+            // The gate speaks TLS to the server; the last step is loopback.
+            let scheme = if scheme == "rediss" { "redis" } else { scheme };
+            let query = local_query(l.bind.dest.scheme, &l.bind.query);
+            let url = format!(
+                "{scheme}://{}:{}@127.0.0.1:{port}/{}{query}",
+                pct(&user),
+                l.stand_in,
+                l.bind.path
+            );
+            p.env.insert(l.var.clone(), url);
+            continue;
+        }
+        let set: Vec<(String, String)> = match l.bind.dest.scheme {
+            Scheme::Postgres if l.var == "PGPASSWORD" => vec![
+                ("PGHOST".into(), "127.0.0.1".into()),
+                ("PGPORT".into(), port.to_string()),
+                ("PGUSER".into(), user),
+                ("PGDATABASE".into(), l.bind.path.clone()),
+                ("PGSSLMODE".into(), "disable".into()),
+            ],
+            Scheme::Mysql if l.var == "MYSQL_PWD" => vec![
+                ("MYSQL_HOST".into(), "127.0.0.1".into()),
+                ("MYSQL_TCP_PORT".into(), port.to_string()),
+            ],
+            // DB_PASSWORD, DB_PASS, DBPASSWORD -> DB_HOST, DB_PORT
+            _ => ["PASSWORD", "PASSWD", "PASS", "PWD"]
+                .iter()
+                .find_map(|s| l.var.strip_suffix(s))
+                .map(|stem| {
+                    vec![
+                        (format!("{stem}HOST"), "127.0.0.1".into()),
+                        (format!("{stem}PORT"), port.to_string()),
+                    ]
+                })
+                .unwrap_or_default(),
+        };
+        p.env.extend(set.into_iter().filter(|(_, v)| !v.is_empty()));
+    }
+    for (target, source) in aliases {
+        if let Some(v) = p.env.get(source).cloned() {
+            p.env.insert(target.clone(), v);
+        }
+    }
+}
+
+/// Query options that describe TLS to the server are the gate's business now.
+fn local_query(scheme: Scheme, query: &str) -> String {
+    let mut keep: Vec<&str> = query
+        .split('&')
+        .filter(|kv| {
+            let k = kv
+                .split('=')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            !k.is_empty()
+                && !k.starts_with("ssl")
+                && !k.starts_with("tls")
+                && k != "channel_binding"
+        })
+        .collect();
+    if scheme == Scheme::Postgres {
+        keep.push("sslmode=disable");
+    }
+    if keep.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", keep.join("&"))
+    }
+}
+
+fn pct(s: &str) -> String {
+    s.bytes()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || b"-_.~".contains(&c) {
+                (c as char).to_string()
+            } else {
+                format!("%{c:02X}")
+            }
+        })
+        .collect()
+}
+
+/// Public prefixes that programs check before they will use a key. Keeping one
+/// tells the agent only which service issued the key, which the variable name
+/// says already. Longest first.
+const PREFIXES: &[(&str, usize)] = &[
+    ("sk-ant-api03-", 95),
+    ("sk-ant-oat01-", 95),
+    ("sk-ant-", 95),
+    ("sk-proj-", 148),
+    ("sk-svcacct-", 148),
+    ("sk-or-v1-", 64),
+    ("sk-", 48),
+    ("github_pat_", 82),
+    ("ghp_", 36),
+    ("gho_", 36),
+    ("ghs_", 36),
+    ("ghu_", 36),
+    ("glpat-", 20),
+    ("xoxb-", 50),
+    ("xoxp-", 50),
+    ("xapp-", 50),
+    ("sk_live_", 99),
+    ("sk_test_", 99),
+    ("rk_live_", 99),
+    ("rk_test_", 99),
+    ("AIza", 35),
+    ("npm_", 36),
+    ("pypi-", 150),
+    ("hf_", 34),
+    ("SG.", 66),
+    ("dop_v1_", 64),
+    ("xai-", 80),
+    ("gsk_", 52),
+    ("pplx-", 48),
+    ("r8_", 37),
+    ("AKIA", 16),
+];
+
+/// A random stand-in. Its length depends on the public prefix alone, so it says
+/// nothing about the key.
+fn stand_in(value: &str, random: &mut dyn FnMut(usize) -> String) -> String {
+    for (prefix, tail) in PREFIXES {
+        if value.starts_with(prefix) {
+            return format!("{prefix}{}", random((*tail).max(32)));
+        }
+    }
+    format!("va{}", random(40))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secrets(pairs: &[(&str, &str)]) -> HashMap<String, SecretValue> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), SecretValue::new(*v)))
+            .collect()
+    }
+
+    fn run(pairs: &[(&str, &str)], conf: &str, aliases: &[(String, String)]) -> Plan {
+        let mut n = 0;
+        let mut random = |len: usize| {
+            n += 1;
+            format!("{n:0len$x}")
+        };
+        let conf = GateConf::parse(conf).unwrap();
+        let mut p = plan(&secrets(pairs), &[], aliases, &conf, &mut random).unwrap();
+        let ports: Vec<u16> = (0..p.locals.len()).map(|i| 7000 + i as u16).collect();
+        finish(&mut p, &ports, aliases);
+        p
+    }
+
+    #[test]
+    fn no_key_reaches_the_environment() {
+        let keys = [
+            ("OPENAI_API_KEY", "sk-proj-REALREALREAL"),
+            (
+                "DATABASE_URL",
+                "postgres://app:R3al%2Fpw@db.internal/app?sslmode=require&x=1",
+            ),
+            ("DB_PASSWORD", "R3al-pw-2"),
+            ("MYSTERY", "R3al-mystery"),
+        ];
+        let p = run(
+            &keys,
+            "bind = DB_PASSWORD = mysql://app@db2.internal/app",
+            &[("ALSO".into(), "OPENAI_API_KEY".into())],
+        );
+        for v in p.env.values() {
+            assert!(!v.contains("REAL") && !v.contains("R3al"), "{v}");
+        }
+        assert!(p.env["OPENAI_API_KEY"].starts_with("sk-proj-"));
+        assert_eq!(p.env["ALSO"], p.env["OPENAI_API_KEY"]);
+        // Locals keep name order: DATABASE_URL, then DB_PASSWORD.
+        let url = &p.env["DATABASE_URL"];
+        assert!(
+            url.starts_with("postgres://app:va")
+                && url.ends_with("@127.0.0.1:7000/app?x=1&sslmode=disable"),
+            "{url}"
+        );
+        assert_eq!(
+            (p.env["DB_HOST"].as_str(), p.env["DB_PORT"].as_str()),
+            ("127.0.0.1", "7001")
+        );
+        assert!(p.notes[0].contains("MYSTERY"));
+    }
+
+    #[test]
+    fn open_and_empty_values_pass_as_they_are() {
+        let p = run(
+            &[("REGION", "eu-west-1"), ("EMPTY", "")],
+            "open = REGION",
+            &[],
+        );
+        assert_eq!(p.env["REGION"], "eu-west-1");
+        assert_eq!(p.env["EMPTY"], "");
+        assert!(p.notes.is_empty());
+    }
+
+    #[test]
+    fn a_stand_in_says_nothing_about_the_length_of_the_key() {
+        let mut r = |n: usize| "0".repeat(n);
+        assert_eq!(
+            stand_in("ab", &mut r).len(),
+            stand_in(&"x".repeat(500), &mut r).len()
+        );
+    }
+}

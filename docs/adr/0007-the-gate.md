@@ -1,0 +1,60 @@
+# 0007: the gate - agents use keys and never hold them
+
+Status: accepted. Applies when `gate_user` is set in `defaults.conf`.
+
+## Context
+
+Until now vaulted-agent kept secrets off the disk and gave them to the agent in
+its environment. The agent's account, and anything running as it, could read
+every one (`env`, `/proc/PID/environ`, the Manager token in `op.env`). The README
+called this unavoidable, and privilege separation "the shape to build".
+
+## Decision
+
+A third account, the **gate account**, owns the token files, resolves the
+Manifest and holds the keys in memory. The launcher starts one gate per launch
+(`sudo -u GATE vaulted-agent gate serve HARNESS`), receives **stand-ins** and
+loopback addresses, and execs the agent with those. The gate puts the key in at
+the last step, towards the service it is bound to, and ends with the agent.
+
+- **No daemon.** One session per launch, watched by pid. Nothing to supervise,
+  and two agents never share a gate.
+- **All or nothing.** With `gate_user` set there is no ungated Harness. One would
+  need the Manager token readable by the agent's account, which gives away the
+  rest.
+- **Bound by destination.** A key works at the hosts named for it in `gate.conf`
+  or in the built-in table, only in a header or login step that exists to carry
+  a key. A key with no known service gets a stand-in that works nowhere, and
+  the launch says so. It does not fall back to handing over the key.
+- **Own process for the key, small pure core for the rule.** `src/gate/core.rs`
+  decides where a key may go. It has no I/O so that it can be proved.
+- **Replies are scrubbed** of the key and its common encodings, because services
+  echo requests.
+
+## Invariants (additions to CONTEXT.md)
+
+1. No key of a gated launch is ever in the agent account's environment, argv,
+   files or memory. A Manager token typed at the prompt passes through the
+   launcher before the agent exists, and nowhere else.
+2. Everything that decides where a key goes (`defaults.conf`, `gate.conf`, the
+   Harness, the Manifest) must be unwritable by the agent account. The gate
+   checks this itself, each launch.
+3. The gate connects a key to a host only after TLS has verified that host.
+4. An account that can become root or the gate account is refused as an agent.
+
+## What this does not do
+
+It stops theft, not misuse: an agent can still ask the service to do anything the
+key allows, for as long as it runs. A service that returns the key transformed
+(reversed, encrypted) is beyond scrubbing. Logins the agent creates and stores
+itself are its own.
+
+## Rejected
+
+- **A shared daemon**: something to install, supervise and attack, and sessions
+  would share stand-ins.
+- **Same-account gate with ptrace protection**: the agent's account could still
+  read the token file, or start its own resolver.
+- **Network-level redirection (iptables, a network namespace)**: needs root per
+  launch and has no equivalent on macOS. Programs that ignore the proxy settings
+  reach the service with a stand-in, which fails closed.

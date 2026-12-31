@@ -11,6 +11,7 @@ pub mod defaults;
 pub mod env_scrub;
 pub mod error;
 mod file_replace;
+pub mod gate;
 mod harness_sync;
 pub mod inventory;
 pub mod launch;
