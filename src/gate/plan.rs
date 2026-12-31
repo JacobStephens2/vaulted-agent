@@ -679,15 +679,17 @@ mod tests {
 
     #[test]
     fn a_refusal_fits_a_mysql_message() {
+        let var = "ANALYTICS_DATABASE_PASSWORD";
         let user = format!("the user {}", "u".repeat(32));
-        let flaw = "ANALYTICS_DATABASE_PASSWORD has fewer than 16 characters";
-        let better = "use a long random password with scram-sha-256";
-        let text = refusal("ANALYTICS_DATABASE_PASSWORD", &user, flaw, better);
-        assert!(
-            text.len() + "vaulted-agent gate: ".len() < 512,
-            "{}",
-            text.len()
-        );
+        let flaw = format!("{var} has fewer than 16 characters");
+        let better = "a long random password with scram-sha-256";
+        for text in [
+            refusal(var, &user, &flaw, better),
+            weak(var, "is stored as md5, which logs in as it is", better),
+        ] {
+            let all = text.len() + "vaulted-agent gate: ".len();
+            assert!(all < 512, "{all}");
+        }
     }
 
     #[test]
