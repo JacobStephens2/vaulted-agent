@@ -768,7 +768,7 @@ fn to_agent(
                 agent.write_all(&buf[sent..body])?;
                 sent = body;
                 at = body;
-                long = Some((len - 4, Scrubber::new(patterns)));
+                long = Some((len - 4, Scrubber::whole(patterns)));
             } else if end <= have {
                 match kind {
                     b'K' => live.learn(&buf[body..end]),

@@ -434,6 +434,46 @@ fn a_reply_can_begin_before_the_request_ends() {
 }
 
 #[test]
+fn a_key_broken_over_lines_does_not_get_out_at_a_pause() {
+    let r = rig(|head, s| {
+        // Other text before the key, so its first line is not a token alone.
+        let mut lines = String::from("the key: sk-proj-");
+        for piece in SECRET.as_bytes().chunks(10) {
+            lines += std::str::from_utf8(piece).unwrap();
+            lines += "\r\n    ";
+        }
+        let (n, first) = (lines.len(), lines.find('\n').unwrap() + 1);
+        let folded = lines.trim_end();
+        let start = match head.split(' ').nth(1).unwrap() {
+            "/length" => format!("Content-Length: {n}\r\n\r\n"),
+            "/chunk" => format!("Transfer-Encoding: chunked\r\n\r\n{n:x}\r\n"),
+            _ => format!("X-Folded: {folded}\r\nContent-Length: {n}\r\n\r\n"),
+        };
+        let (a, b) = lines.split_at(first);
+        write!(s, "HTTP/1.1 200 OK\r\n{start}{a}").unwrap();
+        s.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        write!(s, "{b}").unwrap();
+        if start.contains("chunked") {
+            write!(s, "\r\n0\r\n\r\n").unwrap();
+        }
+    });
+    for path in ["/length", "/chunk", "/folded"] {
+        let got = r.talk(&format!(
+            "GET {path} HTTP/1.1\r\nHOST\r\nConnection: close\r\n\r\n"
+        ));
+        for piece in SECRET.as_bytes().chunks(10).filter(|p| p.len() == 10) {
+            let piece = std::str::from_utf8(piece).unwrap();
+            assert!(!got.contains(piece), "{path}: {got}");
+        }
+        let masked = got.contains("sk-proj-**********\r\n    **********\r\n");
+        // A folded header is refused.
+        let refused = path == "/folded" && got.starts_with("HTTP/1.1 502 ");
+        assert!(masked || refused, "{path}: {got}");
+    }
+}
+
+#[test]
 fn a_compressed_or_broken_reply_is_refused() {
     let r = rig(|head, s| {
         let _ = match head.split(' ').nth(1).unwrap() {

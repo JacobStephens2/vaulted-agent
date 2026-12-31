@@ -40,6 +40,7 @@ pub mod serve;
 pub mod setup;
 mod ssh;
 mod url;
+mod wrap;
 
 use std::sync::Arc;
 

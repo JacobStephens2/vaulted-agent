@@ -49,6 +49,17 @@ impl Body {
         self.state == State::Done
     }
 
+    /// Is it certain that content or the end follows, without anything new
+    /// happening at the sender? `rest` is what has not been read yet.
+    pub fn more(&self, rest: &[u8]) -> bool {
+        match self.state {
+            State::Length(_) | State::ChunkData(_) | State::Trailers => true,
+            State::ChunkEnd => rest.len() > 2,
+            State::ChunkSize => !rest.is_empty(),
+            State::UntilClose | State::Done => false,
+        }
+    }
+
     /// Move content from the front of `input` to `out`. Stops at the end of
     /// the body and leaves whatever follows it in `input`.
     pub fn read(&mut self, input: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<(), Bad> {

@@ -40,6 +40,11 @@ reject each one.
   lines. `scrub.rs` also chooses the patterns: which pieces of a key to look
   for, and their base64, hex and JSON forms. Tests cover both files. One escapes
   random keys in random ways with encoders of its own and compares every byte.
+- `wrap.rs`, which puts text together that was broken over lines, and hex that was
+  printed in groups, for a second run of the proved matcher. What it finds is
+  added to what the first run masked, so a mistake in it cannot uncover that. A
+  test breaks random keys at random places, splits the text at random, and
+  compares every byte.
 - Whoever calls them: that TLS verified the host asked about, and that replies
   do go through the scrubber.
 
@@ -48,6 +53,6 @@ reject each one.
 - That the code ends. Every loop has a counter that goes one way to a fixed end.
 - That every way to write a key is known. A key that is escaped in two different
   ways, one on top of the other (`%252F`), or has more than 7 backslashes before
-  a character, is not found.
+  a character, is not found. ADR 0007 lists what stays open for keys in pieces.
 - That timing gives nothing away. The code is built so that a nearly right guess
   takes as long as a wrong one; a test measures it (`near_miss` in `scrub.rs`).

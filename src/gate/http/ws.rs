@@ -35,7 +35,7 @@ impl<'p> Frames<'p> {
     pub fn new(patterns: &'p Patterns) -> Self {
         Frames {
             patterns,
-            scrub: Scrubber::new(patterns),
+            scrub: Scrubber::whole(patterns),
             state: State::Header,
             fed: 0,
             back: 0,

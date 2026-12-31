@@ -565,6 +565,7 @@ impl Relay<'_> {
                 if let Some(gzip) = gzip {
                     data = gzip.unpack(&data, last).map_err(|_| Stop::Cut)?;
                 }
+                scrub.more(body.more(&self.from_up));
                 let mut clean = scrub.push(&data);
                 if last {
                     clean.extend(scrub.finish());
