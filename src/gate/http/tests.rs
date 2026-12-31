@@ -8,7 +8,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConnection, StreamOwned};
 
-use super::range::{narrow, widen, Cut, Part};
+use super::range::{cuts_a_key, narrow, widen, Cut, Part};
 use super::ws::Frames;
 use super::*;
 use crate::gate::conf::parse_bind;
@@ -589,6 +589,29 @@ fn ranges_that_cannot_be_cut_back_are_not_asked_for() {
     assert!(narrow(part, &mut reply("bytes 1000-1009/5000")).is_err());
     assert!(narrow(part, &mut reply("bytes 872-1005/5000")).is_err());
     assert!(narrow(part, &mut reply("bytes 872-1137/5000")).is_ok());
+}
+
+#[test]
+fn a_key_in_pieces_is_refused_whatever_was_asked() {
+    let h = |n: &str, v: &str| vec![(n.to_string(), v.as_bytes().to_vec())];
+    let pieces = h("Content-Type", " Multipart/ByteRanges; boundary=x");
+    let one = Part::From(0, Some(1));
+    for (status, asked) in [(206, None), (206, Some(one)), (200, None)] {
+        assert!(cuts_a_key(status, asked, &pieces));
+    }
+    assert!(cuts_a_key(206, None, &h("Content-Range", "bytes 0-1/58")));
+    assert!(!cuts_a_key(
+        206,
+        Some(one),
+        &h("Content-Range", "bytes 0-1/58")
+    ));
+    // Rows of a table, as PostgREST counts them.
+    assert!(!cuts_a_key(206, None, &h("Content-Range", "0-24/300")));
+    assert!(!cuts_a_key(
+        200,
+        None,
+        &h("Content-Type", "multipart/mixed")
+    ));
 }
 
 #[test]
