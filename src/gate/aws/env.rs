@@ -47,28 +47,41 @@ fn split(var: &str) -> Option<(&str, Part)> {
 
 /// Every place the key of `var` may go. The parts of an AWS login go where its
 /// secret goes, so one `bind =` line for the secret is enough for all three.
+///
+/// As everywhere, lines in `gate.conf` take the place of the built-in hosts. The
+/// exception is a line for a Kubernetes cluster (`aws://HOST/NAME`): it is one
+/// more place, and who adds it does not mean to give up AWS.
 pub fn binds(var: &str, conf: &GateConf) -> Vec<Bind> {
     let part = split(var);
     let secrets = ENDINGS.iter().filter(|(_, p)| *p == Part::Secret);
     let mut binds = match part {
-        Some((stem, _)) if !conf.binds.contains_key(var) => {
-            match secrets
-                .clone()
-                .find_map(|(end, _)| conf.binds.get(&format!("{stem}{end}")))
-            {
-                Some(b) => b
+        Some((stem, _)) => {
+            let set = conf.binds.get(var).or_else(|| {
+                let mut lines = secrets.map(|(end, _)| conf.binds.get(&format!("{stem}{end}")));
+                lines.find_map(|b| b)
+            });
+            let mut binds = match set {
+                // Another line for the secret is not about its ID.
+                Some(b) if !conf.binds.contains_key(var) => b
                     .iter()
                     .filter(|b| b.dest.scheme == Scheme::Aws)
                     .cloned()
                     .collect(),
-                None if stem.ends_with("AWS_") => HOSTS
-                    .iter()
-                    .filter_map(|u| split_url(u).ok().map(|(b, _)| b))
-                    .collect(),
-                None => conf.binds_for(var),
+                Some(b) => b.clone(),
+                None => Vec::new(),
+            };
+            let only_clusters = binds
+                .iter()
+                .all(|b| b.dest.scheme == Scheme::Aws && !b.path.is_empty());
+            if stem.ends_with("AWS_") && only_clusters && (set.is_none() || !binds.is_empty()) {
+                let hosts = HOSTS.iter().filter_map(|u| split_url(u).ok());
+                binds.extend(hosts.map(|(b, _)| b));
+            } else if set.is_none() {
+                binds = conf.binds_for(var);
             }
+            binds
         }
-        _ => conf.binds_for(var),
+        None => conf.binds_for(var),
     };
     // Only a secret may be used to sign, and only an ID or a token may be put
     // into a request. Mixed up, the secret itself could be sent.

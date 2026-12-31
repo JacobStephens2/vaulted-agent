@@ -1,4 +1,42 @@
 {
+ "CodeCommit password": {
+  "body": "",
+  "host": "git-codecommit.us-east-1.amazonaws.com",
+  "method": "GET",
+  "sent": {
+   "headers": {
+    "Authorization": "Basic QVNJQTAxMjM0NTY3ODlBQkNERUYldmEwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3OjIwMjYwMTAyVDAzMDQwNVozNmZhMjk5YjYwZDQ1MGNmYjI1NmQxYjMxMjQ5ODM1Yzc4YmI0MWZjM2Q5ZjY4YTY3NjFmMjlmMDdjNjQ3ZmQx",
+    "Host": "git-codecommit.us-east-1.amazonaws.com"
+   },
+   "target": "/v1/repos/my-repo/info/refs?service=git-upload-pack"
+  },
+  "want": {
+   "headers": {
+    "Authorization": "Basic QVNJQUlPU0ZPRE5ON0VYQU1QTEUlRndvR1pYSXZZWGR6RVhBTVBMRS8rdG9rZW49PToyMDI2MDEwMlQwMzA0MDVaNDA4MWJhNmVhNmYyMWNjYjBkZDU5ZTAyM2YxZTI5ZTc0YWUwNTY5ODE0ZDlhNzA1OTdjMjYyOTc3OTJhOTFiNQ==",
+    "Host": "git-codecommit.us-east-1.amazonaws.com"
+   },
+   "target": "/v1/repos/my-repo/info/refs?service=git-upload-pack"
+  }
+ },
+ "EKS token": {
+  "body": "",
+  "host": "0a1b.gr7.us-east-1.eks.amazonaws.com",
+  "method": "GET",
+  "sent": {
+   "headers": {
+    "Authorization": "Bearer k8s-aws-v1.aHR0cHM6Ly9zdHMudXMtZWFzdC0xLmFtYXpvbmF3cy5jb20vP0FjdGlvbj1HZXRDYWxsZXJJZGVudGl0eSZWZXJzaW9uPTIwMTEtMDYtMTUmWC1BbXotQWxnb3JpdGhtPUFXUzQtSE1BQy1TSEEyNTYmWC1BbXotQ3JlZGVudGlhbD1BU0lBMDEyMzQ1Njc4OUFCQ0RFRiUyRjIwMjYwMTAyJTJGdXMtZWFzdC0xJTJGc3RzJTJGYXdzNF9yZXF1ZXN0JlgtQW16LURhdGU9MjAyNjAxMDJUMDMwNDA1WiZYLUFtei1FeHBpcmVzPTYwJlgtQW16LVNpZ25lZEhlYWRlcnM9aG9zdCUzQngtazhzLWF3cy1pZCZYLUFtei1TZWN1cml0eS1Ub2tlbj12YTAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1NjcmWC1BbXotU2lnbmF0dXJlPWQzYThiMzFhMjUzODdjM2JlOWMwYjEyNmNkNGE4NThiNjYzNDJiYTFlMTQ3MDRmYTA0YTBjNjg3YjUwMjEyMGE",
+    "Host": "0a1b.gr7.us-east-1.eks.amazonaws.com"
+   },
+   "target": "/api/v1/pods?limit=500"
+  },
+  "want": {
+   "headers": {
+    "Authorization": "Bearer k8s-aws-v1.aHR0cHM6Ly9zdHMudXMtZWFzdC0xLmFtYXpvbmF3cy5jb20vP0FjdGlvbj1HZXRDYWxsZXJJZGVudGl0eSZWZXJzaW9uPTIwMTEtMDYtMTUmWC1BbXotQWxnb3JpdGhtPUFXUzQtSE1BQy1TSEEyNTYmWC1BbXotQ3JlZGVudGlhbD1BU0lBSU9TRk9ETk43RVhBTVBMRSUyRjIwMjYwMTAyJTJGdXMtZWFzdC0xJTJGc3RzJTJGYXdzNF9yZXF1ZXN0JlgtQW16LURhdGU9MjAyNjAxMDJUMDMwNDA1WiZYLUFtei1FeHBpcmVzPTYwJlgtQW16LVNpZ25lZEhlYWRlcnM9aG9zdCUzQngtazhzLWF3cy1pZCZYLUFtei1TZWN1cml0eS1Ub2tlbj1Gd29HWlhJdllYZHpFWEFNUExFJTJGJTJCdG9rZW4lM0QlM0QmWC1BbXotU2lnbmF0dXJlPTUyNmZiYjExMmZmYzFjNmFiMDM1OGM4MDhjNzA2OWFkOWRjYzJlNTQxOTFkMjE5MGE0NWU2ZGJjNjEzMDY4ZjE",
+    "Host": "0a1b.gr7.us-east-1.eks.amazonaws.com"
+   },
+   "target": "/api/v1/pods?limit=500"
+  }
+ },
  "JSON service, body hashed": {
   "body": "{\"TableName\":\"t\"}",
   "host": "dynamodb.us-east-1.amazonaws.com",
