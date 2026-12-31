@@ -1076,7 +1076,7 @@ impl Filter for Packets<'_> {
 mod tests {
     #[cfg(target_os = "linux")]
     use super::super::relay::tests::KEY;
-    use super::super::relay::tests::{me, session as gate_session, session_of, STAND_IN};
+    use super::super::relay::tests::{me, session as gate_session, STAND_IN};
     use super::*;
 
     const SERVER: &[u8] = b"8.0.1-test";
@@ -1390,7 +1390,8 @@ mod tests {
             let [admin, other] = ["admin@127.0.0.1:PORT", other]
                 .map(|u| format!("mysql://{u}").replace("PORT", &port));
             let conf = "resolve = db.example = 127.0.0.1\nresolve = far.example = 10.9.8.7";
-            let (ctx, all) = session_of(&[&admin, &other], conf, me() + 1);
+            let (ctx, all) =
+                super::super::relay::tests::session_of(&[&admin, &other], conf, me() + 1);
             let warning = short(&ctx, &all[0], &all);
             let gate = TcpListener::bind("127.0.0.1:0").unwrap();
             let at = gate.local_addr().unwrap();
