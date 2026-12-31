@@ -12,6 +12,21 @@
 //! offers, less what the gate cannot carry ([`CARRIED`]), and the server is
 //! told what the agent chose.
 //!
+//! The server decides how an account logs in, and so what it gets to see:
+//!
+//! | login                   | shows the server     | used                      |
+//! |-------------------------|----------------------|---------------------------|
+//! | `mysql_native_password` | a proof              | always                    |
+//! | `caching_sha2_password` | a proof, and the key | the proof always, the key |
+//! |                         | if it asks           | in trusted TLS            |
+//! | `sha256_password`       | the key              | in trusted TLS            |
+//! | `mysql_clear_password`  | the key, to pass on  | in trusted TLS, and only  |
+//! |                         | (to LDAP, PAM, ...)  | with                      |
+//! |                         |                      | `require_auth=password`   |
+//!
+//! Trusted is a certificate for the right name, or a server on this machine that
+//! is known not to run as the agent.
+//!
 //! Not covered: a server account may be allowed to read `mysql.user`, where a
 //! hash of the password stands, and SQL can turn any text around.
 
@@ -20,6 +35,7 @@ use std::net::{TcpListener, TcpStream};
 
 use ring::digest;
 
+use super::conf;
 use super::plan::Local;
 use super::relay::{self, Filter, Link, Masker};
 use super::scrub::Patterns;
@@ -40,7 +56,9 @@ const LENENC_AUTH: u32 = 1 << 21;
 /// factors. An option newer than this list is not offered.
 const CARRIED: u32 = (((1 << 26) - 1) | (1 << 27)) & !(1 << 5) & !SSL;
 /// The same for MariaDB's own options (progress, bulk statements, metadata).
-const MARIADB_CARRIED: u32 = 0x3f;
+/// Not bit 1, which puts several commands in one packet: the gate would look at
+/// the first only.
+const MARIADB_CARRIED: u32 = 0x3d;
 
 /// Most a packet may be before the login is done.
 const LOGIN_PACKET: usize = 256 * 1024;
@@ -51,10 +69,25 @@ const SHA2: &str = "caching_sha2_password";
 
 /// Serve one binding on its loopback port until the process ends.
 pub fn serve(ctx: Shared, listener: TcpListener, local: Local) {
+    relay::accept(listener, ctx.agent_uid, handler(ctx, local));
+}
+
+fn handler(ctx: Shared, local: Local) -> impl Fn(TcpStream) + Send + Sync + 'static {
     let patterns = ctx.ring.scrubber_for(&local.bind.dest);
-    relay::accept(listener, move |s| {
-        let _ = session(&ctx, &patterns, &local, s);
-    });
+    move |s| {
+        if waits(&s).unwrap_or(false) {
+            let _ = session(&ctx, &patterns, &local, s);
+        }
+    }
+}
+
+/// Is the client there, waiting for the greeting? Once it has hung up nobody can
+/// tell its account, and it must not make the gate connect to the server.
+fn waits(s: &TcpStream) -> io::Result<bool> {
+    s.set_nonblocking(true)?;
+    let quiet = matches!(s.peek(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+    s.set_nonblocking(false)?;
+    Ok(quiet)
 }
 
 /// Packets of a login: numbered, and small.
@@ -483,15 +516,7 @@ fn session(ctx: &Ctx, patterns: &Patterns, local: &Local, s: TcpStream) -> io::R
         return Ok(());
     }
 
-    let mut f = Packets {
-        up_left: 0,
-        down_left: 0,
-        down_goes_on: false,
-        last_seq: 0,
-        goes_on: false,
-        change: None,
-        mask: Masker::new(patterns),
-    };
+    let mut f = packets(patterns);
     let mut first = Vec::new();
     while let Some(rest) = relay::relay(&mut agent.s, &mut up.s, &mut f, first)? {
         first = rest;
@@ -648,12 +673,19 @@ impl Session<'_> {
         }
     }
 
-    fn db<'s>(&'s self, ask: &'s Ask) -> &'s [u8] {
+    fn db(&self, ask: &Ask) -> Vec<u8> {
         if ask.db.is_empty() {
-            self.local.bind.path.as_bytes()
+            let path = conf::unpercent(&self.local.bind.path);
+            path.unwrap_or_default().into_bytes()
         } else {
-            &ask.db
+            ask.db.clone()
         }
+    }
+
+    /// Has the operator said that this server may have the password in clear?
+    fn may_send_clear(&self) -> bool {
+        let methods = self.local.bind.option("require_auth");
+        methods.is_some_and(|l| l.split(',').any(|m| m == "password"))
     }
 
     /// The login packet: the agent's choices, the binding's account.
@@ -674,7 +706,7 @@ impl Session<'_> {
         b.push(proof.len() as u8);
         b.extend_from_slice(proof);
         if !db.is_empty() {
-            b.extend_from_slice(db);
+            b.extend_from_slice(&db);
             b.push(0);
         }
         if caps & PLUGIN_AUTH != 0 {
@@ -691,7 +723,13 @@ impl Session<'_> {
         let mut plugin = plugin.to_string();
         // An honest server needs three rounds at most.
         for _ in 0..8 {
+            let turn = up.seq;
             let b = up.read()?;
+            // After a change of user, what the server still had to say to an
+            // earlier command could come first. The agent may have chosen it.
+            if up.seq != turn.wrapping_add(1) {
+                break;
+            }
             match b.as_slice() {
                 [0 | 0xff, ..] => return Ok(b),
                 [0xfe, rest @ ..] if !rest.is_empty() => {
@@ -699,8 +737,14 @@ impl Session<'_> {
                     plugin = String::from_utf8_lossy(f.text()).into_owned();
                     let challenge = f.0.strip_suffix(&[0]).unwrap_or(f.0);
                     let answer = match plugin.as_str() {
-                        // The password itself: what the cloud providers use
-                        // for accounts of their own.
+                        "mysql_clear_password" if !self.may_send_clear() => {
+                            return Err(Stop::Said(format!(
+                                "the server asks for the password in clear text, which the \
+                                 binding of {} does not allow. If that is how this server works, \
+                                 add require_auth=password to the binding's URL",
+                                self.local.var
+                            )));
+                        }
                         "mysql_clear_password" | "sha256_password" if tls => {
                             [self.key, &[0]].concat()
                         }
@@ -767,7 +811,7 @@ impl Session<'_> {
         let mut m = vec![0x11];
         m.extend_from_slice(self.user(&ask));
         m.extend_from_slice(&[0, 0]);
-        m.extend_from_slice(self.db(&ask));
+        m.extend_from_slice(&self.db(&ask));
         m.push(0);
         m.extend_from_slice(&ask.charset);
         if caps & PLUGIN_AUTH != 0 {
@@ -814,6 +858,18 @@ struct Packets<'a> {
     /// A `COM_CHANGE_USER` to be answered by [`Session::change_user`].
     change: Option<Vec<u8>>,
     mask: Masker<'a>,
+}
+
+fn packets(patterns: &Patterns) -> Packets<'_> {
+    Packets {
+        up_left: 0,
+        down_left: 0,
+        down_goes_on: false,
+        last_seq: 0,
+        goes_on: false,
+        change: None,
+        mask: Masker::new(patterns),
+    }
 }
 
 fn packet_len(b: &[u8]) -> usize {
@@ -889,6 +945,8 @@ impl Filter for Packets<'_> {
                 self.down_goes_on = true;
                 break;
             }
+            // It is not reading a file, so number 0 is a command again.
+            self.last_seq = 0;
             self.down_left = packet_len(b);
             self.down_goes_on = self.down_left == 0xff_ffff;
             to.extend_from_slice(&b[..4]);
@@ -973,7 +1031,7 @@ mod tests {
         let gate = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = gate.local_addr().unwrap();
         let (ctx, local) = gate_session(&url.replace("PORT", &port.to_string()), me() + 1);
-        std::thread::spawn(move || serve(ctx, gate, local));
+        std::thread::spawn(move || relay::accept(gate, me(), handler(ctx, local)));
         (at, fake)
     }
 
@@ -1029,12 +1087,12 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")] // elsewhere the owner of the server is unknown
     fn the_key_logs_in_and_does_not_come_back() {
-        let url = "mysql://app@127.0.0.1:PORT/shop";
+        let url = "mysql://app@127.0.0.1:PORT/my%20shop";
         let (gate, server) = start(url, CARRIED, |mut c| {
             let ask = Ask::parse(&c.read().unwrap()).unwrap();
             assert_eq!(
                 (ask.user.as_slice(), ask.db.as_slice()),
-                (&b"app"[..], &b"shop"[..])
+                (&b"app"[..], &b"my shop"[..])
             );
             assert_eq!(Some(ask.answer), prove(SHA2, KEY.as_bytes(), THEIRS));
             // This account uses the other method.
@@ -1081,6 +1139,126 @@ mod tests {
         assert_eq!(c.read().unwrap()[0], 0);
         assert_eq!(c.seq, 4);
         assert_eq!(server.join().unwrap(), b"\x03select 1");
+    }
+
+    /// A server hands a clear password on to where it likes.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_password_goes_in_clear_only_on_request_and_in_tls() {
+        for (asked, tls) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut url = "mysql://app@127.0.0.1:PORT/shop?".to_string();
+            url += if tls { "ssl-mode=REQUIRED" } else { "" };
+            url += if asked { "&require_auth=password" } else { "" };
+            let (gate, server) = start(&url, CARRIED | SSL, move |mut c| {
+                let first = c.read().unwrap();
+                if asked && !tls {
+                    // The gate would next try TLS on a connection of its own.
+                    let short = std::time::Duration::from_millis(300);
+                    c.s.set_read_timeout(Some(short)).unwrap();
+                }
+                let mut s = Link::Plain(c.s);
+                if tls {
+                    assert_eq!(first.len(), 32);
+                    let (ctx, _) = gate_session("mysql://127.0.0.1", 0);
+                    let Link::Plain(tcp) = s else { unreachable!() };
+                    s = relay::tls_for_agent(&ctx, tcp).unwrap();
+                }
+                let mut c = Chan { s, seq: c.seq };
+                if tls {
+                    c.read().unwrap();
+                }
+                c.write(&switch("mysql_clear_password", b"")).unwrap();
+                let answer = c.read().unwrap_or_default();
+                let _ = c.write(&[0, 0, 0, 2, 0, 0, 0]);
+                answer
+            });
+            let mut c = agent_at(gate);
+            let g = Greeting::parse(&c.read().unwrap()).unwrap();
+            c.write(&login(STAND_IN, SHA2, &g.challenge)).unwrap();
+            let said = c.read().unwrap();
+            let sent = server.join().unwrap();
+            if asked && tls {
+                assert_eq!((said, sent), (vec![1, 3], [KEY.as_bytes(), &[0]].concat()));
+                continue;
+            }
+            assert_eq!(sent, b"");
+            let said = String::from_utf8_lossy(&said).into_owned();
+            let want = if asked {
+                "in TLS only"
+            } else {
+                "require_auth=password"
+            };
+            assert!(said.contains(want), "{said}");
+        }
+    }
+
+    /// The gate connects to the server first, so not for just anyone.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn another_account_or_a_client_that_left_makes_no_connection() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("mysql://127.0.0.1:{}", server.local_addr().unwrap().port());
+        for left in [false, true] {
+            let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut c = TcpStream::connect(gate.local_addr().unwrap()).unwrap();
+            let (ctx, local) = gate_session(&url, me() + 1);
+            if left {
+                drop(c);
+                handler(ctx, local)(gate.accept().unwrap().0);
+            } else {
+                std::thread::spawn(move || serve(ctx, gate, local));
+                assert_eq!(c.read(&mut [0]).unwrap(), 0);
+            }
+            server.set_nonblocking(true).unwrap();
+            assert!(server.accept().is_err(), "left: {left}");
+        }
+    }
+
+    /// The rest of an answer, in whole packets this time.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_packet_out_of_turn_is_not_taken_for_a_login_step() {
+        let url = "mysql://app@127.0.0.1:PORT/shop";
+        let (gate, server) = start(url, CARRIED, |mut c| {
+            c.read().unwrap();
+            c.write(&[0, 0, 0, 2, 0, 0, 0]).unwrap();
+            c.read().unwrap();
+            assert_eq!(c.read().unwrap()[0], 0x11);
+            c.seq = 5;
+            c.write(&switch(NATIVE, &[b'n'; CHALLENGE])).unwrap();
+            everything(c)
+        });
+        let mut c = agent_at(gate);
+        let g = Greeting::parse(&c.read().unwrap()).unwrap();
+        c.write(&login(STAND_IN, SHA2, &g.challenge)).unwrap();
+        c.read().unwrap();
+        c.read().unwrap();
+        c.seq = 0;
+        c.write(b"\x03select it").unwrap();
+        c.seq = 0;
+        c.write(b"\x11me\0\0\0\x2d\0mysql_native_password\0")
+            .unwrap();
+        let b = c.read().unwrap();
+        let fresh = &b[1 + NATIVE.len() + 1..][..CHALLENGE];
+        c.write(&prove(NATIVE, STAND_IN.as_bytes(), fresh).unwrap())
+            .unwrap();
+        assert_eq!(c.read().unwrap()[0], 0xff);
+        assert_eq!(server.join().unwrap(), b"");
+    }
+
+    #[test]
+    fn number_0_is_a_command_except_in_the_middle_of_a_file() {
+        let (ctx, _) = gate_session("mysql://127.0.0.1", me());
+        for (answered, change) in [(false, false), (true, true)] {
+            let mut f = packets(&ctx.patterns);
+            let mut to = Vec::new();
+            f.up(&mut vec![1, 0, 0, 255, b'x'], &mut to).unwrap();
+            if answered {
+                f.down(&mut vec![1, 0, 0, 0, 0], &mut to).unwrap();
+            }
+            f.up(&mut vec![1, 0, 0, 0, 0x11], &mut to).unwrap();
+            assert_eq!(f.change.is_some(), change);
+        }
     }
 
     /// A text the agent selects can look like a request for the password.

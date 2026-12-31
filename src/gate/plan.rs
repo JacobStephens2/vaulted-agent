@@ -57,7 +57,12 @@ pub fn plan(
             continue;
         }
         let own_bind = conf.binds.get(var);
-        if let Some(safe) = url::hide(value, &mut |key| stand_in(key, random)) {
+        let marked: Vec<Slot> = own_bind
+            .into_iter()
+            .flatten()
+            .flat_map(|b| b.slots.clone())
+            .collect();
+        if let Some(safe) = url::hide(value, &marked, &mut |key| stand_in(key, random)) {
             // A line in `gate.conf` for another host means something else by it.
             let agrees = |f: &url::Found| {
                 own_bind.is_none_or(|bs| bs.iter().any(|b| b.dest.covers(&f.dests[0])))
@@ -67,6 +72,15 @@ pub fn plan(
             if safe.found.iter().all(agrees) && !overlooked {
                 if safe.found.is_empty() {
                     plain_urls.push(var.clone());
+                }
+                if let (Some(to), None, false) = (safe.host(), own_bind, safe.left.is_empty()) {
+                    p.notes.push(format!(
+                        "{var}: the agent can read these parts of the web address, because short \
+                         words and numbers count as not secret: {}. If one is a secret, name the \
+                         text before it in gate.conf: bind = {var} = https://{to} path:/TEXT \
+                         (or query:NAME). If none is: bind = {var} = https://{to}",
+                        safe.left.join(", ")
+                    ));
                 }
                 for f in safe.found {
                     let (stand_in, key) = (f.stand_in.into_bytes(), f.key.into_bytes());
@@ -235,7 +249,8 @@ fn by_neighbours(var: &str, secrets: &HashMap<String, SecretValue>) -> Option<Bi
     let port = port.unwrap_or_else(|| kind.3.to_string());
     let (mut bind, _) = split_url(&format!("{}://{host}:{port}", kind.0)).ok()?;
     bind.user = get(&["USER", "USERNAME"]);
-    bind.path = get(&["DATABASE", "DBNAME", "NAME", "DB"]).unwrap_or_default();
+    let db = get(&["DATABASE", "DBNAME", "NAME", "DB"]);
+    bind.path = db.map(|d| pct(&d)).unwrap_or_default();
     bind.query = get(&["SSLMODE"])
         .map(|m| format!("sslmode={m}"))
         .unwrap_or_default();
@@ -274,7 +289,10 @@ pub fn finish(p: &mut Plan, ports: &[u16], aliases: &[(String, String)]) {
                     ("PGHOST".into(), "127.0.0.1".into()),
                     ("PGPORT".into(), port.to_string()),
                     ("PGUSER".into(), user),
-                    ("PGDATABASE".into(), l.bind.path.clone()),
+                    (
+                        "PGDATABASE".into(),
+                        super::conf::unpercent(&l.bind.path).unwrap_or_default(),
+                    ),
                 ]
             }
             Scheme::Mysql if l.var == "MYSQL_PWD" => vec![
@@ -515,6 +533,7 @@ mod tests {
                 ("PGHOST", "db.internal"),
                 ("PGUSER", "app"),
                 ("PGPASSWORD", "R3al"),
+                ("PGDATABASE", "100% app"),
                 ("SHOP_DB_HOST", "10.0.0.7"),
                 ("SHOP_DB_PORT", "3306"),
                 ("SHOP_DB_PASSWORD", "R3al"),
@@ -531,6 +550,8 @@ mod tests {
         assert_eq!(to(1), (Scheme::Mysql, "10.0.0.7", 3306));
         assert_eq!(p.env["PGHOST"], "127.0.0.1");
         assert_eq!(p.env["PGUSER"], "app");
+        assert_eq!(p.env["PGDATABASE"], "100% app");
+        assert_eq!(p.locals[0].bind.path, "100%25%20app");
         assert_eq!(p.env["SHOP_DB_PORT"], "7001");
         assert_ne!(p.env["ODD_USER"], "ghp_0123456789");
     }
@@ -596,15 +617,27 @@ mod tests {
                     "SLACK_WEBHOOK_URL",
                     &format!("https://hooks.slack.com/services/T0/B0/{secret}"),
                 ),
+                (
+                    "WEAK",
+                    &format!("https://a:{secret}@h.example.com/hook/letmein"),
+                ),
+                (
+                    "WEAK2",
+                    &format!("https://a:{secret}@h.example.com/hook/letmein"),
+                ),
             ],
-            "bind = MOVED = https://new.example.com\nbind = ODD = https://odd.example.com",
+            "bind = MOVED = https://new.example.com\nbind = ODD = https://odd.example.com\n\
+             bind = WEAK2 = https://h.example.com path:/hook",
             &[],
         );
         for v in p.env.values() {
             assert!(!v.contains("R3al"), "{v}");
         }
         assert_eq!(p.env["API_URL"], "https://api.example.com/v1");
-        assert!(p.notes[0].starts_with("API_URL: "), "{:?}", p.notes);
+        assert!(p.notes[0].starts_with("WEAK: ") && p.notes[0].contains(": letmein."));
+        assert!(p.notes[1].starts_with("API_URL: "), "{:?}", p.notes);
+        assert!(p.env["WEAK"].ends_with("/hook/letmein"));
+        assert!(!p.env["WEAK2"].contains("letmein"));
         let (id, token) = p.env["BOT_TOKEN"].split_once(':').unwrap();
         assert_eq!((id, token.len()), ("123456789", 35));
         let to = |host: &str| crate::gate::core::Dest {
