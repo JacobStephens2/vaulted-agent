@@ -285,6 +285,12 @@ fn sign_again(ring: &Keyring, to: &Dest, jwt: &str) -> Option<String> {
     Some(format!("{text}.{}", signed.trim_end_matches('=')))
 }
 
+/// The token in a login header, and the same one signed with the real key.
+pub fn in_header(ring: &Keyring, to: &Dest, value: &[u8]) -> Option<(String, String)> {
+    let jwt = std::str::from_utf8(value).ok()?.split_once(' ')?.1.trim();
+    Some((jwt.into(), sign_again(ring, to, jwt)?))
+}
+
 /// A call that answers with an access token.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Call {
@@ -360,8 +366,8 @@ struct Now {
     live: Arc<Live>,
 }
 
-/// How many signed tokens to know at a time.
-const SIGNED: usize = 8;
+/// How many signed tokens to know, beside the one a request has in it.
+const SIGNED: usize = 2;
 /// How many bytes of access tokens to know. The older ones go first, and whoever
 /// still has the stand-in of one is told by the service to get a new one.
 const GIVEN: usize = 8 * 1024;
@@ -387,7 +393,8 @@ impl Tokens {
         now.live.clone()
     }
 
-    fn add(&self, list: fn(&mut Now) -> &mut Vec<Lent>, new: Lent) {
+    /// Returns the keyring with `new` in it, which a later one may not have.
+    fn add(&self, list: fn(&mut Now) -> &mut Vec<Lent>, new: Lent) -> Arc<Live> {
         let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
         list(&mut now).push(new);
         let extra = now.signed.len().saturating_sub(SIGNED);
@@ -404,31 +411,27 @@ impl Tokens {
             patterns: ring.web_scrubber(),
             ring,
         });
+        now.live.clone()
     }
 
     /// If `value`, a login header for `to`, has a token signed with the agent's
-    /// key, sign it with the real one and fill that in from now on.
-    pub fn sign(&self, live: &Live, to: &Dest, value: &[u8]) {
+    /// key, sign it with the real one. Returns the keyring that can fill it in.
+    pub fn sign(&self, live: &Live, to: &Dest, value: &[u8]) -> Option<Arc<Live>> {
         let slot = Slot::Header("authorization".into());
         if live.ring.stand_ins(to).next().is_none() || live.ring.fill(to, &slot, value) != value {
-            return;
+            return None;
         }
-        let jwt = std::str::from_utf8(value)
-            .ok()
-            .and_then(|v| v.split_once(' '));
-        let Some((_, jwt)) = jwt else { return };
-        if let Some(key) = sign_again(&live.ring, to, jwt.trim()) {
-            let lent = Lent {
-                stand_in: jwt.trim().into(),
-                key,
-                dests: vec![to.clone()],
-            };
-            self.add(|n| &mut n.signed, lent);
-        }
+        let (stand_in, key) = in_header(&live.ring, to, value)?;
+        let lent = Lent {
+            stand_in,
+            key,
+            dests: vec![to.clone()],
+        };
+        Some(self.add(|n| &mut n.signed, lent))
     }
 
     /// The answer of `to` to a [`Call`], with stand-ins for the tokens in it.
-    /// `sent` is the signed token that went there in the body.
+    /// `sent` is the signed token that went there.
     pub fn receive(&self, call: Call, to: &Dest, sent: &str, body: &[u8]) -> Vec<u8> {
         let mut answer: Value = serde_json::from_slice(body).unwrap_or_default();
         let mut found = false;

@@ -719,7 +719,7 @@ fn a_program_signs_in_with_a_private_key_it_does_not_have() {
         let n = body.len();
         let _ = write!(
             s,
-            "HTTP/1.1 201 Created\r\nContent-Length: {n}\r\nETag: x\r\n\r\n{body}"
+            "HTTP/1.1 201 Created\r\nX-Seen: {sent}\r\nContent-Length: {n}\r\nETag: x\r\n\r\n{body}"
         );
     });
     let mut s = r.connect();
@@ -749,6 +749,7 @@ fn a_program_signs_in_with_a_private_key_it_does_not_have() {
         "{got}"
     );
 
+    assert!(!field(&head, "x-seen").unwrap().contains(&signature[..40]));
     let stand_in = got.split(r#""token":""#).nth(1).unwrap();
     let stand_in = stand_in.split('"').next().unwrap();
     assert!(stand_in.starts_with("ghs_"));

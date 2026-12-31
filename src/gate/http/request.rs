@@ -224,6 +224,18 @@ impl Parsed {
             )
             .map_err(|why| makes_a_key(to, &why))?;
         }
+        if self.call == Some(jwt::Call::GitHub) {
+            // Its reply is read as a whole, so no table has to know this one.
+            for (name, value) in &mut self.headers {
+                if !name.eq_ignore_ascii_case("authorization") {
+                    continue;
+                }
+                if let Some((_, jwt)) = jwt::in_header(ring, to, value) {
+                    *value = format!("Bearer {jwt}").into_bytes();
+                    token = Some((jwt::Call::GitHub, jwt));
+                }
+            }
+        }
         let chunked = self.chunked;
         let read = self.body();
         // The agent has been told to go ahead already.

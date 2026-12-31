@@ -11,6 +11,7 @@
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::body::{self, Body, Smuggling};
@@ -23,9 +24,9 @@ use super::ws::Frames;
 use super::Web;
 use crate::gate::aws::BodyMode;
 use crate::gate::core::Dest;
-use crate::gate::jwt::Live;
+use crate::gate::jwt::{self, Live};
 use crate::gate::net::{self, TlsUp};
-use crate::gate::scrub::Scrubber;
+use crate::gate::scrub::{Patterns, Scrubber};
 
 const PIECE: usize = 64 * 1024;
 
@@ -201,8 +202,8 @@ enum Stop {
     Refuse(Refusal),
     /// One side is gone.
     Cut,
-    /// Go on with the keys there are now.
-    Renew,
+    /// Go on with these keys, or with those there are when something comes.
+    Renew(Option<Arc<Live>>),
 }
 
 impl From<Refusal> for Stop {
@@ -237,6 +238,8 @@ struct Relay<'a> {
     unpacking: bool,
     /// It has waited for something since it got its parts.
     heard: bool,
+    /// `live` was chosen for the next request.
+    settled: bool,
 }
 
 /// Relay until one side ends. `early` is what the agent sent already.
@@ -247,15 +250,17 @@ pub fn run(web: &Web, to: &Dest, client: Peer, early: Vec<u8>, up: TlsUp) -> io:
     up.decrypt(&[], &mut from_up)?;
     let mut buf = vec![0; PIECE];
     let mut parts = (client, up, early, from_up, 0);
+    let mut next = None;
     loop {
-        let live = web.tokens.live();
-        let Some(p) = relay(web, &live, to, parts, &mut buf) else {
+        let settled = next.is_some();
+        let live = next.take().unwrap_or_else(|| web.tokens.live());
+        let Some((p, n)) = relay(web, &live, settled, to, parts, &mut buf) else {
             return Ok(());
         };
-        parts = p;
+        (parts, next) = (p, n);
         // Many connections may be idle, and old keys take up memory.
         drop(live);
-        if parts.2.is_empty() {
+        if next.is_none() {
             let hear = libc::POLLIN;
             wait_for(&[(&parts.0.sock, hear), (&parts.1.sock, hear)], -1);
         }
@@ -266,8 +271,16 @@ pub fn run(web: &Web, to: &Dest, client: Peer, early: Vec<u8>, up: TlsUp) -> io:
 type Parts = (Peer, Peer, Vec<u8>, Vec<u8>, usize);
 
 /// Relay until one side ends. The parts come back when there is nothing to do,
-/// and when a request comes that needs newer keys than `live`.
-fn relay(web: &Web, live: &Live, to: &Dest, parts: Parts, buf: &mut [u8]) -> Option<Parts> {
+/// and, with the keys it needs, when a request comes that needs others than
+/// `live`. If `settled`, those for the next request are `live`.
+fn relay(
+    web: &Web,
+    live: &Live,
+    settled: bool,
+    to: &Dest,
+    parts: Parts,
+    buf: &mut [u8],
+) -> Option<(Parts, Option<Arc<Live>>)> {
     let (client, up, from_client, from_up, served) = parts;
     let mut r = Relay {
         web,
@@ -287,6 +300,7 @@ fn relay(web: &Web, live: &Live, to: &Dest, parts: Parts, buf: &mut [u8]) -> Opt
         hidden: Smuggling::default(),
         unpacking: false,
         heard: false,
+        settled,
     };
     let stop = loop {
         if let Err(stop) = r.step() {
@@ -297,14 +311,15 @@ fn relay(web: &Web, live: &Live, to: &Dest, parts: Parts, buf: &mut [u8]) -> Opt
         }
         r.heard = true;
     };
-    if let Stop::Renew = stop {
-        return Some((r.client, r.up, r.from_client, r.from_up, r.served));
+    if let Stop::Renew(next) = stop {
+        let parts = (r.client, r.up, r.from_client, r.from_up, r.served);
+        return Some((parts, next));
     }
     let more = matches!(r.ask, Ask::Body { .. } | Ask::Collect { .. }) || !r.from_client.is_empty();
     match stop {
         Stop::Done => r.client.part(more),
         Stop::Refuse(why) if !r.begun => answer(web, r.client, &why),
-        Stop::Refuse(_) | Stop::Cut | Stop::Renew => {}
+        Stop::Refuse(_) | Stop::Cut | Stop::Renew(_) => {}
     }
     None
 }
@@ -376,7 +391,7 @@ impl Relay<'_> {
         let idle = matches!((&self.ask, &self.tell), (Ask::Head, Tell::Idle));
         let nothing = self.from_client.is_empty() && !self.client.unsent() && !self.up.unsent();
         if self.heard && idle && nothing {
-            return Err(Stop::Renew);
+            return Err(Stop::Renew(None));
         }
         if self.unpacking && !self.client.unsent() {
             self.unpacking = false;
@@ -458,13 +473,20 @@ impl Relay<'_> {
                 let Some(n) = head::end(input).map_err(bad)? else {
                     return Ok(());
                 };
-                if let Ok((_, h)) = head::parse(&input[..n]) {
-                    for v in head::all(&h, "authorization") {
-                        self.web.tokens.sign(self.live, self.to, v);
+                if !std::mem::take(&mut self.settled) {
+                    let tokens = &self.web.tokens;
+                    let signed = head::parse(&input[..n]).ok().and_then(|(line, h)| {
+                        let (method, target) = head::request_line(line).ok()?;
+                        if jwt::call(&self.live.ring, self.to, method, target).is_some() {
+                            return None;
+                        }
+                        head::all(&h, "authorization")
+                            .find_map(|v| tokens.sign(self.live, self.to, v))
+                    });
+                    let next = signed.unwrap_or_else(|| tokens.live());
+                    if !std::ptr::eq(&*next, self.live) {
+                        return Err(Stop::Renew(Some(next)));
                     }
-                }
-                if !std::ptr::eq(&*self.web.tokens.live(), self.live) {
-                    return Err(Stop::Renew);
                 }
                 let raw: Vec<u8> = input.drain(..n).collect();
                 let (ctx, to) = (&self.web.ctx, self.to);
@@ -686,6 +708,9 @@ impl Relay<'_> {
         let last = self.asked.close || unsure || early || self.hidden.found;
         let mut reply = reply::read(&raw, &self.asked, last).map_err(|why| self.bad_reply(why))?;
         self.live.patterns.mask_all(&mut reply.head);
+        if let Some((_, sent)) = &self.asked.token {
+            Patterns::new([sent.as_bytes()].into_iter()).mask_all(&mut reply.head);
+        }
         match reply.then {
             Then::Skip => return Ok(()),
             Then::Continue => {

@@ -171,6 +171,7 @@ pub fn no_proxy(conf: &GateConf) -> String {
 /// Serve the web proxy until the process ends.
 pub fn serve(ctx: Shared, listener: TcpListener, ca: Ca) {
     net::allow_many_files();
+    net::keep_little_memory();
     let web = Arc::new(Web {
         tokens: Tokens::new(&ctx.ring),
         ctx,
