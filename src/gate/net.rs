@@ -768,8 +768,6 @@ pub fn to_pem(der: &[u8]) -> String {
 mod tests {
     use super::*;
     use rcgen::{CertificateParams, DnType, IsCa, KeyPair};
-    #[cfg(target_os = "linux")]
-    use std::net::TcpListener;
 
     #[cfg(target_os = "linux")]
     #[test]
