@@ -26,6 +26,7 @@ mod conf;
 mod core;
 pub mod doctor;
 mod http;
+mod jwt;
 mod known;
 mod mysql;
 mod net;

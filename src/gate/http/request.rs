@@ -6,10 +6,11 @@ use super::head::{self, Headers};
 use super::range::{self, Part};
 use crate::gate::aws::{self, BodyMode};
 use crate::gate::conf::unpercent;
+use crate::gate::core::Keyring;
 use crate::gate::core::{Dest, Slot};
-use crate::gate::known;
 use crate::gate::scrub::{b64, unb64};
 use crate::gate::Ctx;
+use crate::gate::{jwt, known};
 
 /// Why the gate answers a request itself.
 #[derive(Debug, PartialEq)]
@@ -34,11 +35,13 @@ pub struct Request {
     pub head: Vec<u8>,
     pub body: Body,
     pub chunked: bool,
+    /// Sent in place of the body that was collected.
+    pub other_body: Option<String>,
     pub mode: BodyMode,
     pub reply: Expected,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct Expected {
     pub head_only: bool,
     pub websocket: bool,
@@ -49,6 +52,8 @@ pub struct Expected {
     pub part: Option<Part>,
     /// A compressed reply passes unread: only signatures go to this service.
     pub exact: bool,
+    /// The reply holds an access token. With it, the signed token that was sent.
+    pub token: Option<(jwt::Call, String)>,
 }
 
 /// Headers that make some servers act on another path or host than the one the
@@ -93,6 +98,7 @@ pub struct Parsed {
     pub chunked: bool,
     length: u64,
     pub waits: bool,
+    call: Option<jwt::Call>,
 }
 
 /// Check the complete request head `raw` for `to`.
@@ -119,7 +125,10 @@ pub fn parse(ctx: &Ctx, to: &Dest, raw: &[u8]) -> Result<Parsed, Refusal> {
     for n in OVERRIDES {
         methods.extend(head::all(&h, n).map(|v| String::from_utf8_lossy(v).trim().to_string()));
     }
-    if !may_make_keys(ctx, to)
+    // The gate keeps what this one makes.
+    let call = jwt::call(&ctx.ring, to, method, target).filter(|_| methods.len() == 1);
+    if call.is_none()
+        && !may_make_keys(ctx, to)
         && methods
             .iter()
             .any(|m| known::makes_a_key(&to.host, m, target))
@@ -134,6 +143,7 @@ pub fn parse(ctx: &Ctx, to: &Dest, raw: &[u8]) -> Result<Parsed, Refusal> {
         length,
         waits: head::words(&h, "expect") == ["100-continue"] && (chunked || length > 0),
         headers: h,
+        call,
     })
 }
 
@@ -162,7 +172,9 @@ impl Parsed {
     /// The largest body to accept, if the whole of it is needed before the head
     /// can go out.
     pub fn needs_body(&self, ctx: &Ctx, to: &Dest) -> Option<usize> {
-        if self.is_graphql(ctx, to) {
+        if self.call == Some(jwt::Call::Google) {
+            Some(64 * 1024)
+        } else if self.is_graphql(ctx, to) {
             Some(graphql::LARGEST)
         } else if aws::handles(ctx, to) {
             aws::needs_body(to, &self.target, &self.headers)
@@ -176,7 +188,33 @@ impl Parsed {
     }
 
     /// Put keys in and write the head anew. `body` is there if it was needed.
-    pub fn finish(self, ctx: &Ctx, to: &Dest, body: Option<&[u8]>) -> Result<Request, Refusal> {
+    pub fn finish(
+        mut self,
+        ctx: &Ctx,
+        ring: &Keyring,
+        to: &Dest,
+        body: Option<&[u8]>,
+    ) -> Result<Request, Refusal> {
+        let mut other_body = None;
+        let mut token = self.call.map(|c| (c, String::new()));
+        if self.call == Some(jwt::Call::Google) {
+            match jwt::google_body(ring, to, body.unwrap_or_default()) {
+                Ok((_, jwt)) if jwt::asks_for_id(&jwt) => {
+                    let why = "the gate can use access tokens of Google, not ID tokens";
+                    return Err(refuse(403, why));
+                }
+                Ok((form, jwt)) => {
+                    token = Some((jwt::Call::Google, jwt));
+                    self.chunked = false;
+                    self.length = form.len() as u64;
+                    let length = self.length.to_string();
+                    head::set(&mut self.headers, "Content-Length", length);
+                    other_body = Some(form);
+                }
+                Err(_) if may_make_keys(ctx, to) => token = None,
+                Err(why) => return Err(makes_a_key(to, &why)),
+            }
+        }
         if self.is_graphql(ctx, to) {
             graphql::check(
                 &to.host,
@@ -216,8 +254,9 @@ impl Parsed {
         head::remove(&mut h, &["expect", "sec-websocket-extensions"]);
         let part = range::widen(&method, &mut h);
         // Objects are stored compressed on S3, and have to arrive as they are.
-        let exact = !ctx.ring.guards(to) && aws::is_amazons_own(&to.host);
+        let exact = !ring.guards(to) && aws::is_amazons_own(&to.host);
         let gzip = !exact
+            && token.is_none()
             && part.is_none()
             && head::words(&h, "accept-encoding")
                 .iter()
@@ -238,10 +277,10 @@ impl Parsed {
             head::set(&mut h, "Expect", "100-continue");
         }
 
-        fill_headers(ctx, to, &mut h);
+        fill_headers(ring, to, &mut h);
         let before = target.clone();
-        fill_path(ctx, to, &mut target);
-        fill_query(ctx, to, &mut target);
+        fill_path(ring, to, &mut target);
+        fill_query(ring, to, &mut target);
         if target != before && known::logs_addresses(&to.host, &target) {
             return Err(refuse(
                 403,
@@ -261,6 +300,7 @@ impl Parsed {
             head: head::write(format!("{method} {target} HTTP/1.1").as_bytes(), &h),
             body: read,
             chunked,
+            other_body,
             mode,
             reply: Expected {
                 head_only: method == "HEAD",
@@ -269,6 +309,7 @@ impl Parsed {
                 close,
                 part,
                 exact,
+                token,
             },
         })
     }
@@ -302,7 +343,7 @@ fn check_host(to: &Dest, h: &Headers) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn fill_headers(ctx: &Ctx, to: &Dest, h: &mut Headers) {
+fn fill_headers(ring: &Keyring, to: &Dest, h: &mut Headers) {
     for (name, value) in h.iter_mut() {
         let slot = Slot::Header(name.to_ascii_lowercase());
         let basic = name.eq_ignore_ascii_case("authorization")
@@ -310,23 +351,23 @@ fn fill_headers(ctx: &Ctx, to: &Dest, h: &mut Headers) {
             && value[..6].eq_ignore_ascii_case(b"basic ");
         if basic {
             if let Some(pair) = unb64(value[6..].trim_ascii()) {
-                let filled = ctx.ring.fill(to, &slot, &pair);
+                let filled = ring.fill(to, &slot, &pair);
                 if filled != pair {
                     *value = [b"Basic ", b64(&filled).as_slice()].concat();
                 }
                 continue;
             }
         }
-        *value = ctx.ring.fill(to, &slot, value);
+        *value = ring.fill(to, &slot, value);
     }
 }
 
 /// Fill the path where a key is bound to a place in it: the one segment that
 /// comes right after exactly the text it was bound with.
-fn fill_path(ctx: &Ctx, to: &Dest, target: &mut String) {
+fn fill_path(ring: &Keyring, to: &Dest, target: &mut String) {
     let old = target.clone();
     let (path, query) = old.split_at(old.find('?').unwrap_or(old.len()));
-    for before in ctx.ring.path_places(to) {
+    for before in ring.path_places(to) {
         let Some(rest) = path.strip_prefix(before) else {
             continue;
         };
@@ -335,7 +376,7 @@ fn fill_path(ctx: &Ctx, to: &Dest, target: &mut String) {
         // Some programs write `:` as `%3A`.
         let plain = unpercent(segment).unwrap_or_default();
         for s in [segment, plain.as_str()] {
-            let filled = ctx.ring.fill(to, &slot, s.as_bytes());
+            let filled = ring.fill(to, &slot, s.as_bytes());
             if filled != s.as_bytes() {
                 // Where the address has it, a key is written as an address is.
                 let filled = String::from_utf8_lossy(&filled);
@@ -348,7 +389,7 @@ fn fill_path(ctx: &Ctx, to: &Dest, target: &mut String) {
 
 /// Fill the value of each query parameter that may carry a key. The rest of the
 /// query stays as the agent wrote it.
-fn fill_query(ctx: &Ctx, to: &Dest, target: &mut String) {
+fn fill_query(ring: &Keyring, to: &Dest, target: &mut String) {
     let Some((path, query)) = target.split_once('?') else {
         return;
     };
@@ -358,7 +399,7 @@ fn fill_query(ctx: &Ctx, to: &Dest, target: &mut String) {
             let filled = kv.split_once('=').and_then(|(k, v)| {
                 let slot = Slot::Query(unpercent(k).ok()?);
                 let plain = unpercent(v).ok()?.into_bytes();
-                let filled = ctx.ring.fill(to, &slot, &plain);
+                let filled = ring.fill(to, &slot, &plain);
                 (filled != plain).then(|| format!("{k}={}", percent(&filled)))
             });
             filled.unwrap_or_else(|| kv.to_string())

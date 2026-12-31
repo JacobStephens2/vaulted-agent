@@ -98,7 +98,11 @@ pub fn read(raw: &[u8], asked: &Expected, close: bool) -> Result<Reply, &'static
             _ if asked.exact => {}
             [] => {}
             // A part of something compressed cannot be read by itself.
-            [one] if ["gzip", "x-gzip"].contains(&one.as_str()) && status != 206 => {
+            [one]
+                if asked.token.is_none()
+                    && ["gzip", "x-gzip"].contains(&one.as_str())
+                    && status != 206 =>
+            {
                 gzip = true;
                 chunked = true;
                 head::remove(&mut h, &["content-length", "content-md5", "digest"]);
@@ -107,6 +111,11 @@ pub fn read(raw: &[u8], asked: &Expected, close: bool) -> Result<Reply, &'static
                 return Err("it is compressed in a way that was not asked for, \
                      so it cannot be checked for keys")
             }
+        }
+        if asked.token.is_some() {
+            // It is written anew.
+            chunked = true;
+            head::remove(&mut h, &["content-md5", "digest", "etag"]);
         }
         if chunked {
             head::remove(&mut h, &["content-length"]);

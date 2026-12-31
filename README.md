@@ -993,6 +993,17 @@ The same line without `path:` says that you have looked. An address with
 nothing secret-looking in it is given to the agent as it is, and the launch says
 so.
 
+**Private keys that sign web tokens.** The key file of a Google service account
+(its JSON in any variable, or the file's path in
+`GOOGLE_APPLICATION_CREDENTIALS`) and a GitHub App's key
+(`GITHUB_APP_PRIVATE_KEY`, or any variable with
+`bind = NAME = https://api.github.com`) stay with the gate too. The agent gets a
+private key of its own, in the same form. The gate signs again what a program
+signs with it, and the access token that Google or GitHub answers with becomes a
+stand-in as well. A key file named by its path must be readable by the gate's
+account only. Not possible: Google's ID tokens, and Google libraries that use
+gRPC, because the gate does not speak HTTP/2 (many have a REST option).
+
 `va doctor` lists each variable and where its key may go, Harness by Harness:
 the answer to "what can this agent reach?". For Manifests your account cannot
 read, `sudo vaulted-agent secrets which` gives the same. A key with no known

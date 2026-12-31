@@ -23,6 +23,7 @@ use super::ws::Frames;
 use super::Web;
 use crate::gate::aws::BodyMode;
 use crate::gate::core::Dest;
+use crate::gate::jwt::Live;
 use crate::gate::net::{self, TlsUp};
 use crate::gate::scrub::Scrubber;
 
@@ -145,6 +146,8 @@ impl Peer {
     }
 }
 
+/// The longest answer with an access token in it.
+const MOST_TOKEN: usize = 1024 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(30);
 const LINGER: Duration = Duration::from_secs(3);
 
@@ -183,6 +186,8 @@ enum Tell<'p> {
         chunked: bool,
         gzip: Option<Box<Repack>>,
         cut: Option<Cut>,
+        /// Read to its end before any of it is sent on.
+        whole: Option<Vec<u8>>,
         scrub: Scrubber<'p>,
     },
     Frames(Frames<'p>),
@@ -196,6 +201,8 @@ enum Stop {
     Refuse(Refusal),
     /// One side is gone.
     Cut,
+    /// Go on with the keys there are now.
+    Renew,
 }
 
 impl From<Refusal> for Stop {
@@ -206,6 +213,8 @@ impl From<Refusal> for Stop {
 
 struct Relay<'a> {
     web: &'a Web,
+    /// The keys as they were when the current request began.
+    live: &'a Live,
     to: &'a Dest,
     client: Peer,
     up: Peer,
@@ -226,6 +235,8 @@ struct Relay<'a> {
     hidden: Smuggling,
     /// There is more to unpack, once the agent has taken what it was sent.
     unpacking: bool,
+    /// It has waited for something since it got its parts.
+    heard: bool,
 }
 
 /// Relay until one side ends. `early` is what the agent sent already.
@@ -234,39 +245,68 @@ pub fn run(web: &Web, to: &Dest, client: Peer, early: Vec<u8>, up: TlsUp) -> io:
     let mut up = Peer::new(conn.into(), sock)?;
     let mut from_up = Vec::new();
     up.decrypt(&[], &mut from_up)?;
+    let mut buf = vec![0; PIECE];
+    let mut parts = (client, up, early, from_up, 0);
+    loop {
+        let live = web.tokens.live();
+        let Some(p) = relay(web, &live, to, parts, &mut buf) else {
+            return Ok(());
+        };
+        parts = p;
+        // Many connections may be idle, and old keys take up memory.
+        drop(live);
+        if parts.2.is_empty() {
+            let hear = libc::POLLIN;
+            wait_for(&[(&parts.0.sock, hear), (&parts.1.sock, hear)], -1);
+        }
+    }
+}
+
+/// The two sides, what was received from each, and the replies delivered.
+type Parts = (Peer, Peer, Vec<u8>, Vec<u8>, usize);
+
+/// Relay until one side ends. The parts come back when there is nothing to do,
+/// and when a request comes that needs newer keys than `live`.
+fn relay(web: &Web, live: &Live, to: &Dest, parts: Parts, buf: &mut [u8]) -> Option<Parts> {
+    let (client, up, from_client, from_up, served) = parts;
     let mut r = Relay {
         web,
+        live,
         to,
         client,
         up,
-        from_client: early,
+        from_client,
         from_up,
         ask: Ask::Head,
         tell: Tell::Idle,
         asked: Expected::default(),
         begun: false,
         continued: false,
-        served: 0,
+        served,
         close: false,
         hidden: Smuggling::default(),
         unpacking: false,
+        heard: false,
     };
-    let mut buf = vec![0; PIECE];
     let stop = loop {
         if let Err(stop) = r.step() {
             break stop;
         }
-        if let Err(stop) = r.wait(&mut buf) {
+        if let Err(stop) = r.wait(buf) {
             break stop;
         }
+        r.heard = true;
     };
+    if let Stop::Renew = stop {
+        return Some((r.client, r.up, r.from_client, r.from_up, r.served));
+    }
     let more = matches!(r.ask, Ask::Body { .. } | Ask::Collect { .. }) || !r.from_client.is_empty();
     match stop {
         Stop::Done => r.client.part(more),
         Stop::Refuse(why) if !r.begun => answer(web, r.client, &why),
-        Stop::Refuse(_) | Stop::Cut => {}
+        Stop::Refuse(_) | Stop::Cut | Stop::Renew => {}
     }
-    Ok(())
+    None
 }
 
 /// Answer the request that `client` has sent, or is about to send, and close.
@@ -304,7 +344,7 @@ fn answer(web: &Web, mut client: Peer, why: &Refusal) {
         body.len()
     )
     .into_bytes();
-    web.patterns.mask_all(&mut all);
+    web.tokens.live().patterns.mask_all(&mut all);
     client.send(&all);
     client.part(true);
 }
@@ -332,6 +372,11 @@ impl Relay<'_> {
         self.client.flush();
         if self.client.deaf {
             return Err(Stop::Cut);
+        }
+        let idle = matches!((&self.ask, &self.tell), (Ask::Head, Tell::Idle));
+        let nothing = self.from_client.is_empty() && !self.client.unsent() && !self.up.unsent();
+        if self.heard && idle && nothing {
+            return Err(Stop::Renew);
         }
         if self.unpacking && !self.client.unsent() {
             self.unpacking = false;
@@ -413,6 +458,14 @@ impl Relay<'_> {
                 let Some(n) = head::end(input).map_err(bad)? else {
                     return Ok(());
                 };
+                if let Ok((_, h)) = head::parse(&input[..n]) {
+                    for v in head::all(&h, "authorization") {
+                        self.web.tokens.sign(self.live, self.to, v);
+                    }
+                }
+                if !std::ptr::eq(&*self.web.tokens.live(), self.live) {
+                    return Err(Stop::Renew);
+                }
                 let raw: Vec<u8> = input.drain(..n).collect();
                 let (ctx, to) = (&self.web.ctx, self.to);
                 let head = request::parse(ctx, to, &raw)?;
@@ -430,7 +483,7 @@ impl Relay<'_> {
                         };
                     }
                     need => {
-                        let r = head.finish(ctx, to, need.map(|_| &[][..]))?;
+                        let r = head.finish(ctx, &self.live.ring, to, need.map(|_| &[][..]))?;
                         self.send_head(r);
                     }
                 }
@@ -449,8 +502,10 @@ impl Relay<'_> {
                     else {
                         return Ok(());
                     };
-                    let chunked = head.chunked;
-                    let r = head.finish(&self.web.ctx, self.to, Some(&data))?;
+                    let ring = &self.live.ring;
+                    let mut r = head.finish(&self.web.ctx, ring, self.to, Some(&data))?;
+                    let chunked = r.chunked;
+                    let data = r.other_body.take().map_or(data, String::into_bytes);
                     self.send_head(r);
                     self.ask = Ask::Sent;
                     self.hidden.watch(&data);
@@ -536,6 +591,7 @@ impl Relay<'_> {
                 chunked,
                 gzip,
                 cut,
+                whole,
                 scrub,
             } => {
                 // A little gzip can become very much, so one piece at a time.
@@ -559,6 +615,16 @@ impl Relay<'_> {
                     // Cut the line, so that the agent sees it is incomplete.
                     return Err(Stop::Cut);
                 }
+                if let (Some(all), Some((call, sent))) = (whole, &self.asked.token) {
+                    all.append(&mut data);
+                    if all.len() > MOST_TOKEN {
+                        return Err(Stop::Cut);
+                    }
+                    if last {
+                        data = self.web.tokens.receive(*call, self.to, sent, all);
+                        body.trailers.clear();
+                    }
+                }
                 if data.is_empty() && !last {
                     return Ok(());
                 }
@@ -581,7 +647,7 @@ impl Relay<'_> {
                     if last {
                         let mut end = Vec::new();
                         body::last_chunk(&mut end, &body.trailers);
-                        self.web.patterns.mask_all(&mut end);
+                        self.live.patterns.mask_all(&mut end);
                         out.extend(end);
                     }
                     clean = out;
@@ -619,7 +685,7 @@ impl Relay<'_> {
         let early = !matches!(self.ask, Ask::Sent);
         let last = self.asked.close || unsure || early || self.hidden.found;
         let mut reply = reply::read(&raw, &self.asked, last).map_err(|why| self.bad_reply(why))?;
-        self.web.patterns.mask_all(&mut reply.head);
+        self.live.patterns.mask_all(&mut reply.head);
         match reply.then {
             Then::Skip => return Ok(()),
             Then::Continue => {
@@ -627,7 +693,7 @@ impl Relay<'_> {
                 self.client.send(&reply.head);
                 return Ok(());
             }
-            Then::Websocket => self.tell = Tell::Frames(Frames::new(&self.web.patterns)),
+            Then::Websocket => self.tell = Tell::Frames(Frames::new(&self.live.patterns)),
             Then::Body {
                 body,
                 chunked,
@@ -639,7 +705,8 @@ impl Relay<'_> {
                     chunked,
                     gzip: gzip.then(|| Box::new(Repack::new())),
                     cut,
-                    scrub: Scrubber::new(&self.web.patterns),
+                    whole: self.asked.token.is_some().then(Vec::new),
+                    scrub: Scrubber::new(&self.live.patterns),
                 };
             }
         }

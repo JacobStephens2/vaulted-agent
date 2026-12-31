@@ -110,8 +110,21 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
     if ask.token {
         nothing_to_mix(&binding, &conf)?;
     }
-    let secrets = resolve(paths, &defaults, &binding, agent_uid)?;
-    let literals = literals(&binding);
+    let mut secrets = resolve(paths, &defaults, &binding, agent_uid)?;
+    let mut literals = literals(&binding);
+    let own_words = |var: &str| !ask.token || literals.iter().any(|l| l == var);
+    let key_file = match secrets.get(KEY_FILE).map(|v| v.expose().to_string()) {
+        Some(p)
+            if p.starts_with('/')
+                && own_words(KEY_FILE)
+                && !conf.open.iter().any(|o| o == KEY_FILE) =>
+        {
+            secrets.insert(KEY_FILE.into(), read_key_file(Path::new(&p), agent_uid)?);
+            literals.retain(|l| l != KEY_FILE);
+            true
+        }
+        _ => false,
+    };
 
     let mut random = |n: usize| hex(n);
     let mut p = plan::plan(&secrets, &literals, &aliases, &conf, &mut random)?;
@@ -124,6 +137,11 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
     let own = dir.0.join("gate-ca.pem");
     write_public(&own, &ca.pem())?;
     write_public(&bundle, &format!("{}{}", ca.pem(), net.roots_pem()))?;
+    if let (true, Some(v)) = (key_file, p.env.get_mut(KEY_FILE)) {
+        let file = dir.0.join("google.json");
+        write_public(&file, v)?;
+        *v = file.display().to_string();
+    }
 
     let ctx: Shared = Arc::new(Ctx {
         patterns: p.ring.scrubber(),
@@ -296,6 +314,42 @@ fn is_one_reference(value: &str) -> bool {
         && ["attribute=", "ssh-format="]
             .iter()
             .any(|q| query.starts_with(q))
+}
+
+/// Names a file that holds the key of a Google service account. The gate reads
+/// it, and the agent gets the name of another.
+const KEY_FILE: &str = "GOOGLE_APPLICATION_CREDENTIALS";
+
+/// The path comes from the operator: from a Manifest, or from a vault that is
+/// read with the operator's token. No error may quote the file.
+fn read_key_file(path: &Path, agent_uid: u32) -> Result<SecretValue> {
+    let bad = |why: &str| {
+        Error::Message(format!(
+            "gate: {KEY_FILE} names {}, {why}. Give it to the gate's account alone, in a \
+             directory only root can write to, such as /etc/vaulted-agent: \
+             chown {} FILE; chmod 600 FILE",
+            path.display(),
+            crate::privilege::current_user()
+        ))
+    };
+    let real = account::trusted(path, agent_uid).map_err(|_| bad("which others can change"))?;
+    let m = std::fs::metadata(&real).map_err(|_| bad("which cannot be found"))?;
+    // SAFETY: no arguments, cannot fail.
+    if !m.is_file() || !account::is_closed(&m, unsafe { libc::geteuid() }) {
+        return Err(bad("which is not closed to other accounts"));
+    }
+    let mut text = String::new();
+    std::fs::File::open(&real)
+        .and_then(|f| f.take(1 << 16).read_to_string(&mut text))
+        .map_err(|_| bad("which cannot be read"))?;
+    if super::jwt::service_account(&text, &mut hex).is_none() {
+        return Err(Error::Message(format!(
+            "gate: {KEY_FILE} names {}, which is not the key file of a service account, the \
+             only kind the gate can use",
+            path.display()
+        )));
+    }
+    Ok(SecretValue::new(text))
 }
 
 fn is_open(path: &Path) -> bool {
@@ -523,6 +577,28 @@ pub fn hex(n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_file_is_read_only_if_it_is_closed_and_errors_do_not_quote_it() {
+        // SAFETY: no arguments, cannot fail.
+        let agent = unsafe { libc::geteuid() } + 1;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sa.json");
+        let account = serde_json::json!({
+            "type": "service_account", "token_uri": "https://oauth2.googleapis.com/token",
+            "private_key": include_str!("ssh/testdata/rsa-pkcs1"),
+        })
+        .to_string();
+        let write = |text: &str, mode| {
+            std::fs::write(&file, text).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            read_key_file(&file, agent).map_err(|e| e.to_string())
+        };
+        assert_eq!(write(&account, 0o600).unwrap().expose(), account);
+        assert!(write(&account, 0o644).unwrap_err().contains("not closed"));
+        assert!(!write("R3al", 0o600).unwrap_err().contains("R3al"));
+        assert!(read_key_file(&dir.path().join("none"), agent).is_err());
+    }
 
     #[test]
     fn only_configured_manifests_can_be_chosen_at_launch() {

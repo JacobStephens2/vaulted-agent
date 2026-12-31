@@ -57,6 +57,10 @@ const TABLE: &[(&[&str], &[&str])] = &[
      &["https://generativelanguage.googleapis.com query:key"]),
     (&["GOOGLE_API_KEY", "GOOGLE_MAPS_API_KEY", "YOUTUBE_API_KEY"],
      &["https://*.googleapis.com query:key"]),
+    // Key files of service accounts.
+    (&["GOOGLE_APPLICATION_CREDENTIALS_JSON", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CREDENTIALS",
+       "GOOGLE_SERVICE_ACCOUNT_KEY", "GCP_SA_KEY"],
+     &["https://*.googleapis.com"]),
     (&["AZURE_OPENAI_API_KEY"], &["https://*.openai.azure.com"]),
     (&["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"], &["https://api.x.ai"]),
     (&["GROQ_API_KEY"], &["https://api.groq.com"]),
@@ -97,6 +101,8 @@ const TABLE: &[(&[&str], &[&str])] = &[
      &["https://api.github.com", "https://github.com", "https://uploads.github.com",
        "https://raw.githubusercontent.com", "https://codeload.github.com", "https://gist.github.com",
        "https://ghcr.io", "https://*.pkg.github.com", "https://models.github.ai"]),
+    // Private keys, which sign web tokens there.
+    (&["GITHUB_APP_PRIVATE_KEY", "GH_APP_PRIVATE_KEY"], &["https://api.github.com"]),
     (&["COPILOT_GITHUB_TOKEN"], &["https://api.github.com", "https://*.githubcopilot.com"]),
     (&["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "GITLAB_PRIVATE_TOKEN", "GITLAB_PERSONAL_ACCESS_TOKEN", "GL_TOKEN"],
      &["https://gitlab.com", "https://registry.gitlab.com"]),

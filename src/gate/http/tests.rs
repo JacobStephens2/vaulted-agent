@@ -13,6 +13,7 @@ use super::ws::Frames;
 use super::*;
 use crate::gate::conf::parse_bind;
 use crate::gate::core::Keyring;
+use crate::gate::jwt::tests::{held, token, REAL};
 use crate::gate::scrub::{b64, Scrubber};
 use crate::gate::{net::Net, Ctx};
 
@@ -30,6 +31,8 @@ struct Rig {
     service: u16,
     ca: String,
     heads: Receiver<String>,
+    /// The agent's private key for signing web tokens at the service.
+    signs: String,
 }
 
 fn context(conf: &str, binds: &[&str]) -> Ctx {
@@ -59,7 +62,13 @@ fn rig(act: Act) -> Rig {
         "ca = {}\nresolve = api.test = 127.0.0.1\nresolve = other.test = 127.0.0.1\n",
         file.path().display()
     );
-    let ctx = context(&conf, &[&format!("https://api.test:{service} query:key")]);
+    let mut ctx = context(&conf, &[&format!("https://api.test:{service} query:key")]);
+    let at = |host: &str| Dest {
+        scheme: Scheme::Https,
+        host: host.into(),
+        port: service,
+    };
+    let signs = held(&mut ctx.ring, at("api.test"));
     let cert = ca.server("api.test").unwrap();
     let (tell, heads) = channel();
     std::thread::spawn(move || {
@@ -85,6 +94,7 @@ fn rig(act: Act) -> Rig {
         service,
         ca: pem,
         heads,
+        signs,
     }
 }
 
@@ -272,7 +282,7 @@ fn a_secret_in_an_address_goes_only_to_its_place() {
         };
         let raw = format!("POST {target} HTTP/1.1\r\nHost: {host}\r\n\r\n");
         let r = request::parse(&ctx, &to, raw.as_bytes())
-            .and_then(|h| h.finish(&ctx, &to, None))
+            .and_then(|h| h.finish(&ctx, &ctx.ring, &to, None))
             .unwrap();
         String::from_utf8(r.head).unwrap()
     };
@@ -311,7 +321,7 @@ fn graphql_is_checked_by_what_it_asks_for() {
         );
         let head = request::parse(&ctx, &to, raw.as_bytes()).unwrap();
         let reads = head.needs_body(&ctx, &to).is_some();
-        let sent = head.finish(&ctx, &to, reads.then_some(body.as_bytes()));
+        let sent = head.finish(&ctx, &ctx.ring, &to, reads.then_some(body.as_bytes()));
         (reads, sent.map(|_| ()).map_err(|e| (e.status, e.why)))
     };
     let key = r#"{"query":"mutation { apiKeyCreate(input: {}) { success } }"}"#;
@@ -340,7 +350,8 @@ fn only_what_the_gate_can_read_is_asked_for() {
     ] {
         let raw = format!("GET / HTTP/1.1\r\nHost: api.test\r\nAccept-Encoding: {asked}\r\n\r\n");
         let head = request::parse(&ctx, &to, raw.as_bytes()).unwrap();
-        let sent = String::from_utf8(head.finish(&ctx, &to, None).unwrap().head).unwrap();
+        let sent =
+            String::from_utf8(head.finish(&ctx, &ctx.ring, &to, None).unwrap().head).unwrap();
         assert_eq!(field(&sent, "accept-encoding").unwrap(), wanted, "{asked}");
     }
 }
@@ -357,7 +368,7 @@ fn a_key_is_not_put_into_an_address_that_a_stranger_may_log() {
         let raw =
             format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nX-Goog-Api-Key: {STAND_IN}\r\n\r\n");
         let head = request::parse(&ctx, &to, raw.as_bytes()).unwrap();
-        head.finish(&ctx, &to, None)
+        head.finish(&ctx, &ctx.ring, &to, None)
             .map(|r| String::from_utf8(r.head).unwrap())
     };
     for (host, path) in [
@@ -668,4 +679,71 @@ fn an_ordinary_client_is_not_asked_for_another_key_share() {
         c.process_new_packets().unwrap();
     }
     assert_eq!(s.handshake_kind(), Some(rustls::HandshakeKind::Full));
+}
+
+/// GitHub with an App: one token signed by the agent's program, one given for
+/// it, and that one used, all on one connection.
+#[test]
+fn a_program_signs_in_with_a_private_key_it_does_not_have() {
+    const GIVEN: &str = "ghs_R3alR3alR3alR3al";
+    let r = rig(|head, s| {
+        if !head.contains("/access_tokens") {
+            return echo(head, s);
+        }
+        let _ = read_body(head, s);
+        let sent = field(head, "authorization").unwrap();
+        let body = format!(r#"{{"token":"{GIVEN}","note":"{sent}"}}"#);
+        let n = body.len();
+        let _ = write!(
+            s,
+            "HTTP/1.1 201 Created\r\nContent-Length: {n}\r\nETag: x\r\n\r\n{body}"
+        );
+    });
+    let mut s = r.connect();
+    let host = format!("Host: api.test:{}", r.service);
+    let ours = token(&r.signs, r#"{"iss":"7"}"#);
+    write!(
+        s,
+        "POST /app/installations/5/access_tokens HTTP/1.1\r\n{host}\r\n\
+         Authorization: Bearer {ours}\r\nContent-Length: 2\r\n\r\n{{}}"
+    )
+    .unwrap();
+    let head = read_head(&mut s).unwrap();
+    assert!(head.starts_with("HTTP/1.1 201") && field(&head, "etag").is_none());
+    let mut got = Vec::new();
+    while !got.ends_with(b"0\r\n\r\n") {
+        let mut one = [0];
+        s.read_exact(&mut one).unwrap();
+        got.push(one[0]);
+    }
+    let got = String::from_utf8(got).unwrap();
+    let real = token(REAL, r#"{"iss":"7"}"#);
+    let seen = field(&r.head(), "authorization").unwrap();
+    assert_eq!(seen, format!("Bearer {real}"));
+    let signature = real.rsplit('.').next().unwrap();
+    assert!(
+        !got.contains("R3al") && !got.contains(&signature[..40]),
+        "{got}"
+    );
+
+    let stand_in = got.split(r#""token":""#).nth(1).unwrap();
+    let stand_in = stand_in.split('"').next().unwrap();
+    assert!(stand_in.starts_with("ghs_"));
+    write!(
+        s,
+        "GET /repos HTTP/1.1\r\n{host}\r\nAuthorization: token {stand_in}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut got = String::new();
+    let _ = s.read_to_string(&mut got);
+    let seen = field(&r.head(), "authorization").unwrap();
+    assert_eq!(seen, format!("token {GIVEN}"));
+    assert!(got.contains("ghs_****") && !got.contains("R3al"), "{got}");
+}
+
+fn read_body(head: &str, s: &mut impl Read) -> Vec<u8> {
+    let n = field(head, "content-length").map_or(0, |n| n.parse().unwrap());
+    let mut body = vec![0; n];
+    s.read_exact(&mut body).unwrap();
+    body
 }
