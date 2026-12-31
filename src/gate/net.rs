@@ -59,7 +59,11 @@ pub enum Proof {
 /// static musl release (ADR 0001) needs no C toolchain of its own with it.
 #[allow(deprecated)]
 pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    use rustls::crypto::ring::{default_provider, kx_group};
+    let mut p = default_provider();
+    // rustls begins with P-384, which is ten times slower.
+    p.kx_groups = vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
+    Arc::new(p)
 }
 
 const CONNECT: Duration = Duration::from_secs(20);
@@ -795,12 +799,11 @@ pub fn to_pem(der: &[u8]) -> String {
 mod tests {
     use super::*;
     use rcgen::{CertificateParams, DnType, IsCa, KeyPair};
-    #[cfg(target_os = "linux")]
-    use std::net::TcpListener;
 
     #[cfg(target_os = "linux")]
     #[test]
     fn a_local_connection_has_an_owner_once_it_is_accepted() {
+        use std::net::TcpListener;
         let net = Net::new(GateConf::default()).unwrap();
         // SAFETY: no arguments, cannot fail.
         let me = unsafe { libc::geteuid() };
