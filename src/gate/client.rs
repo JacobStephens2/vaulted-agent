@@ -87,6 +87,7 @@ pub fn open(
             eprintln!("vaulted-agent: gate: {n}");
         }
     }
+    trust_hosts(&answer["known_hosts"]);
     let env = answer["env"]
         .as_object()
         .ok_or_else(|| Error::Message("the gate answered without an environment".into()))?;
@@ -94,4 +95,33 @@ pub fn open(
         .iter()
         .filter_map(|(k, v)| Some((k.clone(), SecretValue::new(v.as_str()?))))
         .collect())
+}
+
+/// `ssh` looks in the account's home as the system knows it, not in `$HOME`.
+fn trust_hosts(lines: &serde_json::Value) {
+    let lines: Vec<String> = lines
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| Some(l.as_str()?.to_string()))
+        .collect();
+    if lines.is_empty() {
+        return;
+    }
+    let done = crate::privilege::account_home(&crate::privilege::current_user())
+        .ok_or(std::io::ErrorKind::NotFound.into())
+        .and_then(|home| super::ssh::trust(&home, &lines));
+    match done {
+        Ok(unpinned) if unpinned.is_empty() => {}
+        Ok(unpinned) => eprintln!(
+            "vaulted-agent: gate: ssh here knows more host keys of {} than gate.conf pins, and \
+             will use one the gate refuses. Pin the host's ed25519 key too (known_host =), \
+             taken from the host itself, not from this account's known_hosts.",
+            unpinned.join(", ")
+        ),
+        Err(e) => eprintln!(
+            "vaulted-agent: gate: cannot add the pinned ssh host keys to ~/.ssh/known_hosts \
+             ({e}), so ssh may ask whether to trust the host."
+        ),
+    }
 }

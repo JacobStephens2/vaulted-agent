@@ -9,8 +9,9 @@
 use super::head::{self, Headers};
 use crate::gate::scrub;
 
-/// Well above the longest encoded form of one scrubber window.
-const MARGIN: u64 = 8 * (if scrub::HEX > scrub::RAW { scrub::HEX } else { scrub::RAW }) as u64;
+/// More than any pattern of the scrubber is long: one character of a key takes
+/// six at most, as `\u001f`.
+const MARGIN: u64 = 8 * scrub::BYTES as u64;
 
 /// Headers that ask for a part. The second is Azure's own.
 const NAMES: [&str; 2] = ["range", "x-ms-range"];
@@ -26,13 +27,18 @@ pub enum Part {
 /// (several at once, other units) are removed, and the service then sends the
 /// whole file, as HTTP allows.
 pub fn widen(method: &str, h: &mut Headers) -> Option<Part> {
-    let mut asked = NAMES.iter().flat_map(|n| head::all(h, n));
-    let part = match (asked.next(), asked.next()) {
-        (Some(v), None) if matches!(method, "GET" | "HEAD") => parse(v),
-        _ => None,
+    let part = {
+        let mut asked = NAMES.iter().flat_map(|n| head::all(h, n));
+        match (asked.next(), asked.next()) {
+            (Some(v), None) if matches!(method, "GET" | "HEAD") => parse(v),
+            _ => None,
+        }
     };
     // A checksum of a small part is as good as the part.
-    head::remove(h, &["x-ms-range-get-content-md5", "x-ms-range-get-content-crc64"]);
+    head::remove(
+        h,
+        &["x-ms-range-get-content-md5", "x-ms-range-get-content-crc64"],
+    );
     let Some(part) = part else {
         head::remove(h, &NAMES);
         head::remove(h, &["if-range"]);
@@ -40,7 +46,11 @@ pub fn widen(method: &str, h: &mut Headers) -> Option<Part> {
     };
     let wide = match part {
         Part::From(a, Some(b)) => {
-            format!("bytes={}-{}", a.saturating_sub(MARGIN), b.saturating_add(MARGIN))
+            format!(
+                "bytes={}-{}",
+                a.saturating_sub(MARGIN),
+                b.saturating_add(MARGIN)
+            )
         }
         Part::From(a, None) => format!("bytes={}-", a.saturating_sub(MARGIN)),
         Part::Last(n) => format!("bytes=-{}", n.saturating_add(MARGIN)),
@@ -85,7 +95,9 @@ pub struct Cut {
 
 impl Cut {
     pub fn apply(&mut self, mut data: Vec<u8>) -> Vec<u8> {
-        let skip = data.len().min(usize::try_from(self.skip).unwrap_or(usize::MAX));
+        let skip = data
+            .len()
+            .min(usize::try_from(self.skip).unwrap_or(usize::MAX));
         data.drain(..skip);
         self.skip -= skip as u64;
         data.truncate(usize::try_from(self.take).unwrap_or(usize::MAX));
@@ -94,9 +106,9 @@ impl Cut {
     }
 }
 
-/// Work out the cut for a `206` and correct its headers. `None` in the result
-/// means that nothing the agent asked for exists: the reply becomes a `416`.
-pub fn narrow(part: Part, h: &mut Headers) -> Result<Option<Cut>, &'static str> {
+/// Work out the cut for a `206` and correct its headers. `false` means that
+/// nothing the agent asked for exists: the reply has to become a `416`.
+pub fn narrow(part: Part, h: &mut Headers) -> Result<(Cut, bool), &'static str> {
     const WHAT: &str = "its partial reply does not say which part it is";
     let value: Vec<u8> = {
         let mut cr = head::all(h, "content-range");
@@ -122,7 +134,7 @@ pub fn narrow(part: Part, h: &mut Headers) -> Result<Option<Cut>, &'static str> 
     if a > to {
         head::set(h, "Content-Range", format!("bytes */{total}"));
         head::set(h, "Content-Length", "0");
-        return Ok(None);
+        return Ok((Cut { skip: 0, take: 0 }, false));
     }
     // Unless the reply reaches the end of the file, its last bytes are margin,
     // also when the service sent less than it was asked for.
@@ -138,5 +150,6 @@ pub fn narrow(part: Part, h: &mut Headers) -> Result<Option<Cut>, &'static str> 
     let take = b - a + 1;
     head::set(h, "Content-Range", format!("bytes {a}-{b}/{total}"));
     head::set(h, "Content-Length", take.to_string());
-    Ok(Some(Cut { skip: a - from, take }))
+    let skip = a - from;
+    Ok((Cut { skip, take }, true))
 }

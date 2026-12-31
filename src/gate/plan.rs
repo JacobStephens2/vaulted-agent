@@ -98,7 +98,14 @@ pub fn plan(
         }
         let binds = conf.binds_for(var);
         if binds.is_empty() {
-            unbound.push(var.clone());
+            if value.contains("PRIVATE KEY-----") {
+                p.notes.push(format!(
+                    "{var} holds a private key and no service for it is known. If it is for ssh, \
+                     name the login in gate.conf: bind = {var} = ssh://git@github.com"
+                ));
+            } else {
+                unbound.push(var.clone());
+            }
         }
         let mut slots: Vec<Slot> = Vec::new();
         for b in &binds {
@@ -251,7 +258,7 @@ fn pct(s: &str) -> String {
 /// Public prefixes that programs check before they will use a key. Keeping one
 /// tells the agent only which service issued the key, which the variable name
 /// says already. Longest first.
-const PREFIXES: &[(&str, usize)] = &[
+pub(super) const PREFIXES: &[(&str, usize)] = &[
     ("sk-ant-api03-", 95),
     ("sk-ant-oat01-", 95),
     ("sk-ant-", 95),

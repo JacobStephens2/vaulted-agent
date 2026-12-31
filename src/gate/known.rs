@@ -24,6 +24,17 @@ pub fn default_slots() -> Vec<Slot> {
         .collect()
 }
 
+/// Host keys that these services publish, as `known_hosts` lines. Checked against
+/// the fingerprints in their documentation.
+pub const HOST_KEYS: &[&str] = &[
+    "github.com,[ssh.github.com]:443 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+    "github.com,[ssh.github.com]:443 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=",
+    "gitlab.com,[altssh.gitlab.com]:443 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAfuCHKVTjquxvt6CM6tdG4SLp1Btn/nOeHHE5UOzRdf",
+    "gitlab.com,[altssh.gitlab.com]:443 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBFSMqzJeV9rUzU4kWitGjeR4PWSa29SPqJ1fVkhtj3Hw9xjLVXVYrU9QlYWrOLXBpQ6KWjbjTDTdDkoohFzgbEY=",
+    "bitbucket.org,[altssh.bitbucket.org]:443 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIazEu89wgQZ4bqs3d63QSMzYVa0MuJ2e2gKTKqu+UUO",
+    "bitbucket.org,[altssh.bitbucket.org]:443 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBPIQmuzMBuKdWeF4+a2sjSSpBK0iqitSQ+5BM9KhpexuGt20JpTVM7u5BDZngncgrqDMbWdxMWWOGtZ9UgbqgZE=",
+];
+
 /// `(variables, destinations)`, written as in `gate.conf`.
 ///
 /// A wildcard is only for names on which the service itself reads the request.
@@ -438,20 +449,52 @@ mod tests {
     #[test]
     fn key_making_calls_are_seen_through_path_tricks() {
         for (host, method, target) in [
-            ("api.github.com", "POST", "/app/installations/1/access_tokens"),
-            ("api.github.com", "POST", "//app/installations/1//access_tokens/?x=1"),
-            ("api.github.com", "post", "/x/../app/./installations/1/access%5Ftokens"),
-            ("api.github.com", "POST", "/app/installations/1/access%255Ftokens"),
+            (
+                "api.github.com",
+                "POST",
+                "/app/installations/1/access_tokens",
+            ),
+            (
+                "api.github.com",
+                "POST",
+                "//app/installations/1//access_tokens/?x=1",
+            ),
+            (
+                "api.github.com",
+                "post",
+                "/x/../app/./installations/1/access%5Ftokens",
+            ),
+            (
+                "api.github.com",
+                "POST",
+                "/app/installations/1/access%255Ftokens",
+            ),
             ("api.github.com", "POST", "/x/%2e%2e/USER/keys"),
             ("api.github.com", "PATCH", "/x%2f..%2fuser%2fkeys"),
             ("api.github.com", "POST", "/%ff/..%2fuser%2fkeys"),
             ("api.github.com", "POST", "/x\\..\\user\\keys"),
             ("api.github.com", "GET", "/copilot_internal/v2/token"),
-            ("git.corp.example", "POST", "/api/v4/projects/group%2Fsub%2Fp/access_tokens"),
-            ("git.corp.example", "GET", "/api/v4/projects/7/variables/TOKEN"),
-            ("git.corp.example", "POST", "/api/v4/personal_access_tokens/self/rotate.json"),
+            (
+                "git.corp.example",
+                "POST",
+                "/api/v4/projects/group%2Fsub%2Fp/access_tokens",
+            ),
+            (
+                "git.corp.example",
+                "GET",
+                "/api/v4/projects/7/variables/TOKEN",
+            ),
+            (
+                "git.corp.example",
+                "POST",
+                "/api/v4/personal_access_tokens/self/rotate.json",
+            ),
             ("api.openai.com", "POST", "/v1/organization/admin_api_keys"),
-            ("api.openai.com", "POST", "/v1/organization/projects/p/service_accounts;x"),
+            (
+                "api.openai.com",
+                "POST",
+                "/v1/organization/projects/p/service_accounts;x",
+            ),
             ("registry.npmjs.org", "PUT", "/-/user/org.couchdb.user:me"),
             ("api.stripe.com", "POST", "/v1/ephemeral_keys"),
         ] {
@@ -475,7 +518,10 @@ mod tests {
             ("registry.npmjs.org", "PUT", "/my-package"),
             ("slack.com", "POST", "/api/chat.postMessage"),
         ] {
-            assert!(!makes_a_key(host, method, target), "{method} {host}{target}");
+            assert!(
+                !makes_a_key(host, method, target),
+                "{method} {host}{target}"
+            );
         }
     }
 }

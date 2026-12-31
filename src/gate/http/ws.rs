@@ -20,8 +20,15 @@ pub struct Frames<'p> {
 
 enum State {
     Header,
-    Data { left: u64, last: bool },
-    Control { frame: Vec<u8>, header: usize, len: usize },
+    Data {
+        left: u64,
+        last: bool,
+    },
+    Control {
+        frame: Vec<u8>,
+        header: usize,
+        len: usize,
+    },
 }
 
 impl<'p> Frames<'p> {

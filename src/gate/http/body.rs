@@ -29,7 +29,11 @@ impl Body {
         }
     }
     pub fn length(n: u64) -> Self {
-        Self::new(if n == 0 { State::Done } else { State::Length(n) })
+        Self::new(if n == 0 {
+            State::Done
+        } else {
+            State::Length(n)
+        })
     }
     pub fn chunked() -> Self {
         Self::new(State::ChunkSize)
@@ -111,7 +115,12 @@ impl Body {
                     head::strip_hop(&mut self.trailers);
                     head::remove(
                         &mut self.trailers,
-                        &["content-length", "host", "authorization", "content-encoding"],
+                        &[
+                            "content-length",
+                            "host",
+                            "authorization",
+                            "content-encoding",
+                        ],
                     );
                     *at += n;
                     self.state = State::Done;
