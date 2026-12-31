@@ -117,6 +117,8 @@ pub(crate) struct Reader {
     pub user: String,
     /// The configured Service user, or why `defaults.conf` did not load.
     pub service_user: std::result::Result<Option<String>, String>,
+    /// The account that owns the token files when there is a gate (ADR 0007).
+    pub gate_user: Option<String>,
 }
 
 impl Reader {
@@ -124,15 +126,16 @@ impl Reader {
         Self {
             user: privilege::current_user(),
             service_user: Ok(service_user.map(str::to_owned)),
+            gate_user: None,
         }
     }
 
     pub(crate) fn from_runtime(paths: &Paths) -> Self {
+        let defaults = Defaults::load(paths);
         Self {
             user: privilege::current_user(),
-            service_user: Defaults::load(paths)
-                .map(|d| d.service_user)
-                .map_err(|e| e.to_string()),
+            gate_user: defaults.as_ref().ok().and_then(|d| d.gate_user.clone()),
+            service_user: defaults.map(|d| d.service_user).map_err(|e| e.to_string()),
         }
     }
 }
@@ -150,6 +153,22 @@ pub(crate) fn explain_unreadable(
     } else {
         format!("`{}`", reader.user)
     };
+    match &reader.gate_user {
+        Some(gate) if *gate == reader.user => {
+            return format!(
+                "{path} exists but cannot be read as {who}, the gate account ({source})\n  \
+                 Give it back to the gate: sudo vaulted-agent setup gate"
+            )
+        }
+        Some(gate) => {
+            return format!(
+                "{path} belongs to the gate account ({gate}), so that no agent can read the \
+                 vault token\n  {}",
+                run_as_root()
+            )
+        }
+        None => {}
+    }
     let mut msg = format!(
         "{path} exists but cannot be read as {who} ({source})\n  \
          Token files are often root:<service_user> mode 0640 so only that account can read them."
@@ -171,6 +190,12 @@ pub(crate) fn explain_unreadable(
         )),
     }
     msg
+}
+
+/// The command this process was started as, to be run again as root.
+pub(crate) fn run_as_root() -> String {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    format!("Run this as root: sudo vaulted-agent {}", args.join(" "))
 }
 
 /// A token file whose line `fault` does not parse, and the one fix: rewrite it
@@ -215,8 +240,9 @@ pub(crate) fn gid(
     }
 }
 
-/// Write `KEY=token` with mode 0640 through File replace, group chosen by
-/// [`gid`] from `service_user`, `SUDO_USER` and the effective uid.
+/// Write `KEY=token` through File replace: mode 0600 and owned by the gate
+/// account when there is one, else 0640 with the group chosen by [`gid`] from
+/// `service_user`, `SUDO_USER` and the effective uid. Returns the mode.
 ///
 /// The token is staged in a 0600 temp file and renamed over the old one, so it
 /// is never briefly world-readable nor truncated in place. An unchanged token
@@ -228,17 +254,34 @@ pub(crate) fn write(
     key: &str,
     token: &ManagerToken,
     service_user: Option<&str>,
-) -> Result<()> {
+    gate_user: Option<&str>,
+) -> Result<u32> {
     let body = format!("{}={}\n", key, token.expose());
     let sudo_user = std::env::var("SUDO_USER").ok();
-    let gid = gid(
-        service_user,
-        sudo_user.as_deref(),
-        is_euid_root(),
-        gid_for_user,
-    );
-    file_replace::replace(path, body.as_bytes(), Perms::Exact { mode: 0o640, gid })
-        .map_err(|e| Error::config_write(path, e))
+    let (mode, uid, gid) = match gate_user {
+        Some(gate) => {
+            let uid = crate::gate::account::uid_of(gate).ok_or_else(|| {
+                Error::Message(format!(
+                    "the gate account {gate} (gate_user in defaults.conf) does not exist\n  \
+                     Create it: sudo vaulted-agent setup gate"
+                ))
+            })?;
+            (0o600, Some(uid), gid_for_user(gate))
+        }
+        None => (
+            0o640,
+            None,
+            gid(
+                service_user,
+                sudo_user.as_deref(),
+                is_euid_root(),
+                gid_for_user,
+            ),
+        ),
+    };
+    file_replace::replace(path, body.as_bytes(), Perms::Exact { mode, uid, gid })
+        .map_err(|e| Error::config_write(path, e))?;
+    Ok(mode)
 }
 
 pub(crate) fn is_euid_root() -> bool {
@@ -370,6 +413,7 @@ mod tests {
         Reader {
             user: user.into(),
             service_user: Ok(service_user.map(Into::into)),
+            gate_user: None,
         }
     }
 
@@ -395,12 +439,25 @@ mod tests {
         let broken = Reader {
             user: "jacob".into(),
             service_user: Err("defaults.conf:2: bad".into()),
+            gate_user: None,
         };
         let msg = explain_unreadable("/etc/op.env", "denied", &broken);
         assert!(
             msg.contains("defaults.conf did not load: defaults.conf:2: bad"),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn a_gates_token_file_is_meant_to_be_unreadable() {
+        let mut r = reader("dev", Some("dev"));
+        r.gate_user = Some("va-gate".into());
+        let msg = explain_unreadable("/etc/op.env", "denied", &r);
+        assert!(msg.contains("belongs to the gate account"), "{msg}");
+        assert!(msg.contains("sudo vaulted-agent"), "{msg}");
+        r.user = "va-gate".into();
+        let msg = explain_unreadable("/etc/op.env", "denied", &r);
+        assert!(msg.contains("setup gate"), "{msg}");
     }
 
     #[test]

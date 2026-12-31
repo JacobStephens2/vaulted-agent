@@ -126,6 +126,7 @@ pub fn cmd_secrets(paths: &Paths, args: &[String], token_source: TokenSource) ->
         }
         "which" => {
             println!("Harness → variables (names only; values never printed)\n");
+            let gated = Defaults::load(paths)?.gate_user.is_some();
             // A read-only listing: one bad file is reported in its place
             // rather than hiding every Harness after it.
             for entry in Inventory::load(paths)?.harnesses() {
@@ -141,12 +142,21 @@ pub fn cmd_secrets(paths: &Paths, args: &[String], token_source: TokenSource) ->
                 println!("{name}  (backend={be} manifest={man})");
                 let man_path = &v.binding.manifest;
                 if man_path.is_file() {
-                    if let Ok(text) = fs::read_to_string(man_path) {
-                        if let Ok(map) = parse_dotenv_keys(&text) {
-                            for k in map.keys() {
-                                println!("  {k}");
+                    match fs::read_to_string(man_path) {
+                        Ok(text) => {
+                            if let Ok(map) = parse_dotenv_keys(&text) {
+                                for k in map.keys() {
+                                    match crate::gate::doctor::places(paths, k).filter(|_| gated) {
+                                        Some(place) => println!("  {k} -> {place}"),
+                                        None => println!("  {k}"),
+                                    }
+                                }
                             }
                         }
+                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                            println!("  (closed to this account. {})", token_file::run_as_root());
+                        }
+                        Err(_) => {}
                     }
                 } else {
                     println!("  (manifest missing: {})", man_path.display());
@@ -170,6 +180,22 @@ pub fn cmd_secrets(paths: &Paths, args: &[String], token_source: TokenSource) ->
                     }
                     other => positional.push(other),
                 }
+            }
+            let gate = Defaults::load(paths)?.gate_user;
+            let env_token = [TokenKind::Bws, TokenKind::Op]
+                .iter()
+                .any(|k| env::var(k.env_var()).is_ok_and(|v| !v.is_empty()));
+            if let Some(gate) = gate.filter(|g| {
+                !offline
+                    && !env_token
+                    && !token_file::is_euid_root()
+                    && *g != crate::privilege::current_user()
+            }) {
+                return Err(Error::Message(format!(
+                    "secrets validate asks the vault, and only the gate account ({gate}) and \
+                     root can read the vault token\n  {}",
+                    token_file::run_as_root()
+                )));
             }
             // Everything this machine reads, not everything it launches. The
             // manifest an operator forgets is exactly the one nothing launches
@@ -363,9 +389,22 @@ pub fn cmd_doctor(paths: &Paths) -> Result<()> {
     let reader = token_file::Reader {
         user: running_as.clone(),
         service_user: Ok(service_user.clone()),
+        gate_user: None,
     };
-    issues += report_token_file(paths, TokenKind::Bws, &reader);
-    issues += report_token_file(paths, TokenKind::Op, &reader);
+    let gate = match &defaults.gate_user {
+        Some(gate) => {
+            let agent = service_user.clone().unwrap_or_else(|| running_as.clone());
+            let g = crate::gate::doctor::report(paths, gate, &agent);
+            issues += g.issues;
+            warn += g.warnings;
+            Some(g)
+        }
+        None => {
+            issues += report_token_file(paths, TokenKind::Bws, &reader);
+            issues += report_token_file(paths, TokenKind::Op, &reader);
+            None
+        }
+    };
 
     let names = list_harness_names(paths)?;
     if names.is_empty() {
@@ -391,7 +430,10 @@ pub fn cmd_doctor(paths: &Paths) -> Result<()> {
             manifest: h.resolve_manifest_path(paths),
         };
         let man_path = &binding.manifest;
-        if !man_path.is_file() {
+        if let Some(why) = gate.as_ref().and_then(|g| g.closed_manifest(&binding)) {
+            // As it should be: this account runs the agents.
+            println!("  {why}");
+        } else if !man_path.is_file() {
             println!("  ERROR: cannot read {}", man_path.display());
             issues += 1;
         } else if let Err(e) = validate_manifest_file(&binding) {
@@ -399,6 +441,9 @@ pub fn cmd_doctor(paths: &Paths) -> Result<()> {
             issues += 1;
         } else {
             println!("  manifest syntax ok ({})", man_path.display());
+            if let Some(g) = &gate {
+                warn += g.report_keys(&binding);
+            }
             // Syntax is dotenv shape and nothing more. A reference that op's
             // scanner cannot read passes it and then aborts the injection of
             // the whole manifest at launch, so a report that stops at syntax
@@ -521,7 +566,9 @@ pub fn cmd_doctor(paths: &Paths) -> Result<()> {
                 warn += 1;
             }
         }
-        if let Some(cli) = be.required_cli() {
+        if let Some(g) = &gate {
+            issues += g.report_tool(be);
+        } else if let Some(cli) = be.required_cli() {
             let tool = cli.executable;
             if !backend_prerequisite::available(tool) {
                 println!("  ERROR: {tool} not on PATH or not executable");
@@ -626,6 +673,9 @@ fn setup_onepassword(paths: &Paths, token_source: TokenSource, set_token: bool) 
 }
 
 pub fn cmd_setup(paths: &Paths, args: &[String], token_source: TokenSource) -> Result<()> {
+    if args.first().is_some_and(|a| a == "gate") {
+        return crate::gate::setup::cmd(paths, &args[1..]);
+    }
     // The command line is checked, then every question asked, before anything
     // is written: a refused setup leaves the machine as it was.
     let (set_token, answers, backend) = match setup_interview::interview(
@@ -653,6 +703,7 @@ pub fn cmd_setup(paths: &Paths, args: &[String], token_source: TokenSource) -> R
     let token_source = match &answers {
         Some(a) => {
             a.apply(paths)?;
+            crate::gate::setup::after_defaults_change(paths)?;
             token_source.with_auth_mode(a.auth_mode)
         }
         None => {
@@ -797,6 +848,7 @@ pub fn usage(paths: &Paths) {
          \x20      vaulted-agent doctor\n\
          \x20      vaulted-agent secrets …\n\
          \x20      vaulted-agent setup [bitwarden|onepassword|pass|sops] [--set-token|--wire-only]\n\
+         \x20      vaulted-agent setup gate [--agent-user NAME] [--off]\n\
          \x20      vaulted-agent refresh [file]\n\
          \x20      vaulted-agent edit-manifest [name]\n\
          \x20      vaulted-agent auth-mode [mode]\n\
@@ -1037,10 +1089,24 @@ pub fn cmd_edit_manifest(paths: &Paths, args: &[String]) -> Result<()> {
 
     loop {
         open_in_editor(&path)?;
-        let text = fs::read_to_string(&path).map_err(|e| Error::Io {
-            path: path.clone(),
-            source: e,
-        })?;
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            // sudoedit let this account change a file it may not read.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                println!(
+                    "Saved. {} is closed to this account, so check it with: \
+                     sudo vaulted-agent secrets validate",
+                    path.display()
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                return Err(Error::Io {
+                    path: path.clone(),
+                    source: e,
+                })
+            }
+        };
         let checked = crate::validate::check_manifest(&text, &backends);
         let problems = checked.problems;
         if problems.is_empty() {
