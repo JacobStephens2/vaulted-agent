@@ -307,6 +307,8 @@ Interpret carefully:
 | `the gate did not start as …` | The line above it is the reason. If it mentions sudo: `sudo vaulted-agent setup gate` |
 | `the account … is as good as root` | Passwordless sudo, or a group such as `docker`. Take it away, or `sudo vaulted-agent setup gate --agent-user va-agent` |
 | `no known service for X` | The key has nowhere to go: add `bind = X = https://host` to `gate.conf`, or `open = X` if it is not a secret |
+| `… is closed to other accounts, so as a manifest chosen with -m …` | An agent cannot pick a closed file. Name it in a Harness, or `chmod 644` it if it holds references only |
+| `the gate account cannot read …` | `sudo vaulted-agent setup gate` gives it access |
 | `gate: … can be changed by …` / `… other accounts may read it` | Ownership or mode has drifted. `sudo vaulted-agent setup gate` repairs it |
 | `op.env: missing` | File really absent (or not a file) |
 | `op.env: unreadable` (`… exists but cannot be read as …`) | Present but EACCES - often need `service_user` or group/ACL, **not** a paste of the vault SA token |

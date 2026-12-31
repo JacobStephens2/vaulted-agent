@@ -2,8 +2,9 @@
 //! machine? Offline, and answered without reading a key.
 
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 
-use super::account::{self, uid_of};
+use super::account::{self, gid_of, uid_of};
 use super::conf::GateConf;
 use super::core::Scheme;
 use super::setup::{agent_verdict, rule_agents};
@@ -19,6 +20,7 @@ pub struct Gate {
     conf: Option<GateConf>,
     /// The agent's and the gate's uid, when both accounts exist.
     uids: Option<(u32, u32)>,
+    gate_gid: Option<u32>,
 }
 
 /// Check the gate and print what was found. `agent` is the account launches
@@ -30,6 +32,7 @@ pub fn report(paths: &Paths, gate: &str, agent: &str) -> Gate {
         user: gate.to_string(),
         conf: None,
         uids: uid_of(agent).zip(uid_of(gate)),
+        gate_gid: gid_of(gate),
     };
     println!("\ngate: on (keys are held by {gate}, agents run as {agent})");
     if g.uids.is_none() {
@@ -156,19 +159,25 @@ impl Gate {
         }
     }
 
-    /// For a Manifest that is closed to this account, as one with keys should
-    /// be: the line to print in place of a check of its text.
-    pub fn closed_manifest(&self, b: &Binding) -> Option<String> {
+    /// Can those read a Manifest who should? `Ok` with a line to print in place
+    /// of a check of its text, if this account cannot, and need not: it runs
+    /// the agents. `Err` if the gate cannot. `None` if there is nothing to say.
+    pub fn manifest_access(&self, b: &Binding) -> Option<Result<String, String>> {
         let (_, gate_uid) = self.uids?;
         let m = std::fs::metadata(&b.manifest).ok()?;
-        (b.backend.manifest_holds_secret_values()
-            && account::is_closed(&m, gate_uid)
-            && std::fs::File::open(&b.manifest).is_err())
-        .then(|| {
-            format!(
+        if !account::may_read(&m, gate_uid, self.gate_gid?) {
+            return Some(Err(format!(
+                "{} cannot read {}, so launches are refused. To let it: \
+                 sudo vaulted-agent setup gate",
+                self.user,
+                b.manifest.display()
+            )));
+        }
+        std::fs::File::open(&b.manifest).is_err().then(|| {
+            Ok(format!(
                 "manifest closed to agents ({}). Its names: sudo vaulted-agent secrets which",
                 b.manifest.display()
-            )
+            ))
         })
     }
 
@@ -180,6 +189,7 @@ impl Gate {
         };
         let mut warnings = 0;
         let entries = crate::manifest_entry::parse(&text).entries;
+        let public = std::fs::metadata(&b.manifest).is_ok_and(|m| m.mode() & 0o004 != 0);
         if let (Some((a, g)), false) = (self.uids, entries.is_empty()) {
             let open = std::fs::metadata(&b.manifest).is_ok_and(|m| !account::is_closed(&m, g));
             if b.backend == Backend::Plainfile && open {
@@ -194,7 +204,7 @@ impl Gate {
         let mut unknown = Vec::new();
         for e in &entries {
             if conf.open.contains(&e.var)
-                || (b.backend == Backend::OnePassword && !e.value.contains("op://"))
+                || (public && b.backend == Backend::OnePassword && !e.value.contains("op://"))
             {
                 println!("    {} -> the agent, as it is (not a secret)", e.var);
                 continue;

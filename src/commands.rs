@@ -430,9 +430,12 @@ pub fn cmd_doctor(paths: &Paths) -> Result<()> {
             manifest: h.resolve_manifest_path(paths),
         };
         let man_path = &binding.manifest;
-        if let Some(why) = gate.as_ref().and_then(|g| g.closed_manifest(&binding)) {
-            // As it should be: this account runs the agents.
+        let access = gate.as_ref().and_then(|g| g.manifest_access(&binding));
+        if let Some(Ok(why)) = access {
             println!("  {why}");
+        } else if let Some(Err(e)) = access {
+            println!("  ERROR: {e}");
+            issues += 1;
         } else if !man_path.is_file() {
             println!("  ERROR: cannot read {}", man_path.display());
             issues += 1;

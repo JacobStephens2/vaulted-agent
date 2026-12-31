@@ -12,7 +12,9 @@
   print that command when run without it. Scripts and timers that run them as
   the service account must change.
 - **`-m` and `run -m`** reach only files in the Manifest directory, and Manifests
-  and Extra manifests that are already configured.
+  and Extra manifests that are already configured. A Refs file chosen that way
+  must be readable by everyone (`0644`). A Harness's own Manifest may be closed:
+  `setup gate` makes it `root:va-gate 0640`.
 - **`pass`** needs its store and GPG key in the gate account's home. Vault
   programs must be in a system directory such as `/usr/local/bin`.
 - **An account with passwordless sudo, or in a group such as `docker`**, cannot

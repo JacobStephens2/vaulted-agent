@@ -142,12 +142,16 @@ fn set_token_replaces_a_malformed_token_file_once_the_token_verifies() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn");
-    child
+    match child
         .stdin
         .as_mut()
         .expect("stdin")
         .write_all(format!("{BWS_TOKEN}\n").as_bytes())
-        .expect("write stdin");
+    {
+        // A command that has no use for its input may be gone already.
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => panic!("write stdin: {e}"),
+        _ => {}
+    }
     let out = child.wait_with_output().expect("wait");
     assert!(out.status.success(), "{}", combined(&out));
     assert_eq!(
