@@ -1,0 +1,288 @@
+//! The forms in which MySQL, MariaDB and Redis keep a password.
+//!
+//! A login with the right to read them gets its own as well, and a short
+//! password can be worked out from it. They are recognised by their shape, all
+//! of them, and not by being the bound password's: a mask that only that one
+//! gets would tell whoever has the server repeat a list of guesses which is
+//! right. Lengths stay as they are.
+
+/// Fields of `mysql.user` as they are, in the text of `SHOW CREATE USER`, `SHOW
+/// GRANTS` and dumps (with some characters escaped), and all that in hex.
+///
+/// | plugin                  | form                                             |
+/// |-------------------------|--------------------------------------------------|
+/// | `mysql_native_password` | `*` and 40 upper case hex digits                 |
+/// | `caching_sha2_password` | `$A$005$`, 20 characters of salt, 43 of the hash |
+/// | `sha256_password`       | `$5$`, 20 characters of salt, `$`, 43 of the hash|
+/// | `parsec`                | `P0:`, 24 characters of salt, `:`, 43 of the key |
+///
+/// Crypt's own `$5$` hashes, which other programs store, have less salt.
+pub fn mysql(b: &mut [u8]) {
+    let mut at = 0;
+    while at < b.len() {
+        let rest = &b[at..];
+        let found = match rest {
+            [b'*' | b'$' | b'P', ..] => shape(&|i| rest.get(i).copied()),
+            // `*`, `$` and `P` in hex.
+            [b'2', b'A' | b'a' | b'4', ..] | [b'5', b'0', ..] => {
+                shape(&|i| hex_at(rest, i)).map(|(from, to)| (2 * from, 2 * to))
+            }
+            _ => None,
+        };
+        at += match found {
+            Some((from, to)) => {
+                b[at + from..at + to].fill(b'*');
+                to
+            }
+            None => 1,
+        };
+    }
+}
+
+/// Byte `i` of what `b` has in hex.
+fn hex_at(b: &[u8], i: usize) -> Option<u8> {
+    let digit = |i: usize| char::from(*b.get(i)?).to_digit(16);
+    Some((digit(2 * i)? << 4 | digit(2 * i + 1)?) as u8)
+}
+
+/// Characters of a hash or key of 32 bytes, in any kind of base64.
+const HASH: usize = 43;
+const SALT: usize = 20;
+/// With every character of it as `\u001f`.
+const LONGEST_SALT: usize = SALT * 6;
+
+/// Does one of the forms begin here? Then where its secret part lies.
+fn shape(at: &dyn Fn(usize) -> Option<u8>) -> Option<(usize, usize)> {
+    let all =
+        |from: usize, n: usize, is: fn(u8) -> bool| (from..from + n).all(|i| at(i).is_some_and(is));
+    let crypt = |c: u8| c.is_ascii_alphanumeric() || c == b'.' || c == b'/';
+    match (at(0)?, at(1)?, at(2)?) {
+        (b'*', ..) => {
+            let digit = |c: u8| c.is_ascii_digit() || (b'A'..=b'F').contains(&c);
+            all(1, 40, digit).then_some((1, 41))
+        }
+        (b'$', b'5', b'$') => {
+            let end = (3..=3 + LONGEST_SALT).find(|&i| at(i) == Some(b'$'))?;
+            (end >= 3 + SALT && all(end + 1, HASH, crypt)).then_some((3, end + 1 + HASH))
+        }
+        (b'$', b'A', b'$') if all(3, 3, |c| c.is_ascii_hexdigit()) && at(6)? == b'$' => {
+            let first = 7 + SALT;
+            let hash = (first..=7 + LONGEST_SALT).find(|&i| all(i, HASH, crypt))?;
+            let mut end = hash + HASH;
+            // Escaped, so in a text, where a quote ends it. The end of the salt
+            // may have been taken for the start of the hash. Where that leaves
+            // `hash` at `first`, this could as well be a row, whose next byte is
+            // a length: a letter or two of the hash may stay. The salt never
+            // does, and without it they say nothing.
+            while hash > first && end < hash + HASH + SALT && at(end).is_some_and(crypt) {
+                end += 1;
+            }
+            Some((7, end))
+        }
+        (b'P', _, b':') => {
+            let ok = all(3, 24, is_base64) && at(27)? == b':' && all(28, HASH, is_base64);
+            ok.then_some((3, 28 + HASH))
+        }
+        _ => None,
+    }
+}
+
+fn is_base64(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'+' || c == b'/'
+}
+
+/// The same for MariaDB's `ed25519`, which is 43 characters of base64 and no
+/// more, as many a harmless token is. So only where passwords are asked for.
+pub fn mariadb(b: &mut [u8]) {
+    mysql(b);
+    // Between quotes, in the hex of a text such as `global_priv.priv`.
+    let whole = 2 * HASH + 4;
+    for at in 0..b.len().saturating_sub(whole - 1) {
+        let text = &b[at..at + whole];
+        let quote = &text[..2];
+        if matches!(quote, b"22" | b"27")
+            && text.ends_with(quote)
+            && (1..=HASH).all(|i| hex_at(text, i).is_some_and(is_base64))
+        {
+            b[at + 2..at + whole - 2].fill(b'*');
+        }
+    }
+    for (is, n) in [
+        (is_base64 as fn(u8) -> bool, HASH),
+        (|c| c.is_ascii_hexdigit(), 2 * HASH),
+    ] {
+        let mut at = 0;
+        while at < b.len() {
+            let run = b[at..].iter().take_while(|&&c| is(c)).count();
+            // In a row, the byte before a field is its length. It can look like
+            // one more character, and so can the one after it. With other fields
+            // of `mysql.user` around, a run stays short.
+            let length = n as u8;
+            let alone = run == n && b.get(at + n) != Some(&b'=');
+            let first = if alone || run > n && at > 0 && b[at - 1] == length {
+                Some(at)
+            } else if (n + 1..3 * n).contains(&run) {
+                let marks = at..at + run - n;
+                marks.clone().find(|&i| b[i] == length).map(|i| i + 1)
+            } else {
+                None
+            };
+            if let Some(from) = first {
+                b[from..from + n].fill(b'*');
+            }
+            at += run.max(1);
+        }
+    }
+}
+
+/// Redis keeps an unsalted SHA-256 in hex.
+pub fn redis(b: &mut [u8]) {
+    for run in b.split_mut(|c| !c.is_ascii_hexdigit()) {
+        if run.len() >= 64 {
+            run.fill(b'*');
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Made up, in the forms that MySQL 8.0 and MariaDB store.
+    const NATIVE: &str = "*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19";
+    const SHA2: &str =
+        "$A$005$z\x0b\x1f'x\\-&\x07Oq\"\n\x01\x7f0Kjk%Yw3vRk0XyVhR2m1cC4o0yq2Zr7l9b1x/JtPqL5nE8.A";
+    const SHA256: &str =
+        "$5$\x02%f\"T\\kq'\n9Zb\x11\x13aK}uA$Xy3vRk0XyVhR2m1cC4o0yq2Zr7l9b1x/JtPqL5nE8.A";
+    const ED: &str = "ZIgUREUg5PVgQ6LskhXmO+eZLS0nC8be6HPjYWR4YJY";
+    const PARSEC: &str = "P0:lhXyNv1cIxpB8EnTxR7ON7S7:1l3rWRW1/jw45yrvYXB8eh02wzk7lcJcz4CMcWw2b+8";
+
+    fn hex(s: &[u8]) -> String {
+        s.iter().map(|c| format!("{c:02X}")).collect()
+    }
+
+    fn row(fields: &[&[u8]]) -> Vec<u8> {
+        let one = |f: &&[u8]| [&[f.len() as u8][..], f].concat();
+        fields.iter().map(one).collect::<Vec<_>>().concat()
+    }
+
+    fn sql(s: &str) -> String {
+        s.replace('\\', "\\\\")
+            .replace('\n', "\\n")
+            .replace('\'', "\\'")
+            .replace('"', "\\\"")
+    }
+
+    fn json(s: &str) -> String {
+        serde_json::Value::from(s).to_string()
+    }
+
+    /// Nothing of `form` beyond its public start may be left in `b`, and what
+    /// is around it must be as it was.
+    fn check(how: fn(&mut [u8]), before: &[u8], form: &[u8], after: &[u8], public: usize) {
+        let mut b = [before, form, after].concat();
+        how(&mut b);
+        let shown = String::from_utf8_lossy(&b).into_owned();
+        assert_eq!(
+            &b[..before.len() + public],
+            &[before, &form[..public]].concat(),
+            "{shown}"
+        );
+        let end = before.len() + form.len();
+        assert!(
+            b[before.len() + public..end].iter().all(|&c| c == b'*'),
+            "{shown}"
+        );
+        assert_eq!(&b[end..], after, "{shown}");
+    }
+
+    #[test]
+    fn a_stored_password_is_hidden_in_every_field_and_text() {
+        for (form, public) in [(NATIVE, 1), (SHA2, 7), (SHA256, 3), (PARSEC, 3)] {
+            let f = form.as_bytes();
+            assert!(f.len() < 251);
+            // The next field may have a length that looks like a letter.
+            for next in [&b"N"[..], &[b'x'; 0x41], &[b'x'; 0x30]] {
+                let row = row(&[b"app", f, next]);
+                let at = 5;
+                check(mysql, &row[..at], f, &row[at + f.len()..], public);
+            }
+            let created = b"CREATE USER `app`@`%` IDENTIFIED WITH 'plugin' AS '";
+            check(mysql, created, f, b"' REQUIRE NONE", public);
+        }
+    }
+
+    #[test]
+    fn also_escaped() {
+        for (form, public) in [(SHA2, 7), (SHA256, 3)] {
+            for text in [sql(form), sql(&sql(form)), form.replace('\'', "''")] {
+                check(mysql, b"AS '", text.as_bytes(), b"' REQUIRE", public);
+            }
+            let text = json(form);
+            let text = text.trim_matches('"').as_bytes();
+            check(mysql, b"{\"additional_password\": \"", text, b"\"}", public);
+        }
+    }
+
+    #[test]
+    fn also_in_hex() {
+        for (form, public) in [(NATIVE, 1), (SHA2, 7), (SHA256, 3), (PARSEC, 3)] {
+            let h = hex(form.as_bytes());
+            check(mysql, b"AS 0x", h.as_bytes(), b" REQUIRE", public * 2);
+            let low = h.to_lowercase();
+            check(mysql, b"\x52", low.as_bytes(), b"\x01N", public * 2);
+        }
+    }
+
+    #[test]
+    fn ed25519_is_hidden_when_asked_for() {
+        let f = ED.as_bytes();
+        for next in [&b"N"[..], &[b'x'; 0x41]] {
+            let row = row(&[b"localhost", b"app", b"ed25519", f, next]);
+            let at = row.len() - next.len() - 1 - f.len();
+            check(mariadb, &row[..at], f, &row[at + f.len()..], 0);
+        }
+        check(mariadb, b"VIA ed25519 USING '", f, b"' ", 0);
+        check(mariadb, b"\"authentication_string\":\"", f, b"\",", 0);
+        let whole = hex(format!("{{\"authentication_string\":\"{ED}\"}}").as_bytes());
+        let at = 2 * "{\"authentication_string\":\"".len();
+        let (before, rest) = whole.as_bytes().split_at(at);
+        check(mariadb, before, &rest[..86], &rest[86..], 0);
+        check(mariadb, b"V", hex(f).as_bytes(), b"\x01N", 0);
+        let mut b = f.to_vec();
+        mysql(&mut b);
+        assert_eq!(b, f);
+    }
+
+    #[test]
+    fn other_data_is_left_alone() {
+        let crypt = "$5$rounds=5000$saltsaltsaltsalt$Xy3vRk0XyVhR2m1cC4o0yq2Zr7l9b1x/JtPqL5nE8.A";
+        let git = "e83c5163316f89bfbde7d9ab23ca2e25604af290";
+        let blob = "+/8A".repeat(100);
+        for text in [
+            crypt,
+            &crypt.replace("rounds=5000$", ""),
+            git,
+            "$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW",
+            "a * 40 = $5$ and $A$ 2A24 P0: ",
+            &blob,
+            "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+        ] {
+            let mut b = text.as_bytes().to_vec();
+            mariadb(&mut b);
+            assert_eq!(b, text.as_bytes());
+        }
+    }
+
+    #[test]
+    fn pieces_and_ends_do_no_harm() {
+        let all = [NATIVE, SHA2, SHA256, PARSEC, ED].concat();
+        let hex = hex(all.as_bytes());
+        for text in [all.as_bytes(), hex.as_bytes()] {
+            for from in 0..text.len() {
+                mariadb(&mut text[from..].to_vec());
+                mariadb(&mut text[..from].to_vec());
+            }
+        }
+    }
+}

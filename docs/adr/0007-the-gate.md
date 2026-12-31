@@ -51,6 +51,14 @@ the last step, towards the service it is bound to, and ends with the agent.
   `pg_read_all_data`, replication, members of such roles). If so, there is nothing
   to be won by guessing, and the stored forms of the session's passwords are masked
   whatever their length. If not, the form of a short password is left alone.
+- **The other databases' stored passwords are masked by shape.** MySQL's and
+  MariaDB's forms (`*HEX`, `$A$005$`, `$5$` with 20 characters of salt, `P0:`),
+  also in hex, become `*` in every reply, whoever they belong to: a mask for the bound password alone would answer guesses. The
+  price is that an application's own table in one of these forms (the old
+  `PASSWORD()` function) reads as stars, and that a dump of the `mysql` schema
+  made through the gate cannot be restored. MariaDB's `ed25519` looks like any
+  token of 43 characters, so it is masked only on a connection that has asked
+  for stored passwords, and so is Redis' SHA-256.
 
 ## Invariants (additions to CONTEXT.md)
 
@@ -95,6 +103,13 @@ be guessed, and an md5 form logs in as it is. The launch asks the server and war
 of such a login with fewer than 16 characters, if the server answers within two
 seconds. `va doctor` stays offline, so it can only point out bindings for the user
 `postgres`. Bind an ordinary user where you can.
+
+**So can a MySQL or MariaDB login that may read `mysql.user`**, with
+`REVERSE(authentication_string)`, `TO_BASE64()`, another character set or a
+comparison with a guess. MariaDB's `ed25519` also gets out if the login hides from the gate that it
+asks for it, or joins it to other text. The launch asks and warns here too, and
+`va doctor` points out bindings for the user `root`. Redis does not compute on its
+stored passwords.
 
 ## Rejected
 

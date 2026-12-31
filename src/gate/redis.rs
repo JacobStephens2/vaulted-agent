@@ -34,6 +34,7 @@ use std::net::{TcpListener, TcpStream};
 use super::plan::Local;
 use super::relay::{self, Filter, Link, Masker};
 use super::scrub::{self, Patterns};
+use super::stored;
 use super::{Ctx, Shared};
 
 /// Most a command may take up that the gate has to read whole, and anything
@@ -285,7 +286,9 @@ impl Resp<'_> {
                 None
             }
             b"ACL" => {
-                self.mask.hashes |= is(1, "GETUSER") || is(1, "LIST");
+                if is(1, "GETUSER") || is(1, "LIST") {
+                    self.mask.stored = stored::redis;
+                }
                 is(1, "SETUSER").then_some("ACL SETUSER")
             }
             b"CONFIG" => {

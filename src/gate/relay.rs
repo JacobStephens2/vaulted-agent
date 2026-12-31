@@ -500,8 +500,8 @@ const LAG: usize = 1024;
 /// an incomplete one can wait, because so does the client.
 pub struct Masker<'p> {
     patterns: &'p Patterns,
-    /// Mask everything that could be a SHA-256 in hex as well.
-    pub hashes: bool,
+    /// Masks the forms in which this server keeps passwords (`stored`).
+    pub stored: fn(&mut [u8]),
     /// Of a unit that comes in several parts, the end as it came: what is held
     /// back, and before that as much again that has left already, so that a
     /// match reaching into the rest is still seen.
@@ -514,7 +514,7 @@ impl<'p> Masker<'p> {
     pub fn new(patterns: &'p Patterns) -> Self {
         Self {
             patterns,
-            hashes: false,
+            stored: |_| {},
             end: Vec::new(),
             held: 0,
             open: false,
@@ -527,13 +527,7 @@ impl<'p> Masker<'p> {
 
     fn mask(&self, b: &mut [u8]) {
         self.patterns.mask_all(b);
-        if self.hashes {
-            for run in b.split_mut(|c| !c.is_ascii_hexdigit()) {
-                if run.len() >= 64 {
-                    run.fill(b'*');
-                }
-            }
-        }
+        (self.stored)(b);
     }
 
     /// The next bytes of a unit. `ends` says they are its last.
@@ -572,14 +566,14 @@ pub mod tests {
     pub const KEY: &str = "R3al-Database-Passw0rd-9fQ2zR7Lm4";
     pub const STAND_IN: &str = "va0123456789abcdef0123456789abcdef";
 
-    /// A session with one binding, `url`, whose agent runs as `agent_uid`.
+    /// A session with one binding, `url` (with a password or for `KEY`), whose agent runs as `agent_uid`.
     pub fn session(url: &str, agent_uid: u32) -> (Shared, Local) {
-        let (bind, _) = split_url(url).unwrap();
+        let (bind, key) = split_url(url).unwrap();
         let mut ring = Keyring::new();
         ring.add(
             "DB",
             STAND_IN.into(),
-            KEY.into(),
+            key.unwrap_or(KEY.into()).into(),
             vec![bind.dest.clone()],
             bind.slots.clone(),
         );
