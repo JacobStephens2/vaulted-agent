@@ -7,7 +7,8 @@
 //! right. Lengths stay as they are.
 
 /// Fields of `mysql.user` as they are, in the text of `SHOW CREATE USER`, `SHOW
-/// GRANTS` and dumps (with some characters escaped), and all that in hex.
+/// GRANTS` and dumps (with some characters escaped), all that in hex, and in every
+/// character set of the servers.
 ///
 /// | plugin                  | form                                             |
 /// |-------------------------|--------------------------------------------------|
@@ -19,24 +20,72 @@
 /// Crypt's own `$5$` hashes, which other programs store, have less salt.
 pub fn mysql(b: &mut [u8]) {
     let mut at = 0;
-    while at < b.len() {
+    while let Some(n) = b[at..].iter().position(|&c| STARTS[c as usize]) {
+        at += n;
         let rest = &b[at..];
-        let found = match rest {
-            [b'*' | b'$' | b'P', ..] => shape(&|i| rest.get(i).copied()),
-            // `*`, `$` and `P` in hex.
-            [b'2', b'A' | b'a' | b'4', ..] | [b'5', b'0', ..] => {
-                shape(&|i| hex_at(rest, i)).map(|(from, to)| (2 * from, 2 * to))
+        let (found, step) = match rest {
+            [b'*' | b'$' | b'P', 0, 0, 0, ..] => (shape(&|i| wide(rest, i, 4)), 4),
+            [b'*' | b'$' | b'P', 0, ..] => (shape(&|i| wide(rest, i, 2)), 2),
+            [b'*' | b'$' | b'P', ..] => (shape(&|i| rest.get(i).copied()), 1),
+            [b'2', b'A' | b'a' | b'4', ..] | [b'5', b'0', ..] => (shape(&|i| hex_at(rest, i)), 2),
+            [b'@', b'0', b'0', b'2', ..] => {
+                let (text, places) = names_undone(rest);
+                let found = shape(&|i| text.get(i).copied());
+                (found.map(|(from, to)| (places[from], places[to])), 1)
             }
-            _ => None,
+            _ => (None, 1),
         };
         at += match found {
+            Some((from, to)) if step == 4 || rest.get(1) == Some(&0) => {
+                // Only the characters, which may have the zeros on either side.
+                let all = b[at + from * step..].iter_mut().step_by(step);
+                all.take(to - from).for_each(|c| *c = b'*');
+                (to - 1) * step + 1
+            }
             Some((from, to)) => {
-                b[at + from..at + to].fill(b'*');
-                to
+                b[at + from * step..at + to * step].fill(b'*');
+                to * step
             }
             None => 1,
         };
     }
+}
+
+/// Bytes with which a form can begin in one of its writings.
+const STARTS: [bool; 256] = {
+    let mut t = [false; 256];
+    let all = b"*$P25@";
+    let mut i = 0;
+    while i < all.len() {
+        t[all[i] as usize] = true;
+        i += 1;
+    }
+    t
+};
+
+/// Character `i` of a text of `step` bytes a character, in either byte order.
+/// `b` begins with the one byte of its first that is not zero. The agent picks
+/// the character set of every reply: `set character_set_results = utf16`.
+fn wide(b: &[u8], i: usize, step: usize) -> Option<u8> {
+    let at = i * step;
+    let c = *b.get(at)?;
+    let zeros = &b[(at + 1).saturating_sub(step)..at];
+    zeros.iter().all(|&z| z == 0).then_some(c)
+}
+
+/// The same for MariaDB's character set `filename`, which writes `$` as `@0024`.
+/// Gives as much text as a form can have, and where in `b` each character is.
+fn names_undone(b: &[u8]) -> (Vec<u8>, Vec<usize>) {
+    let (mut text, mut places) = (Vec::new(), vec![0]);
+    let mut at = 0;
+    while text.len() < 200 && at < b.len() {
+        let code = b.get(at + 1..at + 5).filter(|_| b[at] == b'@');
+        let c = code.and_then(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok());
+        text.push(c.unwrap_or(b[at]));
+        at += if c.is_some() { 5 } else { 1 };
+        places.push(at);
+    }
+    (text, places)
 }
 
 /// Byte `i` of what `b` has in hex.
@@ -231,6 +280,37 @@ mod tests {
             check(mysql, b"AS 0x", h.as_bytes(), b" REQUIRE", public * 2);
             let low = h.to_lowercase();
             check(mysql, b"\x52", low.as_bytes(), b"\x01N", public * 2);
+        }
+    }
+
+    #[test]
+    fn also_in_other_character_sets() {
+        for (form, public) in [(NATIVE, 1), (SHA2, 7), (SHA256, 3)] {
+            let text = format!("GRANT USAGE ON *.* TO `u` IDENTIFIED '{form}' x");
+            let from = text.find(form).unwrap() + public;
+            let shown = text.replace(&form[public..], &"*".repeat(form.len() - public));
+            let utf = |s: &str, zeros: [usize; 2]| -> Vec<u8> {
+                let zeros = zeros.map(|n| vec![0; n]);
+                let all = s.bytes().map(|c| [&zeros[0][..], &[c], &zeros[1]].concat());
+                all.collect::<Vec<_>>().concat()
+            };
+            for z in [[1, 0], [0, 1], [3, 0], [0, 3]] {
+                let mut b = utf(&text, z);
+                mysql(&mut b);
+                assert_eq!(b, utf(&shown, z), "{form} {z:?}");
+            }
+            let name = |s: &str| -> String {
+                let one = |c: char| match c {
+                    _ if c.is_ascii_alphanumeric() => c.to_string(),
+                    _ => format!("@{:04x}", c as u8),
+                };
+                s.chars().map(one).collect()
+            };
+            let mut b = name(&text).into_bytes();
+            mysql(&mut b);
+            let (public, rest) = (name(&text[..from]), name(&form[public..]).len());
+            let whole = format!("{public}{}@0027@0020x", "*".repeat(rest));
+            assert_eq!(String::from_utf8(b).unwrap(), whole);
         }
     }
 

@@ -64,10 +64,10 @@ the last step, towards the service it is bound to, and ends with the agent.
   who starts a login.
 - **The other databases' stored passwords are masked by shape.** MySQL's and
   MariaDB's forms (`*HEX`, `$A$005$`, `$5$` with 20 characters of salt, `P0:`),
-  also in hex, become `*` in every reply, whoever they belong to: a mask for the bound password alone would answer guesses. The
-  price is that an application's own table in one of these forms (the old
-  `PASSWORD()` function) reads as stars, and that a dump of the `mysql` schema
-  made through the gate cannot be restored. MariaDB's `ed25519` looks like any
+  also in hex, become `*` in every reply, whoever they belong to: a mask for the
+  bound password alone would answer guesses. The price is that an application's
+  own table in one of these forms (the old `PASSWORD()` function) reads as stars,
+  and that a dump of the `mysql` schema made through the gate cannot be restored. MariaDB's `ed25519` looks like any
   token of 43 characters, so it is masked only on a connection that has asked
   for stored passwords, and so is Redis' SHA-256.
 
@@ -152,12 +152,22 @@ password from it. The launch asks the server only about short passwords, for up 
 seconds, so for one stored as md5 the first connection brings the news. `va doctor`
 stays offline and can only point out bindings for the user `postgres`.
 
-**A MySQL or MariaDB login that may read `mysql.user`** gets past the masks too, with
-`REVERSE(authentication_string)`, `TO_BASE64()`, another character set or a
-comparison with a guess. MariaDB's `ed25519` also gets out if the login hides from the gate that it
-asks for it, or joins it to other text. The launch asks and warns here too, and
-`va doctor` points out bindings for the user `root`. Redis does not compute on its
-stored passwords.
+**A MySQL or MariaDB login with a short password gets no connection if it could
+read `mysql.user`.** No mask holds against `REVERSE(authentication_string)`,
+`TO_BASE64()` or a comparison with a guess, so for a password of fewer than 16
+characters the gate asks the server at each login (`SHOW GRANTS`, roles included,
+and a query of the table) and refuses any answer it cannot read as harmless. The
+launch says the same in advance. `va doctor`, being offline, points out bindings
+for the user `root`. With 16 random characters or more the stored form is of no
+use, and the masks are a second layer.
+
+MariaDB shows every user its own hash in `SHOW GRANTS` and `SHOW CREATE USER`
+(MySQL writes `<secret>`). There the mask is enough: these statements cannot be a
+subquery, a cursor or the source of a table or variable, so SQL cannot go on with
+the hash. All a client can change is the character set, and the mask knows those.
+MariaDB's `ed25519` can still get out, but the gate cannot log in with it. The same
+holds for Redis: scripts and functions may not call `ACL` or `CONFIG` (checked
+with 6.2 and 7.0).
 
 ## Rejected
 
