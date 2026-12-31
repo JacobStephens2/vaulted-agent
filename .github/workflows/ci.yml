@@ -38,3 +38,13 @@ jobs:
         run: sudo apt-get install -y acl
       - name: Gate end to end
         run: sudo tests/gate_e2e.sh target/debug/vaulted-agent
+
+  # The proof of src/gate/proved.rs; see proof/README.md.
+  proof:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Nix, to fetch the pinned checker
+        run: sudo apt-get update && sudo apt-get install -y nix-bin
+      - name: Check the proof
+        run: proof/check.sh

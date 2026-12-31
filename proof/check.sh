@@ -36,35 +36,44 @@ if ! check "$src" >"$work/log"; then
 fi
 grep '0 errors found' "$work/log"
 
-# rejected FILE WHAT: the checker must say no, and because of the proof, not of a typo.
-bad=0 count=0
-rejected() {
-  count=$((count + 1))
-  if check "$1" >"$work/log"; then
-    echo "NOT NOTICED: $2" >&2
-    bad=1
-  elif ! grep -qE 'error: (Cannot prove|No matching|Assertion might|Potential|Pointer may|Function leaks|Consuming|The arguments)' "$work/log"; then
-    echo "REJECTED FOR ANOTHER REASON: $2" >&2
-    grep -m1 'error' "$work/log" >&2 || true
-    bad=1
-  fi
-}
-
 # Break the code in each of these ways. Lines: old text => new text; the old
 # text must occur exactly once.
+mkdir "$work/m"
+count=0
 while IFS= read -r line; do
   [ -n "$line" ] || continue
+  count=$((count + 1))
   OLD=${line%% => *} NEW=${line#* => } perl -0pe '
     my $n = () = /\Q$ENV{OLD}\E/g; die "mutant matches $n times: $ENV{OLD}\n" if $n != 1;
-    s/\Q$ENV{OLD}\E/$ENV{NEW}/' "$src" >"$work/m.rs"
-  rejected "$work/m.rs" "$line"
+    s/\Q$ENV{OLD}\E/$ENV{NEW}/' "$src" >"$work/m/$count.rs"
+  echo "$line" >"$work/m/$count.what"
 done <proof/mutants.txt
 
-# `false` must not be provable at the start of any function: that would mean a
-# `req` that nothing can meet, and an empty proof.
-for n in $(awk '/^(pub )?unsafe fn /{f=1} f && /^{$/{print NR; f=0}' "$src"); do
-  sed "${n}s/.*/{ \/\/@ assert false;/" "$src" >"$work/m.rs"
-  rejected "$work/m.rs" "false provable at line $n"
+# `false` must not be provable at the start of any function, nor in any loop:
+# that would mean a `req` or `inv` that nothing can meet, and an empty proof.
+for n in $(awk '/^(pub )?unsafe fn / {f = 1}
+                f && /^{$/ || /^ *\/\/@ inv / || i && /@\*\/$/ {print NR; f = i = 0}
+                /^ *\/\*@ inv / {i = 1}' "$src"); do
+  count=$((count + 1))
+  sed "${n}a //@ assert false;" "$src" >"$work/m/$count.rs"
+  echo "false provable at line $n" >"$work/m/$count.what"
 done
-[ "$bad" = 0 ] || exit 1
+
+# The checker must say no, and because of the proof, not of a typo.
+rejected() {
+  what=$(cat "${1%.rs}.what")
+  if check "$1" >"$1.log"; then
+    echo "NOT NOTICED: $what"
+  elif ! grep -qE 'error: (Cannot prove|No matching|Assertion might|Potential|Pointer may|Function leaks|Consuming|The arguments)' "$1.log"; then
+    echo "REJECTED FOR ANOTHER REASON: $what"
+    grep -m1 'error' "$1.log" || true
+  fi
+}
+export -f check rejected
+export zlib verifast
+find "$work/m" -name '*.rs' -print0 | xargs -0 -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'rejected "$1"' _ {} >"$work/bad"
+if [ -s "$work/bad" ]; then
+  cat "$work/bad" >&2
+  exit 1
+fi
 echo "$count broken versions, all rejected"

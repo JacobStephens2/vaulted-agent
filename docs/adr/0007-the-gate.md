@@ -32,7 +32,8 @@ the last step, towards the service it is bound to, and ends with the agent.
   the operator wants, and `for *` says so. The agent's bundle holds only the
   unlimited ones, because a bundle has no way to name hosts.
 - **Own process for the key, small pure core for the rule.** `src/gate/proved.rs`
-  decides where a key may go. It has no I/O and is proved (proof/README.md).
+  decides where a key may go and masks replies. It has no I/O and is proved
+  (proof/README.md).
 - **Replies are scrubbed** of the key and its common encodings, because services
   echo requests. A mask also answers a guess, so only runs that
   carry 16 characters of a key's secret part are masked, or the whole of a
