@@ -21,7 +21,10 @@ pub struct Net {
     roots_pem: String,
 }
 
-/// The one crypto library both sides of the gate use.
+/// The one crypto library both sides of the gate use. `ring` has no
+/// post-quantum key exchange, hence the deprecation; it is kept because the
+/// static musl release (ADR 0001) needs no C toolchain of its own with it.
+#[allow(deprecated)]
 pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
