@@ -52,6 +52,8 @@ fn usage() -> Error {
 
 struct Ask {
     pid: u32,
+    /// The asking side sent a Manager token.
+    token: bool,
 }
 
 fn read_ask() -> Result<Ask> {
@@ -68,12 +70,14 @@ fn read_ask() -> Result<Ask> {
         .and_then(|p| u32::try_from(p).ok())
         .ok_or_else(|| Error::Message("gate: no launcher pid".into()))?;
     // auth_mode = prompt: the person typed the Manager token at the launcher.
+    let mut token = false;
     for name in [TokenKind::Bws, TokenKind::Op].map(TokenKind::env_var) {
         if let Some(t) = v["token"][name].as_str() {
             std::env::set_var(name, t);
+            token = true;
         }
     }
-    Ok(Ask { pid })
+    Ok(Ask { pid, token })
 }
 
 /// Set up one session. What it returns serves until the agent is gone.
@@ -102,6 +106,9 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
     };
     for ca in &conf.ca {
         account::trusted(Path::new(&ca.path), agent_uid)?;
+    }
+    if ask.token {
+        nothing_to_mix(&binding, &conf)?;
     }
     let secrets = resolve(paths, &defaults, &binding, agent_uid)?;
     let literals = literals(&binding);
@@ -252,6 +259,45 @@ fn select(
     Ok((binding, aliases))
 }
 
+/// The agent's account can send a token too: one for a vault of its own, whose
+/// answers it chooses. Put into one file with keys of the operator's, they could
+/// say where those go (`postgres://app:KEY@{{ op://V/db/host }}/app`). So with a
+/// token from outside, a closed 1Password file may hold references only.
+fn nothing_to_mix(binding: &Binding, conf: &GateConf) -> Result<()> {
+    if binding.backend != Backend::OnePassword || is_open(&binding.manifest) {
+        return Ok(());
+    }
+    let mixed: Vec<String> = crate::validate::validate_manifest_file(binding)?
+        .into_entries()
+        .into_iter()
+        .filter(|(var, value)| !conf.open.contains(var) && !is_one_reference(value))
+        .map(|(var, _)| var)
+        .collect();
+    if mixed.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Message(format!(
+        "gate: {} is closed and has text of its own in {}, which may be a secret. With a vault \
+         token given at launch it may hold references only. Move the value to the vault, or if \
+         it is not a secret: open = NAME in gate.conf",
+        binding.manifest.display(),
+        mixed.join(", ")
+    )))
+}
+
+fn is_one_reference(value: &str) -> bool {
+    let v = value.trim();
+    let v = v
+        .strip_prefix("{{")
+        .and_then(|v| v.strip_suffix("}}"))
+        .map_or(v, str::trim);
+    let (path, query) = v.split_once('?').unwrap_or((v, "attribute="));
+    crate::onepassword::is_readable(path)
+        && ["attribute=", "ssh-format="]
+            .iter()
+            .any(|q| query.starts_with(q))
+}
+
 fn is_open(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.mode() & 0o004 != 0)
 }
@@ -291,6 +337,12 @@ fn resolve(
         account::gate_tool(cli.executable, &path, agent_uid, unsafe { libc::geteuid() })?;
     }
     std::env::set_var("PATH", path);
+    // Vault programs take their settings from here, the server's address too.
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match home.filter(|h| h.exists()) {
+        Some(home) => drop(account::trusted(&home, agent_uid)?),
+        None => std::env::set_var("HOME", "/nonexistent"),
+    }
     let source = TokenSource::from_configured_mode(defaults.auth_mode, false);
     let got = backend::resolve_with(
         ResolveInput::Launch(binding),
@@ -300,15 +352,18 @@ fn resolve(
     for name in crate::env_scrub::MANAGER_TOKEN_VARS {
         std::env::remove_var(name);
     }
-    if binding.backend == Backend::Plainfile {
+    if binding.backend.manifest_holds_secret_values() {
         // Its errors quote the file, and this goes to the agent's terminal.
+        // `sops` does so with any line it cannot read, of any file.
         let got = got.map_err(|_| {
             Error::Message(format!(
-                "gate: {} does not parse. To see why: sudo vaulted-agent secrets validate",
-                binding.manifest.display()
+                "gate: {} cannot be read as a {} file. To see why: \
+                 sudo vaulted-agent secrets validate",
+                binding.manifest.display(),
+                binding.backend
             ))
         })?;
-        if !got.is_empty() {
+        if binding.backend == Backend::Plainfile && !got.is_empty() {
             account::closed(&binding.manifest)?;
         }
         return Ok(got);
@@ -493,6 +548,35 @@ mod tests {
         let sneaky = format!("{}/../op.env", paths.manifest_dir.display());
         for no in ["../op.env", &token, &sneaky, "/etc/shadow", ""] {
             assert!(on_offer(&paths, no).is_err(), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_token_from_outside_is_not_mixed_with_keys_in_the_file() {
+        let t = tempfile::tempdir().unwrap();
+        let manifest = t.path().join("refs.env");
+        let check = |text: &str, mode| {
+            std::fs::write(&manifest, text).unwrap();
+            std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(mode)).unwrap();
+            let binding = Binding {
+                backend: Backend::OnePassword,
+                manifest: manifest.clone(),
+            };
+            let conf = GateConf::parse("open = AWS_REGION").unwrap();
+            nothing_to_mix(&binding, &conf).map_err(|e| e.to_string())
+        };
+        let refs = "A=op://V/item/field\nB=\"{{ op://V/my item/field }}\"\n\
+                    C=op://V/item/one-time password?attribute=otp\nAWS_REGION=us-east-1\n";
+        assert_eq!(check(refs, 0o600), Ok(()));
+        for mixed in [
+            "DB=postgres://app:R3al@{{ op://V/db/host }}/app",
+            "DB=op://V/db/host:R3al",
+            "DB_HOST=op://V/db/host\nDB=R3al",
+        ] {
+            let why = check(mixed, 0o640).unwrap_err();
+            assert!(why.contains(" DB,") && !why.contains("R3al"), "{why}");
+            // The agent can read an open file anyway.
+            assert_eq!(check(mixed, 0o644), Ok(()));
         }
     }
 
