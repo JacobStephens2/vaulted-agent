@@ -184,9 +184,11 @@ impl Patterns {
         }
         // So many that few places in a text have the hash of a pattern by chance.
         let slots = (m * 32).next_power_of_two().max(1 << 15);
+        // Only looked at for the few that remain, so it can be small.
+        let few = slots / 16;
         let mut t = Patterns {
             used: vec![0; slots],
-            heads: vec![0; slots],
+            heads: vec![0; few],
             next: vec![0; m],
             starts,
             bytes,
@@ -212,6 +214,7 @@ impl Patterns {
                 t.a,
                 t.b,
                 slots - 1,
+                few - 1,
             )
         };
         t
@@ -286,7 +289,8 @@ impl Patterns {
             longest: self.longest,
             a: self.a,
             b: self.b,
-            mask: self.heads.len() - 1,
+            mask: self.used.len() - 1,
+            few: self.heads.len() - 1,
         }
     }
 }
