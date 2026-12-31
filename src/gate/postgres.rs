@@ -37,7 +37,8 @@
 //! gets it past any mask (`reverse`). So:
 //!
 //! - A login is refused if the gate holds a password for its server that is short or
-//!   stored as md5, whatever the login may read.
+//!   stored as md5, whatever the login may read. The server is known by its address
+//!   ([`net::Net::same_server`]).
 //! - The form of a long password under SCRAM is of no use to anyone. Whatever looks
 //!   like one is masked all the same. By shape, whoever it belongs to.
 //! - A replication connection is refused. It can copy the whole server, compressed
@@ -160,6 +161,8 @@ enum Fail {
     Server(Vec<u8>),
     /// SQLSTATE and text.
     Gate(&'static str, String),
+    /// No connection to the server.
+    Away(String),
     /// The agent could work out a password.
     Weak(String),
 }
@@ -255,6 +258,7 @@ impl Door {
             Ok(session) => return self.relay(agent, session),
             Err(Fail::Server(body)) => return refuse(agent, &message(b'E', &body)),
             Err(Fail::Gate(code, text)) => (code, text),
+            Err(Fail::Away(text)) => ("08001", text),
             Err(Fail::Weak(text)) => ("28000", text),
         };
         let text = format!("vaulted-agent gate: {text}");
@@ -354,13 +358,10 @@ impl Door {
             "require" | "no-verify" | "verify-ca" | "verify-full" => (true, true),
             m => return Err(Fail::Gate("08001", format!("unknown sslmode '{m}'"))),
         };
-        let broken = |what: &str, e: io::Error| {
-            Fail::Gate("08001", format!("cannot {what} the server at {at}: {e}"))
-        };
         let net = &self.ctx.net;
         let mut tcp = net
             .tcp(host, dest.port)
-            .map_err(|e| broken("connect to", e))?;
+            .map_err(|e| Fail::Away(format!("cannot connect to the server at {at}: {e}")))?;
         tcp.set_read_timeout(Some(LOGIN))?;
         tcp.set_write_timeout(Some(LOGIN))?;
 
@@ -385,9 +386,10 @@ impl Door {
             };
         }
         let ((r, w), doubt, channel) = if tls {
-            let (up, proof) = net
-                .tls_judged(host, tcp)
-                .map_err(|e| broken("set up TLS with", e))?;
+            let (up, proof) = net.tls_judged(host, tcp).map_err(|e| {
+                let text = format!("cannot set up TLS with the server at {at}: {e}");
+                Fail::Gate("08001", text)
+            })?;
             let enough = match &proof {
                 Proof::Name => true,
                 Proof::Chain => mode != "verify-full",
@@ -429,7 +431,7 @@ impl Door {
             Some(u) => u.clone().into_bytes(),
             None => own,
         };
-        if let Some(l) = self.here().find(|l| self.is_short(l)) {
+        if let Some(l) = plan::short_here(&self.ctx, &self.local, &self.all) {
             return Err(weak(l, &format!("has fewer than {SHORT} characters")));
         }
         let var = &self.local.var;
@@ -623,23 +625,16 @@ impl Door {
         })
     }
 
-    /// All bindings for this server.
-    fn here(&self) -> impl Iterator<Item = &Local> {
-        let others = self.all.iter().filter(|l| **l != self.local);
-        std::iter::once(&self.local).chain(others.filter(|l| l.bind.dest == self.local.bind.dest))
-    }
-
-    fn is_short(&self, l: &Local) -> bool {
-        let key = self.ctx.ring.unlock(&l.bind.dest, l.stand_in.as_bytes());
-        !rds::is_for(&l.bind) && key.is_some_and(|k| scrub::secret_part(k).len() < SHORT)
-    }
-
     /// This session could get at the other passwords for this server as well.
     fn look_around(&self) -> Result<(), Fail> {
         if self.looked.load(Relaxed) {
             return Ok(());
         }
-        for l in self.here().skip(1).filter(|l| !rds::is_for(&l.bind)) {
+        let dest = &self.local.bind.dest;
+        let others = self.all.iter().filter(|l| **l != self.local);
+        let near = |l: &&Local| self.ctx.net.same_server(&l.bind.dest, dest);
+        let mut all = true;
+        for l in others.filter(|l| !rds::is_for(&l.bind)).filter(near) {
             let door = Door::new(self.ctx.clone(), l.clone(), Vec::new());
             let role = l.bind.user.clone().unwrap_or_default();
             let why = match door.enter(&mut io::sink(), Params::new(), role.as_bytes()) {
@@ -649,13 +644,19 @@ impl Door {
                     continue
                 }
                 Err(Fail::Server(_)) => "the server refused the login".into(),
-                Err(Fail::Gate(_, text)) => text,
+                // Nobody answers at another port or name, so it does not lead to
+                // this server now. Ask again next time.
+                Err(Fail::Away(_)) if l.bind.dest != *dest => {
+                    all = false;
+                    continue;
+                }
+                Err(Fail::Gate(_, text) | Fail::Away(text)) => text,
                 Err(e @ Fail::Weak(_)) => return Err(e),
             };
             let text = format!("cannot find out how the server stores {}: {why}", l.var);
             return Err(Fail::Gate("08006", text));
         }
-        self.looked.store(true, Relaxed);
+        self.looked.store(all, Relaxed);
         Ok(())
     }
 
@@ -1673,7 +1674,9 @@ mod tests {
                         !want.is_empty() && e.contains(want) && e.contains("open = PGPASSWORD ")
                     );
                 }
-                Err(Fail::Gate(_, e)) => assert!(want == "57014" && e.contains(want), "{e}"),
+                Err(Fail::Gate(_, e) | Fail::Away(e)) => {
+                    assert!(want == "57014" && e.contains(want), "{e}")
+                }
                 Err(Fail::Server(_)) => panic!("{want}"),
             }
         }
@@ -1735,6 +1738,89 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The gate for a login with a good password at `port`, and next to it one with
+    /// `key` at `other`.
+    fn next_to(port: u16, other: &str, key: &str) -> (u16, String) {
+        let names = "resolve = second.test = 127.0.0.1\nresolve = far.test = 192.0.2.7";
+        let url = "postgres://admin@db.internal:PORT/shop";
+        let (ctx, local) = setting(url, port, names, me());
+        let mut ctx = Arc::into_inner(ctx).unwrap();
+        let bind = conf::parse_bind(&other.replace("PORT", &port.to_string())).unwrap();
+        let (to, slot) = (vec![bind.dest.clone()], vec![core::Slot::Login]);
+        ctx.ring.add("RPT", b"rpt".into(), key.into(), to, slot);
+        let rpt = plan::Local {
+            var: "RPT".into(),
+            bind,
+            stand_in: "rpt".into(),
+            was_url: None,
+        };
+        let stand_in = local.stand_in.clone();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || serve(Arc::new(ctx), l, local, vec![rpt]));
+        (port, stand_in)
+    }
+
+    fn refused_for_another(url: &str) {
+        let (port, told) = fake(How::Scram(4096), None);
+        let (port, stand_in) = next_to(port, url, "tiger7");
+        let e = client(port, &stand_in).expect_err(url);
+        assert!(e.contains("password RPT has fewer"), "{url}: {e}");
+        assert!(told.recv_timeout(Duration::from_millis(50)).is_err());
+    }
+
+    #[test]
+    fn a_weak_password_closes_the_server_under_all_its_names() {
+        for host in [
+            "db.internal",
+            "DB.Internal.",
+            "second.test",
+            "127.0.0.1",
+            "127.0.0.2",
+            "localhost",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+        ] {
+            refused_for_another(&format!("postgres://rpt@{host}:PORT/shop"));
+        }
+        // It says nothing about a server elsewhere.
+        let (port, _told) = fake(How::Scram(4096), None);
+        let (port, stand_in) = next_to(port, "postgres://rpt@far.test:PORT/shop", "tiger7");
+        client(port, &stand_in).unwrap();
+    }
+
+    #[test]
+    fn a_weak_password_closes_the_server_on_all_its_ports() {
+        refused_for_another("postgres://rpt@db.internal:1/shop");
+        refused_for_another("postgres://rpt@localhost:1/shop");
+    }
+
+    /// So a server has no second way in that the gate would have to compare.
+    #[test]
+    fn a_unix_socket_cannot_be_bound() {
+        for url in [
+            "postgres://rpt@%2Frun%2Fpostgresql/shop",
+            "postgres:///shop?host=/run/postgresql",
+            "postgres://rpt@/run/postgresql",
+        ] {
+            assert!(conf::parse_bind(url).is_err(), "{url}");
+        }
+        // A server that does have a name is reached by it, whatever else is said.
+        refused_for_another("postgres://rpt@localhost:PORT/shop?host=/run/postgresql");
+    }
+
+    #[test]
+    fn md5_is_found_under_another_name_and_port() {
+        let (port, _told) = fake(How::Scram(4096), None);
+        let (alias, _told) = fake(How::Md5, None);
+        let (gate, stand_in) = next_to(port, &format!("postgres://rpt@localhost:{alias}/x"), KEY);
+        let e = client(gate, &stand_in).unwrap_err();
+        assert!(e.contains("password RPT is stored as md5"), "{e}");
+        // Nothing listens there, so nothing is known against it.
+        let (gate, stand_in) = next_to(port, "postgres://rpt@localhost:1/x", KEY);
+        client(gate, &stand_in).unwrap();
     }
 
     fn read_packet(s: &mut TcpStream) -> Vec<u8> {

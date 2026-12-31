@@ -1076,7 +1076,10 @@ logs in as it is. SQL reaches that form in ways the gate cannot see (a view, a
 function, a table with a copy), so the gate cannot prove that an agent does not get
 it. It therefore refuses every login whose password has fewer than 16 characters or
 is stored as md5, whatever the user may read, and the launch says so. It also refuses
-the other logins of the launch at that server, as one of them could read it. There
+the other logins of the launch at that server, as one of them could read it. The same
+server means the same address after resolving names, whatever the port, and all
+addresses of this machine are one. So a throwaway database on `localhost` closes
+the tunnel to production on the next port, until its password is long or `open`. There
 are two ways out:
 
 - Give the user a random password of 16 characters or more, with
@@ -1085,6 +1088,12 @@ are two ways out:
 - If the password is no secret, as with `postgres/postgres` on your own machine, add
   `open = PGPASSWORD` to `gate.conf`. The agent then gets it as it is and connects
   directly, with `PGHOST` and so on filled in from the `bind =` line if there is one.
+
+The gate does not notice one server behind two addresses: a tunnel, a container's own
+address beside its published port, a pooler on another machine, a replica. Nor does it
+notice a long password stored as md5 while its own address is down. A login that is let
+in could then read the stored form of a short or md5 one. With a long random password
+under `scram-sha-256` for every database login the agent uses, that form is of no use.
 
 Whatever looks like a stored password (`md5` and 32 hex digits, or a SCRAM verifier)
 is also masked in every reply. If your own tables hold such text, it reads as stars,
