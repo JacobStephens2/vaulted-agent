@@ -74,7 +74,7 @@ const MAX_ROUNDS: u32 = 5_000_000;
 /// Sent ahead of the gate's own questions, in one transaction with them, so that
 /// no setting the client logged in with changes what they mean.
 const AS_LOGGED_IN: &str =
-    "SET LOCAL search_path = pg_catalog; SET LOCAL SESSION AUTHORIZATION DEFAULT; ";
+    "SET LOCAL statement_timeout = 0; SET LOCAL search_path = pg_catalog; SET LOCAL SESSION AUTHORIZATION DEFAULT; ";
 /// Can this login read the stored passwords: at once, or in a roundabout way (as
 /// another role, from the server's files, or in a copy of the whole server)?
 const CAN_READ: &str = "SELECT has_any_column_privilege('pg_authid', 'SELECT'), \
@@ -642,16 +642,17 @@ impl Door {
     /// question: poolers' consoles, other databases that speak this protocol, and
     /// connections that copy the whole server and take no SQL.
     fn stored(&self, up: &mut Upstream, likely: bool) -> Result<(bool, Forms), Fail> {
+        // Not for the client to bring about: it would get other masks.
+        let silent = |code: &str| {
+            let text = format!("the server did not say what this user may read ({code})");
+            Fail::Gate("08006", text)
+        };
         let row = match self.ask(up, CAN_READ)? {
             Ok(rows) => rows.into_iter().next().unwrap_or_default(),
             Err(code) if code.starts_with("42") || code == "0A000" || code == "08P01" => {
                 return Ok((likely, Vec::new()));
             }
-            // Not for the client to bring about: it would get other masks.
-            Err(code) => {
-                let text = format!("the server did not say what this user may read ({code})");
-                return Err(Fail::Gate("08006", text));
-            }
+            Err(code) => return Err(silent(&code)),
         };
         let yes = |i: usize| row.get(i).is_some_and(|v| v == b"t");
         if !yes(0) {
@@ -666,7 +667,12 @@ impl Door {
             "SELECT rolpassword FROM pg_authid WHERE rolpassword <> '' \
              AND rolname::text IN ({names})"
         );
-        let rows = self.ask(up, &sql)?.unwrap_or_default();
+        let rows = match self.ask(up, &sql)? {
+            Ok(rows) => rows,
+            // Some hosting services withhold it even so.
+            Err(code) if code == "42501" => Vec::new(),
+            Err(code) => return Err(silent(&code)),
+        };
         Ok((true, rows.iter().flatten().flat_map(|s| parts(s)).collect()))
     }
 
@@ -1465,7 +1471,13 @@ mod tests {
                     assert!(["'6f74686572'", "(session_user::text)"]
                         .iter()
                         .any(|x| sql.contains(x)));
-                    rows.extend(server.stored.iter().map(|x| field(x)));
+                    match server.stored.first().and_then(|x| x.strip_prefix("!")) {
+                        Some(code) => {
+                            let e = format!("SERROR\0C{code}\0MNo\0\0");
+                            s.write_all(&message(b'E', e.as_bytes())).ok()?;
+                        }
+                        None => rows.extend(server.stored.iter().map(|x| field(x))),
+                    }
                 }
                 for r in rows {
                     let row = [&[0, 1 + (r.len() == 10) as u8], &r[..]].concat();
@@ -1707,10 +1719,11 @@ mod tests {
             }
         }
         // And cannot become one by keeping the server from answering.
-        let e = session(How::Scram(4096), "57014", "off", vec![])
-            .0
-            .unwrap_err();
-        assert!(e.contains("57014"), "{e}");
+        // Nor does a superuser get to see more that way.
+        for (can, stored) in [("57014", vec![]), ("tt", vec!["!57014".to_string()])] {
+            let e = session(How::Scram(4096), can, "off", stored).0.unwrap_err();
+            assert!(e.contains("57014"), "{e}");
+        }
     }
 
     #[test]

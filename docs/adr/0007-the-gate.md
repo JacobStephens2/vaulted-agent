@@ -79,7 +79,8 @@ scrubbing. Logins the agent creates and stores itself are its own.
 stop queries, dumps, `COPY`, logs and file reads that show it as text, hex or
 base64, but not SQL that computes on it: `reverse()`, `md5()`, one character per
 row, pieces of fewer than 16 characters, base64 broken into lines, a compressed
-base backup. The same goes for every login that can read stored passwords. With a
+base backup. A plain base backup also shows the SCRAM form of a password whose own
+login runs in clear or without a password. The same goes for every login that can read stored passwords. With a
 long random password and SCRAM the form is of no use. With a short password it can
 be guessed, and an md5 form logs in as it is. The launch asks the server and warns
 of such a login with fewer than 16 characters, if the server answers within two
