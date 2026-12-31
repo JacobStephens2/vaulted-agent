@@ -13,6 +13,17 @@ fn am_root() -> bool {
     Command::new("id").arg("-u").output().unwrap().stdout == b"0\n"
 }
 
+/// Whether the gate must refuse the account these tests run as: root, or, as on
+/// GitHub's Ubuntu runners, a member of `docker`. `tests/gate_e2e.sh` launches
+/// from an account made for it.
+fn is_unfit() -> bool {
+    let groups = Command::new("id").arg("-Gn").output().unwrap().stdout;
+    am_root()
+        || String::from_utf8_lossy(&groups)
+            .split_whitespace()
+            .any(|g| g == "docker")
+}
+
 /// A gated Harness whose agent records its environment, and a `sudo` that
 /// answers `-l` with `listing` and otherwise runs `gate`.
 fn seam(listing: &str, gate: &str) -> CliSeam {
@@ -64,8 +75,8 @@ fn the_agent_gets_what_the_gate_answers_and_never_the_key() {
         r#"printf '%s\n' '{"env":{"OPENAI_API_KEY":"stand-in"},"notes":["a note"]}'"#,
     );
     let o = s.vaulted_agent().args(["h", "x"]).output().unwrap();
-    if am_root() {
-        // Root could read the gate, so nothing is launched.
+    if is_unfit() {
+        // Such an account could read the gate, so nothing is launched.
         assert!(!o.status.success());
         assert!(text(&o).contains("--agent-user"), "{}", text(&o));
         return;

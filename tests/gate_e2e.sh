@@ -204,12 +204,16 @@ def sessions():
     return subprocess.run(["pgrep", "-u", gate, "-f", "gate serve"], capture_output=True).stdout
 pid, fd = pty.fork()
 if pid == 0:
+    os.chdir("/")  # where the agent's account may be
     os.execvp("sudo", ["sudo", "-n", "-H", "-u", agent, "--", va, "e2e", "-c",
         "trap 'echo caught' INT; echo ready; while :; do sleep 0.2; done"])
 def until(word):
     seen = b""
     while word not in seen:
-        seen += os.read(fd, 4096)
+        try:
+            seen += os.read(fd, 4096)
+        except OSError:
+            sys.exit(f"ended before {word}: {seen.decode(errors='replace')}")
 until(b"ready")
 assert sessions(), "no session"
 os.write(fd, b"\x03")
