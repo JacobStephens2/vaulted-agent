@@ -782,6 +782,8 @@ printf '  then run:  vaulted-agent   (or the short alias:  %s)\n' "$SHORT_NAME"
 printf '    e.g.  %s claude   /   %s grok   /   %s kimi   /   %s agy   /   %s muse   /   %s bash\n' \
   "$SHORT_NAME" "$SHORT_NAME" "$SHORT_NAME" "$SHORT_NAME" "$SHORT_NAME" "$SHORT_NAME"
 printf '    (or: sudo -u %s %s/vaulted-agent)\n' "$SERVICE_USER" "$PREFIX"
+printf '\nKeep the keys themselves away from agents (they can still use them):\n'
+printf '  sudo vaulted-agent setup gate\n'
 printf '\nTo remove this install later:\n'
 printf '  sudo vaulted-agent uninstall\n'
 printf '  sudo vaulted-agent uninstall --purge   # also remove config\n'

@@ -25,3 +25,16 @@ jobs:
         run: cargo test --locked
       - name: Release build
         run: cargo build --release --locked
+
+  # Real accounts, a real sudo rule and real launches, so on a machine of its own.
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --locked
+      - name: ACL tools
+        run: sudo apt-get install -y acl
+      - name: Gate end to end
+        run: sudo tests/gate_e2e.sh target/debug/vaulted-agent

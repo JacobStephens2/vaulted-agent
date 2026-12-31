@@ -495,9 +495,15 @@ fn tty_write(line: &str) {
 /// The only Manager-token write outside `token_file::write` itself.
 fn store_captured(paths: &Paths, kind: TokenKind, token: &ManagerToken) -> Result<()> {
     let path = kind.file(paths).to_path_buf();
-    let svc = Defaults::load(paths)?.service_user;
-    token_file::write(&path, kind.env_var(), token, svc.as_deref())?;
-    println!("wrote {} (0640)", path.display());
+    let d = Defaults::load(paths)?;
+    let mode = token_file::write(
+        &path,
+        kind.env_var(),
+        token,
+        d.service_user.as_deref(),
+        d.gate_user.as_deref(),
+    )?;
+    println!("wrote {} ({mode:04o})", path.display());
     Ok(())
 }
 
@@ -924,6 +930,7 @@ mod tests {
             reader: Reader {
                 user: "root".into(),
                 service_user: Ok(None),
+                gate_user: None,
             },
         }
     }

@@ -23,6 +23,8 @@ use crate::setup_interview::{ask, LineReader};
 
 /// The sudoers rule `install.sh --allow-user` writes.
 const SUDOERS_FILE: &str = "/etc/sudoers.d/vaulted-agent";
+/// The rule `setup gate` writes.
+pub(crate) const GATE_SUDOERS_FILE: &str = "/etc/sudoers.d/vaulted-agent-gate";
 
 /// The launcher's file name, and the short alias the installer links to it.
 const LAUNCHER: &str = "vaulted-agent";
@@ -148,6 +150,7 @@ pub(crate) struct Facts {
     /// `<bin>/*-conductor`, and `~/.local/bin/{vaulted-agent,va}` per link user.
     pub links: Vec<(PathBuf, Found)>,
     pub sudoers: (PathBuf, Found),
+    pub gate_sudoers: (PathBuf, Found),
     pub bin_dir: PathBuf,
     pub config_dir: PathBuf,
     /// `None` when there is no config directory.
@@ -181,11 +184,13 @@ impl Facts {
             .collect();
 
         let sudoers = PathBuf::from(SUDOERS_FILE);
+        let gate_sudoers = PathBuf::from(GATE_SUDOERS_FILE);
         Self {
             launcher_canonical: fs::canonicalize(&launcher).ok(),
             launcher: (launcher.clone(), Found::at(&launcher)),
             links,
             sudoers: (sudoers.clone(), Found::at(&sudoers)),
+            gate_sudoers: (gate_sudoers.clone(), Found::at(&gate_sudoers)),
             bin_dir: bin_dir.to_path_buf(),
             config_dir: paths.config_dir.clone(),
             config: config_facts(&paths.config_dir),
@@ -296,6 +301,8 @@ pub(crate) struct Plan {
     pub config: ConfigPlan,
     pub bin_dir: PathBuf,
     pub config_dir: PathBuf,
+    /// There was a gate: its account still owns the key files.
+    pub gate: bool,
     /// Every credential file name, for the closing line.
     pub credential_names: Vec<String>,
 }
@@ -325,9 +332,10 @@ pub(crate) fn plan(facts: &Facts) -> Plan {
         Found::Nothing => {}
     }
     // A dangling NOPASSWD rule is worse than none.
-    let (sudoers, found) = &facts.sudoers;
-    if *found != Found::Nothing {
-        remove.push(removal(sudoers, How::File));
+    for (rule, found) in [&facts.sudoers, &facts.gate_sudoers] {
+        if *found != Found::Nothing {
+            remove.push(removal(rule, How::File));
+        }
     }
 
     let config = match &facts.config {
@@ -357,6 +365,7 @@ pub(crate) fn plan(facts: &Facts) -> Plan {
         remove,
         not_ours,
         config,
+        gate: facts.gate_sudoers.1 != Found::Nothing,
         bin_dir: facts.bin_dir.clone(),
         config_dir: facts.config_dir.clone(),
         credential_names: file_names(&facts.credentials),
@@ -499,6 +508,15 @@ impl Plan {
              Those are often shared with other tooling; remove by hand if you want them gone.",
             self.credential_names.join(" / ")
         );
+        if self.gate {
+            let _ = writeln!(
+                out,
+                "The gate account stays, and still owns the key files in {}. To hand them \
+                 back first, run `sudo vaulted-agent setup gate --off` before uninstalling; \
+                 afterwards: sudo chown root {0}/*.env",
+                self.config_dir.display()
+            );
+        }
         out
     }
 }
@@ -683,6 +701,7 @@ mod tests {
             launcher_canonical: Some(p(LAUNCHER_PATH)),
             links: vec![],
             sudoers: (p(SUDOERS_FILE), Found::Nothing),
+            gate_sudoers: (p(GATE_SUDOERS_FILE), Found::Nothing),
             bin_dir: p("/bin-dir"),
             config_dir: p("/cfg"),
             config: None,
@@ -1007,8 +1026,9 @@ mod tests {
         std::os::unix::fs::symlink("/bin/true", bin.join("b-conductor")).unwrap();
         let paths = Paths::from_config_dir(tmp.path().join("cfg"));
         let mut f = Facts::gather(&bin, &paths, &[], false);
-        // The sudoers rule is the one candidate outside the temp dir.
+        // The sudoers rules are the only candidates outside the temp dir.
         f.sudoers.1 = Found::Nothing;
+        f.gate_sudoers.1 = Found::Nothing;
         let plan = plan(&f);
         assert_eq!(
             removed(&plan),
