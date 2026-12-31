@@ -8,6 +8,7 @@ use super::account::{self, gid_of, uid_of};
 use super::conf::{split_url, Bind, GateConf};
 use super::core::Scheme;
 use super::postgres::SHORT;
+use super::scrub::secret_part;
 use super::setup::{agent_verdict, rule_agents};
 use crate::config::{Backend, Paths};
 use crate::inventory::Binding;
@@ -261,8 +262,9 @@ impl Gate {
     }
 }
 
-const ADMIN: &str = "This user is a superuser on most servers. Agents can get at \
-     its password if that has fewer than 16 characters. A launch asks the server and warns.";
+const ADMIN: &str = "This user is a superuser on most servers, and agents could get at its \
+     password if that has fewer than 16 characters. The gate refuses such a login to PostgreSQL, \
+     and warns of one to MySQL at launch. If the password is no secret: open = NAME in gate.conf";
 
 /// Is this the password of a database's usual superuser, and short (`true`) or of
 /// a length that only the vault knows (`false`)?
@@ -283,7 +285,7 @@ fn short_admin(conf: &GateConf, var: &str, value: Option<&str>) -> Option<bool> 
         return None;
     }
     match password {
-        Some(p) => (p.len() < SHORT).then_some(true),
+        Some(p) => (secret_part(p.as_bytes()).len() < SHORT).then_some(true),
         None => Some(false),
     }
 }

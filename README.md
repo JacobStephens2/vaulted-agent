@@ -1054,14 +1054,28 @@ That matters for `pass`, whose store and GPG key must be in the gate account's
 home.
 
 **Calls that hand out keys** are refused at the services the gate knows, such as
-creating a token or reading stored variables, also through GraphQL.
+creating a token or reading stored variables, also through GraphQL. For AWS the
+list is made from Amazon's own descriptions of its services, so it also covers calls
+such as `ec2 create-key-pair` and `apigateway create-api-key`. Calls that list or
+describe things are answered unless a secret is really among them, for example the
+password of an Amplify app or the shared key of a VPN. For services that are newer
+than the list, an AWS reply is cut off where a `SecretAccessKey` or a session,
+access, refresh or bearer token begins. Objects in S3 are left alone.
 `allow_key_making = HOST` lets them through.
 
-**Database superusers.** A database login that can read stored passwords (a
-superuser, for one) can get the stored form of its own out with a little SQL, and a
-short password can be guessed from that. The launch warns of such logins. Bind an
-ordinary user, or use a long random password (in PostgreSQL with
-`scram-sha-256`).
+**Database superusers.** A PostgreSQL login that can read stored passwords (a
+superuser, for one) can get their stored form out with a little SQL. A password of
+fewer than 16 characters can be guessed from that, and one stored as md5 logs in as
+it is. The gate refuses such a login, and the launch says so too when the password
+is short. There are three ways out:
+
+- The password is no secret, as with `postgres/postgres` on your own machine: add
+  `open = PGPASSWORD` to `gate.conf`. The agent then gets it as it is and connects
+  directly, with `PGHOST` and so on filled in from the `bind =` line if there is one.
+- Bind an ordinary user.
+- Use a long random password with `password_encryption = 'scram-sha-256'`.
+
+A MySQL or MariaDB login of that kind can do the same, and gets a warning at launch.
 
 **What it does not do.** It stops theft, not misuse: while it runs, an agent can
 ask a service for anything its key allows. Every process of the agent's account

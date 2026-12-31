@@ -306,6 +306,7 @@ Interpret carefully:
 |---------|---------|
 | `the gate did not start as …` | The line above it is the reason. If it mentions sudo: `sudo vaulted-agent setup gate` |
 | `the account … is as good as root` | Passwordless sudo, or a group such as `docker`. Take it away, or `sudo vaulted-agent setup gate --agent-user va-agent` |
+| `refused, because an agent could get X out: …` | A PostgreSQL login that can read stored passwords, with a password that is short or stored as md5. For the operator: `open = X` in `gate.conf` if it is no secret (a local test database), else bind an ordinary user or use a long random password. Then start the agent again |
 | `… can read stored passwords …, and has fewer than 16 characters` | That database login can compute on the stored form of its short password. Use a long random one, or a login that is not a superuser |
 | `no known service for X` | The key has nowhere to go: add `bind = X = https://host` to `gate.conf`, or `open = X` if it is not a secret |
 | `… is closed to other accounts, so as a manifest chosen with -m …` | An agent cannot pick a closed file. Name it in a Harness, or `chmod 644` it if it holds references only |

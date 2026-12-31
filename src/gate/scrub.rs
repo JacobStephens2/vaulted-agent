@@ -20,11 +20,16 @@
 //! - Nor does the time it takes: text that has the start of a key right is
 //!   looked up as fast as any other (see [`Table`]).
 //!
+//! A key that is broken over lines, or its hex into groups, is found as well: see
+//! `wrap.rs`. Up to 15 characters of it can leave a stream that stops right after
+//! its first line, if other text stands before it on that line.
+//!
 //! What this cannot catch: a key escaped in two different ways, one on top of the
 //! other (`%252F`), or changed in some other way (reversed, encrypted). See
 //! ADR 0007.
 
 use super::proved::{self, Table};
+use super::wrap::{Runs, Text};
 use std::collections::hash_map::RandomState;
 use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher};
@@ -36,6 +41,11 @@ const B64: usize = 22;
 /// Shorter keys are matched only as they are: their hex or base64 is so short
 /// that ordinary data contains it.
 const ENCODED: usize = 5;
+/// A key broken over lines is found if all of a run of [`BYTES`] characters is
+/// within so many bytes.
+const REACH: usize = 4096;
+/// How far to look back for the beginning of a line.
+const LINE: usize = 64;
 
 type Way = fn(u8) -> Vec<u8>;
 /// How one byte of a key can look in a reply that escapes nothing more, and the
@@ -174,9 +184,11 @@ impl Patterns {
         }
         // So many that few places in a text have the hash of a pattern by chance.
         let slots = (m * 32).next_power_of_two().max(1 << 15);
+        // Only looked at for the few that remain, so it can be small.
+        let few = slots / 16;
         let mut t = Patterns {
             used: vec![0; slots],
-            heads: vec![0; slots],
+            heads: vec![0; few],
             next: vec![0; m],
             starts,
             bytes,
@@ -202,6 +214,7 @@ impl Patterns {
                 t.a,
                 t.b,
                 slots - 1,
+                few - 1,
             )
         };
         t
@@ -218,9 +231,47 @@ impl Patterns {
 
     /// Mask everything in a buffer that is complete (a header block, a frame).
     pub fn mask_all(&self, b: &mut [u8]) {
+        let mut broken = Vec::new();
+        let text = Text {
+            b,
+            stops: &self.stops,
+            first: true,
+            last: true,
+        };
+        self.broken(&text, 0, |from, to| broken.push(from..to));
+        self.mask_plain(b);
+        for places in broken {
+            b[places].fill(b'*');
+        }
+    }
+
+    /// Mask what is in one piece.
+    fn mask_plain(&self, b: &mut [u8]) {
         let (table, mut chars) = (self.view(), [0; 16]);
         // SAFETY: the arrays are as `build` left them, and `b` is ours alone.
         unsafe { proved::scan(&table, b.as_mut_ptr(), b.len(), 0, true, chars.as_mut_ptr()) };
+    }
+
+    /// Call `f` for each part of a key after `from` that is broken over lines or
+    /// into groups. Returns where the text begins that what follows can still
+    /// change. Short keys do not count: words of ordinary text would match.
+    fn broken(&self, text: &Text, from: usize, mut f: impl FnMut(usize, usize)) -> usize {
+        if self.longest < BYTES {
+            return text.b.len();
+        }
+        let mut runs = Runs::default();
+        let open = text.runs(from, REACH, BYTES, &mut runs);
+        let mut masked = runs.text.clone();
+        self.mask_plain(&mut masked);
+        let mut at = 0;
+        for part in masked.split_inclusive(|&c| c != b'*') {
+            let to = at + part.iter().take_while(|&&c| c == b'*').count();
+            if to - at >= BYTES && runs.text[at..to] != masked[at..to] {
+                runs.places(at, to, &mut f);
+            }
+            at += part.len();
+        }
+        open
     }
 
     /// Good for as long as `self` is borrowed.
@@ -238,7 +289,8 @@ impl Patterns {
             longest: self.longest,
             a: self.a,
             b: self.b,
-            mask: self.heads.len() - 1,
+            mask: self.used.len() - 1,
+            few: self.heads.len() - 1,
         }
     }
 }
@@ -249,14 +301,27 @@ fn random() -> u64 {
 }
 
 /// Masks a stream that arrives in pieces. What follows the last delimiter (a
-/// line end, a space, a quote, ...) is held until the next piece or
+/// blank line, a space, a quote, ...) is held until the next piece or
 /// [`Scrubber::finish`], as far as a match could still begin there; all else
-/// leaves at once, so event streams are not delayed.
+/// leaves at once, so event streams are not delayed. A line that is one word
+/// waits for the next, see [`Text::waits`].
 pub struct Scrubber<'p> {
     patterns: &'p Patterns,
     held: Vec<u8>,
     /// How many bytes at the front of `held` are already inside a match.
     carry: usize,
+    /// Text as it came, from a little before the run that is still open.
+    raw: Vec<u8>,
+    /// Where in `raw` that run begins, and what has not left yet.
+    open: usize,
+    sent: usize,
+    /// Is `raw` all there was?
+    first: bool,
+    /// Is it certain that more follows this piece, or the end? Then no one is
+    /// waiting for this part alone.
+    whole: bool,
+    /// What comes next, masked but for keys that are broken over lines.
+    ready: Vec<u8>,
 }
 
 impl<'p> Scrubber<'p> {
@@ -265,7 +330,27 @@ impl<'p> Scrubber<'p> {
             patterns,
             held: Vec::new(),
             carry: 0,
+            raw: Vec::new(),
+            open: 0,
+            sent: 0,
+            first: true,
+            whole: false,
+            ready: Vec::new(),
         }
+    }
+
+    /// For a text whose end is sure to come, as its length is known. Of a key that
+    /// is broken over lines, nothing leaves then before the rest is known.
+    pub fn whole(patterns: &'p Patterns) -> Self {
+        Self {
+            whole: true,
+            ..Self::new(patterns)
+        }
+    }
+
+    /// Say if it is certain that more follows the next piece, or the end.
+    pub fn more(&mut self, certain: bool) {
+        self.whole = certain;
     }
 
     pub fn push(&mut self, piece: &[u8]) -> Vec<u8> {
@@ -277,6 +362,46 @@ impl<'p> Scrubber<'p> {
     }
 
     fn step(&mut self, piece: &[u8], last: bool) -> Vec<u8> {
+        let plain = self.step_plain(piece, last);
+        if self.ready.is_empty() {
+            self.ready = plain;
+        } else {
+            self.ready.extend(plain);
+        }
+        self.raw.extend(piece);
+        let (sent, ready) = (self.sent, &mut self.ready);
+        let text = Text {
+            b: &self.raw,
+            stops: &self.patterns.stops,
+            first: self.first,
+            last,
+        };
+        let open = self.patterns.broken(&text, self.open, |from, to| {
+            let place = |n: usize| n.saturating_sub(sent).min(ready.len());
+            let (from, to) = (place(from), place(to));
+            ready[from..to].fill(b'*');
+        });
+        let open = open.max(self.raw.len().saturating_sub(REACH));
+        let waits = if self.whole {
+            open
+        } else {
+            text.waits(open, self.patterns.longest)
+        };
+        let to = waits.min(sent + ready.len()).max(sent);
+        let rest = ready.split_off(to - sent);
+        let out = std::mem::replace(ready, rest);
+        // What has left may be the beginning of a key that goes on.
+        self.open = open.min(to);
+        let drop = self.open.saturating_sub(LINE);
+        self.raw.drain(..drop);
+        self.first &= drop == 0;
+        self.open -= drop;
+        self.sent = to - drop;
+        out
+    }
+
+    /// Mask what is in one piece.
+    fn step_plain(&mut self, piece: &[u8], last: bool) -> Vec<u8> {
         let (table, mut chars) = (self.patterns.view(), [0; 16]);
         let mut out = std::mem::take(&mut self.held);
         // SAFETY: the arrays are as `build` left them. `held` is empty now.
@@ -521,6 +646,189 @@ mod tests {
         }
     }
 
+    /// Ways to print `s` in pieces of `n` characters.
+    fn broken_up(s: &str, n: usize, by: &str) -> String {
+        let pieces: Vec<&str> = (0..s.len().div_ceil(n))
+            .map(|i| &s[i * n..s.len().min(i * n + n)])
+            .collect();
+        pieces.join(by)
+    }
+
+    /// `s` with everything masked but the separators.
+    fn but_for(s: &str, by: &str) -> String {
+        let pieces: Vec<String> = s.split(by).map(|p| "*".repeat(p.len())).collect();
+        pieces.join(by)
+    }
+
+    #[test]
+    fn a_key_broken_over_lines_is_masked() {
+        let p = pat();
+        let key = std::str::from_utf8(&KEY[3..]).unwrap();
+        let base64 = String::from_utf8(b64(&KEY[3..])).unwrap();
+        let hex: String = KEY[3..].iter().map(|c| format!("{c:02x}")).collect();
+        for by in [
+            "\n",
+            "\r\n",
+            "\r",
+            "\n    ",
+            "\n\t",
+            " \n ",
+            "\r\n ",
+            "\\n",
+            "\\r\\n",
+            "\\n  ",
+            "\\\\n",
+            "\\\n",
+            "%0A",
+            "%0d%0a",
+            "\\u000a",
+            "&#10;",
+            "<br>",
+            "<br/>\n  ",
+        ] {
+            for (text, sizes) in [
+                (key, [1, 5, 10, 15]),
+                (&base64, [4, 10, 19, 64]),
+                (&hex, [2, 10, 32, 60]),
+            ] {
+                for n in sizes {
+                    let written = broken_up(text, n, by);
+                    let mut b = format!("{{\"key\": \"{written}\", \"more\": 1}}").into_bytes();
+                    p.mask_all(&mut b);
+                    let want = format!("{{\"key\": \"{}\", \"more\": 1}}", but_for(&written, by));
+                    assert_eq!(String::from_utf8_lossy(&b), want, "{by:?} {n}");
+                }
+            }
+        }
+        for (n, by) in [
+            (2, " "),
+            (2, ":"),
+            (2, "-"),
+            (4, " "),
+            (8, " "),
+            (2, "  "),
+            (2, ":\n    "),
+        ] {
+            for hex in [&hex, &hex.to_uppercase()] {
+                let written = broken_up(hex, n, by);
+                let mut b = format!("key: {written}\n").into_bytes();
+                p.mask_all(&mut b);
+                let want = format!("key: {}\n", but_for(&written, by));
+                assert_eq!(String::from_utf8_lossy(&b), want, "{by:?} {n}");
+            }
+        }
+        // As `od -An -tx1` prints it.
+        let lines = broken_up(&broken_up(&hex, 2, " "), 48, "\n ");
+        let mut b = format!(" {lines}\n").into_bytes();
+        p.mask_all(&mut b);
+        assert!(!b.iter().any(u8::is_ascii_alphanumeric), "{lines}");
+    }
+
+    #[test]
+    fn a_header_that_is_folded_keeps_its_line_ends() {
+        let key = std::str::from_utf8(&KEY[3..]).unwrap();
+        let text = format!(
+            "X-Echo: {}\r\nServer: x\r\n\r\n",
+            broken_up(key, 10, "\r\n ")
+        );
+        let want = "X-Echo: **********\r\n **********\r\n **********\r\nServer: x\r\n\r\n";
+        assert_eq!(String::from_utf8_lossy(&once(text.as_bytes())), want);
+    }
+
+    #[test]
+    fn a_guess_does_not_get_shorter_by_breaking_it() {
+        for n in 1..16 {
+            for w in KEY[3..].windows(n) {
+                let w = std::str::from_utf8(w).unwrap();
+                let text = broken_up(w, 5, "\n");
+                assert_eq!(once(text.as_bytes()), text.as_bytes());
+            }
+        }
+        // A short key counts only in one piece.
+        assert_eq!(once(b"hunt\ner2"), b"hunt\ner2");
+        // A blank line, or a line of its own, is a real end.
+        let key = std::str::from_utf8(&KEY[3..]).unwrap();
+        let text = broken_up(key, 10, "\n\n");
+        assert_eq!(once(text.as_bytes()), text.as_bytes());
+    }
+
+    /// Lines and events that someone may wait for.
+    #[test]
+    fn what_is_complete_does_not_wait() {
+        let p = pat();
+        let mut s = Scrubber::new(&p);
+        for text in [
+            "{\"status\":\"Pulling\",\"id\":\"a1b2c3\"}\n",
+            "{\"response\":\"Hello\",\"done\":false}\r\n",
+            "[1, 2, 3]\n",
+            "data: hello\n\n",
+            "event: ping\r\ndata: {\"n\":1}\r\n\r\n",
+            "data: [DONE]\n\n",
+            ": keep-alive\n\n",
+            "2026-01-02T03:04:05Z INFO server started\n",
+            "I0102 03:04:05.678901   1 main.go:12] Listening on 0.0.0.0:8080\n",
+            "    at Object.<anonymous> (/app/index.js:10:15)\n",
+            "level=info msg=ready\n",
+            "Step 3/7 : RUN make 100%\r",
+            "a line that ends in a path /var/log/syslog\r\n",
+            "Continue? [y/n] ",
+            "\n",
+        ] {
+            let out = s.push(text.as_bytes());
+            assert_eq!(String::from_utf8_lossy(&out), text);
+        }
+        // Lines of one word are what a broken key looks like.
+        assert_eq!(s.push(b"abcdefghij\n"), b"");
+        assert_eq!(
+            s.push(b"now it is clear\n"),
+            b"abcdefghij\nnow it is clear\n"
+        );
+        // Only as many of them wait as a pattern can reach over.
+        let mut out = 0;
+        for n in 1..100 {
+            out += s.push(b"abcdefghij\n").len();
+            assert!(n * 11 - out <= 2 * p.longest, "{n} {out}");
+        }
+    }
+
+    /// In a stream, a piece of a key can leave before the rest is known, but
+    /// only what is before its 16th character, and only behind other text.
+    #[test]
+    fn a_broken_key_is_masked_in_a_stream() {
+        let p = pat();
+        let key = std::str::from_utf8(&KEY[3..]).unwrap();
+        for (before, open) in [("", 0), ("  \"", 0), ("some text\n", 0), ("the key: ", 15)] {
+            for (n, by) in [(5, "\n"), (10, "\n"), (15, "\r\n  "), (10, "\\n")] {
+                let text = format!("{before}{}\nthe end\n", broken_up(key, n, by));
+                let whole = once(text.as_bytes());
+                for size in 1..2 * text.len() {
+                    // First as a text of known length: nothing at all gets out.
+                    let known = size < text.len();
+                    let mut s = if known {
+                        Scrubber::whole(&p)
+                    } else {
+                        Scrubber::new(&p)
+                    };
+                    let open = if known { 0 } else { open };
+                    let size = size % text.len() + 1;
+                    let mut got = Vec::new();
+                    for c in text.as_bytes().chunks(size) {
+                        got.extend(s.push(c));
+                    }
+                    got.extend(s.finish());
+                    assert_eq!(got.len(), text.len());
+                    let differ = got.iter().zip(&whole).filter(|(a, b)| a != b).count();
+                    assert!(differ <= open, "{size}: {}", String::from_utf8_lossy(&got));
+                    let end = got.iter().rposition(|&c| c == b'*').unwrap();
+                    assert!(
+                        text[end + 1..].starts_with("\nthe end"),
+                        "{size} {n} {by:?} {before:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Numbers that look random and are the same in every run.
     fn dice(mut seed: u64) -> impl FnMut(usize) -> usize {
         move |n| {
@@ -618,6 +926,115 @@ mod tests {
             got.extend(s.finish());
             assert_eq!(got, whole, "{round}: {text:?}");
         }
+    }
+
+    /// Break random keys in random places, some of them escaped too. In a stream,
+    /// nothing after the 15th character may get out, and all other text stays.
+    #[test]
+    fn random_keys_broken_at_random_are_masked_and_nothing_else_is() {
+        let mut below = dice(21);
+        let chars = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=_-.";
+        let breaks = [
+            "\n",
+            "\r\n",
+            "\n  ",
+            "\r\n\t",
+            " \n",
+            "\\n",
+            "\\n    ",
+            "\\\\r\\\\n",
+            "%0A",
+            "&#10;",
+            "<br>\n",
+        ];
+        let mut open = 0;
+        for round in 0..6_000 {
+            let key: Vec<u8> = (0..16 + below(45))
+                .map(|_| chars[below(chars.len())])
+                .collect();
+            // What is public of a key is not masked.
+            if crate::gate::plan::PREFIXES
+                .iter()
+                .any(|p| key.starts_with(p.0.as_bytes()))
+            {
+                continue;
+            }
+            let form = match below(4) {
+                0 => key.iter().map(|c| format!("{c:02x}")).collect(),
+                1 if b64(&key).last() != Some(&b'=') => String::from_utf8(b64(&key)).unwrap(),
+                _ => String::from_utf8(key.clone()).unwrap(),
+            };
+            let (by, how, most) = (breaks[below(breaks.len())], below(15), 1 + below(20));
+            // `A` of `%0A` or `n` of `\n` can be the character of the key that is due
+            // there, and is masked then.
+            let due = |c: char| "Arn".contains(c) && form.contains(c);
+            let by = if by != "<br>\n" && by.contains(due) {
+                "\n"
+            } else {
+                by
+            };
+            let escaped = below(2) == 0;
+            let (mut text, mut want) = (String::new(), String::new());
+            for part in [Some(below(6)), None, Some(below(6))] {
+                if let Some(part) = part {
+                    let other = ["", "key: ", "{\"a\":\"", "one\n\n", "two words\n", "x=1, "][part];
+                    text += other;
+                    want += other;
+                } else {
+                    let mut left = most;
+                    for (i, c) in form.bytes().enumerate() {
+                        if i > 0 && left == 0 {
+                            text += by;
+                            want += by;
+                            left = 1 + below(most);
+                        }
+                        left = left.saturating_sub(1);
+                        let odd = !c.is_ascii_alphanumeric();
+                        let c = escape(c, if escaped && odd { how } else { 0 });
+                        text += &c;
+                        want += &"*".repeat(c.len());
+                    }
+                }
+            }
+            let p = Patterns::new([&key[..]].into_iter());
+            let whole = once_with(&p, text.as_bytes());
+            assert_eq!(String::from_utf8_lossy(&whole), want, "{round}: {text:?}");
+
+            let known = below(2) == 0;
+            let mut s = if known {
+                Scrubber::whole(&p)
+            } else {
+                Scrubber::new(&p)
+            };
+            let (mut got, mut rest) = (Vec::new(), text.as_bytes());
+            while !rest.is_empty() {
+                let (piece, later) = rest.split_at(1 + below(rest.len().min(30)));
+                got.extend(s.push(piece));
+                rest = later;
+            }
+            got.extend(s.finish());
+            assert_eq!(got.len(), whole.len());
+            let out: Vec<usize> = (0..got.len()).filter(|&i| got[i] != whole[i]).collect();
+            open += !out.is_empty() as usize;
+            assert!(
+                !known || out.is_empty(),
+                "{round}: {:?}",
+                String::from_utf8_lossy(&got)
+            );
+            assert!(out.iter().all(|&i| got[i] == text.as_bytes()[i]));
+            let first = want.find('*').unwrap();
+            let masked = out
+                .last()
+                .map_or(0, |&i| want[first..=i].matches('*').count());
+            // As many as 15 characters have, or 21 of base64 and 31 of hex.
+            let widest = escape(b'+', if escaped { how } else { 0 }).len();
+            assert!(
+                masked <= 31 * widest,
+                "{round}: {masked} {:?}",
+                String::from_utf8_lossy(&got)
+            );
+        }
+        assert!(open > 10, "{open}");
     }
 
     /// Text that is about escapes, but has no key, stays as it is.
@@ -788,14 +1205,21 @@ mod tests {
             (PASSWORD, [1, 3, 5, 6], 0),
             (KEY, [3, 7, 11, 15], 1),
             (PASSWORD, [1, 3, 5, 6], 1),
+            // Not escaped, but broken over lines.
+            (KEY, [3, 7, 11, 15], 2),
         ] {
             let secret = secret_part(key);
             // Lines of the same shape, with the first `n` characters of the key.
             let text = |n: usize| {
                 let line = [&secret[..n], &b"QWERTYUIOPASDFGHJKLZXCVB"[n..]].concat();
-                let line: String = line.iter().map(|&c| escape(c, how)).collect();
-                let line = [line.as_bytes(), b" "].concat();
-                line.repeat(((4 - 3 * how) << 20) / line.len())
+                let line = if how == 2 {
+                    [&line[..8], b"\n  ", &line[8..]].concat()
+                } else {
+                    let line: String = line.iter().map(|&c| escape(c, how)).collect();
+                    line.into_bytes()
+                };
+                let line = [&line[..], b" "].concat();
+                line.repeat((if how == 0 { 4 } else { 1 } << 20) / line.len())
             };
             let texts = [0, right[0], right[1], right[2], right[3]].map(text);
             let mut best = [f64::MAX; 5];

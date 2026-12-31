@@ -43,6 +43,7 @@ pub mod setup;
 mod ssh;
 mod stored;
 mod url;
+mod wrap;
 
 use std::sync::Arc;
 

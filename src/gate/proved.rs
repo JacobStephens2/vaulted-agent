@@ -485,40 +485,40 @@ lem classes_enough(ps: list<list<u8>>, h: list<u8>, ws: list<usize>)
     }
 }
 
-lem bucket_bounds(ps: list<list<u8>>, t: i32, s: salt)
+lem bucket_bounds(ps: list<list<u8>>, t: i32, s: salt, few: usize)
     req true;
-    ens 0 <= bucket(ps, t, s) &*& bucket(ps, t, s) <= length(ps);
+    ens 0 <= bucket(ps, t, s, few) &*& bucket(ps, t, s, few) <= length(ps);
 {
-    match ps { nil => {} cons(p, ps0) => { bucket_bounds(ps0, t, s); } }
+    match ps { nil => {} cons(p, ps0) => { bucket_bounds(ps0, t, s, few); } }
 }
 
 // The search may go straight to the bucket.
-lem bucket_skip(ps: list<list<u8>>, h: list<u8>, x: i32, s: salt)
+lem bucket_skip(ps: list<list<u8>>, h: list<u8>, x: i32, s: salt, few: usize)
     req true;
-    ens bucket_match(ps, h, x, s) == bucket_match(drop(length(ps) - bucket(ps, x, s), ps), h, x, s);
+    ens bucket_match(ps, h, x, s) == bucket_match(drop(length(ps) - bucket(ps, home(x, few), s, few), ps), h, x, s);
 {
     match ps {
         nil => {}
         cons(p, ps0) => {
             bucket_match_nonneg(ps0, h, x, s);
-            bucket_bounds(ps0, x, s);
-            if number_of(p, s) != x { bucket_skip(ps0, h, x, s); }
+            bucket_bounds(ps0, home(x, few), s, few);
+            if home_of(p, s, few) != home(x, few) { bucket_skip(ps0, h, x, s, few); }
         }
     }
 }
 
-lem bucket_head(ps: list<list<u8>>, t: i32, s: salt)
-    req bucket(ps, t, s) != 0;
-    ens number_of(head(drop(length(ps) - bucket(ps, t, s), ps)), s) == t;
+lem bucket_head(ps: list<list<u8>>, t: i32, s: salt, few: usize)
+    req bucket(ps, t, s, few) != 0;
+    ens home_of(head(drop(length(ps) - bucket(ps, t, s, few), ps)), s, few) == t;
 {
-    match ps { nil => {} cons(p, ps0) => { bucket_bounds(ps0, t, s); if number_of(p, s) != t { bucket_head(ps0, t, s); } } }
+    match ps { nil => {} cons(p, ps0) => { bucket_bounds(ps0, t, s, few); if home_of(p, s, few) != t { bucket_head(ps0, t, s, few); } } }
 }
 
-lem table_lengths(ps: list<list<u8>>, s: salt)
+lem table_lengths(ps: list<list<u8>>, s: salt, few: usize)
     req true;
-    ens length(nexts(ps, s)) == length(ps) &*& length(starts(ps)) == length(ps) + 1 &*& nth(length(ps), starts(ps)) == length(flat(ps));
+    ens length(nexts(ps, s, few)) == length(ps) &*& length(starts(ps)) == length(ps) + 1 &*& nth(length(ps), starts(ps)) == length(flat(ps));
 {
-    match ps { nil => {} cons(p, ps0) => { table_lengths(ps0, s); nth_append_r(starts(ps0), [length(flat(ps0)) + length(p)], 0); } }
+    match ps { nil => {} cons(p, ps0) => { table_lengths(ps0, s, few); nth_append_r(starts(ps0), [length(flat(ps0)) + length(p)], 0); } }
 }
 
 lem drop_append_l<t>(n: i32, xs: list<t>, ys: list<t>)
@@ -831,11 +831,11 @@ lem written_bounds(p: list<u8>, h: list<u8>)
     if prefix(p, h) { prefix_length(p, h); }
 }
 
-lem buckets_at(ps: list<list<u8>>, hs: list<usize>, t: i32, i: i32, s: salt)
-    req buckets_from(ps, hs, t, s) == true &*& 0 <= i &*& i < length(hs);
-    ens nth(i, hs) == bucket(ps, t + i, s);
+lem buckets_at(ps: list<list<u8>>, hs: list<usize>, t: i32, i: i32, s: salt, few: usize)
+    req buckets_from(ps, hs, t, s, few) == true &*& 0 <= i &*& i < length(hs);
+    ens nth(i, hs) == bucket(ps, t + i, s, few);
 {
-    match hs { nil => {} cons(h, hs0) => { if i > 0 { buckets_at(ps, hs0, t + 1, i - 1, s); } } }
+    match hs { nil => {} cons(h, hs0) => { if i > 0 { buckets_at(ps, hs0, t + 1, i - 1, s, few); } } }
 }
 
 lem all_fit_drop(ps: list<list<u8>>, longest: i32, n: i32)
@@ -884,47 +884,40 @@ lem nth_put<t>(j: i32, i: i32, x: t, xs: list<t>)
     } }
 }
 
-lem marks_at(us: list<u8>, hs: list<usize>, i: i32)
-    req marks(us, hs) == true &*& length(us) == length(hs) &*& 0 <= i &*& i < length(us) &*& nth(i, us) == 0;
-    ens nth(i, hs) == 0;
+lem unused(ps: list<list<u8>>, us: list<u8>, h: list<u8>, x: i32, s: salt)
+    req all_used(ps, us, s) == true &*& nth(x, us) == 0;
+    ens bucket_match(ps, h, x, s) == 0;
 {
-    match us { nil => {} cons(u, us0) => { match hs { nil => {} cons(h, hs0) => { if i > 0 { marks_at(us0, hs0, i - 1); } } } } }
+    match ps { nil => {} cons(p, ps0) => { unused(ps0, us, h, x, s); } }
 }
 
-lem marks_put(us: list<u8>, hs: list<usize>, i: i32, h: usize)
-    req marks(us, hs) == true &*& length(us) == length(hs) &*& 0 <= i &*& i < length(us);
-    ens marks(put(i, 1, us), put(i, h, hs)) == true;
+lem all_used_put(ps: list<list<u8>>, us: list<u8>, x: i32, s: salt)
+    req all_used(ps, us, s) == true &*& 0 <= x &*& x < length(us);
+    ens all_used(ps, put(x, 1, us), s) == true;
 {
-    match us { nil => {} cons(u, us0) => { match hs { nil => {} cons(h0, hs0) => { if i > 0 { marks_put(us0, hs0, i - 1, h); } } } } }
+    match ps { nil => {} cons(p, ps0) => { nth_put(number_of(p, s), x, 1, us); all_used_put(ps0, us, x, s); } }
 }
 
-lem zeros_mark(us: list<u8>, hs: list<usize>)
+lem zeros_buckets(hs: list<usize>, t: i32, s: salt, few: usize)
     req zeros(hs) == true;
-    ens marks(us, hs) == true;
+    ens buckets_from(nil, hs, t, s, few) == true;
 {
-    match us { nil => {} cons(u, us0) => { match hs { nil => {} cons(h, hs0) => { zeros_mark(us0, hs0); } } } }
+    match hs { nil => {} cons(h, hs0) => { zeros_buckets(hs0, t + 1, s, few); } }
 }
 
-lem zeros_buckets(hs: list<usize>, t: i32, s: salt)
-    req zeros(hs) == true;
-    ens buckets_from(nil, hs, t, s) == true;
+lem buckets_below(p: list<u8>, ps: list<list<u8>>, hs: list<usize>, t: i32, s: salt, few: usize)
+    req buckets_from(ps, hs, t, s, few) == true &*& home_of(p, s, few) < t;
+    ens buckets_from(cons(p, ps), hs, t, s, few) == true;
 {
-    match hs { nil => {} cons(h, hs0) => { zeros_buckets(hs0, t + 1, s); } }
+    match hs { nil => {} cons(h, hs0) => { buckets_below(p, ps, hs0, t + 1, s, few); } }
 }
 
-lem buckets_below(p: list<u8>, ps: list<list<u8>>, hs: list<usize>, t: i32, s: salt)
-    req buckets_from(ps, hs, t, s) == true &*& number_of(p, s) < t;
-    ens buckets_from(cons(p, ps), hs, t, s) == true;
-{
-    match hs { nil => {} cons(h, hs0) => { buckets_below(p, ps, hs0, t + 1, s); } }
-}
-
-lem buckets_put(p: list<u8>, ps: list<list<u8>>, hs: list<usize>, t: i32, s: salt)
-    req buckets_from(ps, hs, t, s) == true &*& t <= number_of(p, s) &*& number_of(p, s) < t + length(hs);
-    ens buckets_from(cons(p, ps), put(number_of(p, s) - t, 1 + length(ps), hs), t, s) == true;
+lem buckets_put(p: list<u8>, ps: list<list<u8>>, hs: list<usize>, t: i32, s: salt, few: usize)
+    req buckets_from(ps, hs, t, s, few) == true &*& t <= home_of(p, s, few) &*& home_of(p, s, few) < t + length(hs);
+    ens buckets_from(cons(p, ps), put(home_of(p, s, few) - t, 1 + length(ps), hs), t, s, few) == true;
 {
     match hs { nil => {} cons(h, hs0) => {
-        if number_of(p, s) == t { buckets_below(p, ps, hs0, t + 1, s); } else { buckets_put(p, ps, hs0, t + 1, s); }
+        if home_of(p, s, few) == t { buckets_below(p, ps, hs0, t + 1, s, few); } else { buckets_put(p, ps, hs0, t + 1, s, few); }
     } }
 }
 
@@ -1314,10 +1307,10 @@ lem carry_after_none(ps: list<list<u8>>, h: list<u8>, carry: i32)
 }
 
 // What the arrays say about the k-th pattern.
-lem table_at(ps: list<list<u8>>, k: i32, s: salt) -> list<u8>
+lem table_at(ps: list<list<u8>>, k: i32, s: salt, few: usize) -> list<u8>
     req 1 <= k &*& k <= length(ps);
     ens drop(length(ps) - k, ps) == cons(result, drop(length(ps) - k + 1, ps)) &*&
-        nth(k - 1, nexts(ps, s)) == bucket(drop(length(ps) - k + 1, ps), number_of(result, s), s) &*&
+        nth(k - 1, nexts(ps, s, few)) == bucket(drop(length(ps) - k + 1, ps), home_of(result, s, few), s, few) &*&
         nth(k, starts(ps)) == nth(k - 1, starts(ps)) + length(result) &*&
         0 <= nth(k - 1, starts(ps)) &*& nth(k, starts(ps)) <= length(flat(ps)) &*&
         take(length(result), drop(nth(k - 1, starts(ps)), flat(ps))) == result;
@@ -1325,16 +1318,16 @@ lem table_at(ps: list<list<u8>>, k: i32, s: salt) -> list<u8>
     match ps {
         nil => {}
         cons(p, ps0) => {
-            table_lengths(ps0, s);
+            table_lengths(ps0, s, few);
             if k == length(ps) {
-                nth_append_r(nexts(ps0, s), [bucket(ps0, number_of(p, s), s)], 0);
+                nth_append_r(nexts(ps0, s, few), [bucket(ps0, home_of(p, s, few), s, few)], 0);
                 nth_append(starts(ps0), [length(flat(ps0)) + length(p)], k - 1);
                 nth_append_r(starts(ps0), [length(flat(ps0)) + length(p)], 0);
                 drop_append(length(flat(ps0)), flat(ps0), p);
                 return p;
             } else {
-                let r = table_at(ps0, k, s);
-                nth_append(nexts(ps0, s), [bucket(ps0, number_of(p, s), s)], k - 1);
+                let r = table_at(ps0, k, s, few);
+                nth_append(nexts(ps0, s, few), [bucket(ps0, home_of(p, s, few), s, few)], k - 1);
                 nth_append(starts(ps0), [length(flat(ps0)) + length(p)], k - 1);
                 nth_append(starts(ps0), [length(flat(ps0)) + length(p)], k);
                 drop_append_l(nth(k - 1, starts(ps0)), flat(ps0), p);
@@ -1707,23 +1700,27 @@ fix all_long(ps: list<list<u8>>, shortest: i32) -> bool {
 }
 
 // 1 + the index of the newest pattern with number `t`, or 0.
-fix bucket(ps: list<list<u8>>, t: i32, s: salt) -> i32 {
-    match ps { nil => 0, cons(p, ps0) => if number_of(p, s) == t { 1 + length(ps0) } else { bucket(ps0, t, s) } }
+// The place in `heads` for the hash `x`.
+fix home(x: usize, few: usize) -> i32 { slot_of(x, few) }
+fix home_of(p: list<u8>, s: salt, few: usize) -> i32 { home(number_of(p, s), few) }
+
+fix bucket(ps: list<list<u8>>, t: i32, s: salt, few: usize) -> i32 {
+    match ps { nil => 0, cons(p, ps0) => if home_of(p, s, few) == t { 1 + length(ps0) } else { bucket(ps0, t, s, few) } }
 }
 
-fix buckets_from(ps: list<list<u8>>, hs: list<usize>, t: i32, s: salt) -> bool {
-    match hs { nil => true, cons(h, hs0) => h == bucket(ps, t, s) && buckets_from(ps, hs0, t + 1, s) }
+fix buckets_from(ps: list<list<u8>>, hs: list<usize>, t: i32, s: salt, few: usize) -> bool {
+    match hs { nil => true, cons(h, hs0) => h == bucket(ps, t, s, few) && buckets_from(ps, hs0, t + 1, s, few) }
 }
 
-// `us` is zero only where `hs` is.
-fix marks(us: list<u8>, hs: list<usize>) -> bool {
-    match us { nil => true, cons(u, us0) => match hs { nil => true, cons(h, hs0) => (u != 0 || h == 0) && marks(us0, hs0) } }
+// `us` is not zero where a pattern has its hash.
+fix all_used(ps: list<list<u8>>, us: list<u8>, s: salt) -> bool {
+    match ps { nil => true, cons(p, ps0) => nth(number_of(p, s), us) != 0 && all_used(ps0, us, s) }
 }
 
 fix zeros(hs: list<usize>) -> bool { match hs { nil => true, cons(h, hs0) => h == 0 && zeros(hs0) } }
 
-fix nexts(ps: list<list<u8>>, s: salt) -> list<usize> {
-    match ps { nil => nil, cons(p, ps0) => append(nexts(ps0, s), [bucket(ps0, number_of(p, s), s)]) }
+fix nexts(ps: list<list<u8>>, s: salt, few: usize) -> list<usize> {
+    match ps { nil => nil, cons(p, ps0) => append(nexts(ps0, s, few), [bucket(ps0, home_of(p, s, few), s, few)]) }
 }
 
 fix flat(ps: list<list<u8>>) -> list<u8> {
@@ -2237,11 +2234,11 @@ pub unsafe fn fill(es: *const Entry, n: usize, to: *const Place, f: *const Field
 /// find a key out one character at a time. So 16 bytes are hashed at once, with
 /// constants the agent does not know, and compared to the end in any case.
 pub struct Table {
-    /// For each hash, 0 if no pattern has it. The same as `heads`, but fits the cache.
+    /// For each hash, 0 if no pattern has it. Large, so that this is so for most.
     pub used: *const u8,
-    /// For each hash, 1 + the index of its newest pattern, or 0.
+    /// For the end of each hash, 1 + the index of its newest pattern, or 0.
     pub heads: *const usize,
-    /// For each pattern, the same for the next older one with its hash.
+    /// For each pattern, the same for the next older one with that end.
     pub next: *const usize,
     /// Where each pattern starts in `bytes`; then, where the last one ends.
     pub starts: *const usize,
@@ -2257,26 +2254,28 @@ pub struct Table {
     /// Two secret constants.
     pub a: u64,
     pub b: u64,
-    /// The length of `heads`, a power of two, less one.
+    /// The length of `used`, a power of two, less one.
     pub mask: usize,
+    /// The same for `heads`, which is much shorter.
+    pub few: usize,
 }
 
 /*@
 
 // The lists stand for the patterns `ps` and the delimiters `fs`.
-fix is_table(us: list<u8>, hs: list<usize>, ws: list<usize>, shortest: usize, longest: usize, a: u64, b: u64, mask: usize, ps: list<list<u8>>, fs: list<u8>) -> bool {
-    length(hs) == mask + 1 && length(us) == mask + 1 && marks(us, hs) && 0 <= mask && buckets_from(ps, hs, 0, salt(a, b, mask)) && length(fs) == 256 &&
+fix is_table(us: list<u8>, hs: list<usize>, ws: list<usize>, shortest: usize, longest: usize, a: u64, b: u64, mask: usize, few: usize, ps: list<list<u8>>, fs: list<u8>) -> bool {
+    length(hs) == few + 1 && length(us) == mask + 1 && all_used(ps, us, salt(a, b, mask)) && 0 <= mask && 0 <= few && buckets_from(ps, hs, 0, salt(a, b, mask), few) && length(fs) == 256 &&
     all_probed(ps, ws) && probes_fit(ws) && 1 <= shortest && all_long(ps, shortest) && all_fit(ps, longest) && only_delims(fs, 0) && all_free_of(ps, fs) &&
     a <= 9223372036854775807 && b <= 9223372036854775807
 }
 
 pred table(t: *Table, v: Table, ps: list<list<u8>>, fs: list<u8>, us: list<u8>, hs: list<usize>, ws: list<usize>) =
     (*t).used |-> v.used &*& (*t).heads |-> v.heads &*& (*t).next |-> v.next &*& (*t).starts |-> v.starts &*& (*t).bytes |-> v.bytes &*& (*t).stops |-> v.stops &*&
-    (*t).probes |-> v.probes &*& (*t).probes_len |-> v.probes_len &*& (*t).shortest |-> v.shortest &*& (*t).longest |-> v.longest &*& (*t).a |-> v.a &*& (*t).b |-> v.b &*& (*t).mask |-> v.mask &*&
+    (*t).probes |-> v.probes &*& (*t).probes_len |-> v.probes_len &*& (*t).shortest |-> v.shortest &*& (*t).longest |-> v.longest &*& (*t).a |-> v.a &*& (*t).b |-> v.b &*& (*t).mask |-> v.mask &*& (*t).few |-> v.few &*&
     struct_Table_padding(t) &*&
-    v.used[..v.mask + 1] |-> us &*& v.heads[..v.mask + 1] |-> hs &*& v.next[..length(ps)] |-> nexts(ps, salt(v.a, v.b, v.mask)) &*& v.starts[..length(ps) + 1] |-> starts(ps) &*&
+    v.used[..v.mask + 1] |-> us &*& v.heads[..v.few + 1] |-> hs &*& v.next[..length(ps)] |-> nexts(ps, salt(v.a, v.b, v.mask), v.few) &*& v.starts[..length(ps) + 1] |-> starts(ps) &*&
     v.bytes[..length(flat(ps))] |-> flat(ps) &*& v.stops[..256] |-> fs &*& v.probes[..v.probes_len] |-> ws &*&
-    is_table(us, hs, ws, v.shortest, v.longest, v.a, v.b, v.mask, ps, fs) == true;
+    is_table(us, hs, ws, v.shortest, v.longest, v.a, v.b, v.mask, v.few, ps, fs) == true;
 
 @*/
 
@@ -2623,6 +2622,23 @@ unsafe fn mixed(x: u64, y: u64, a: u64, b: u64, mask: usize) -> usize
     }
 }
 
+/// The place in `heads` for the hash `x`: its end.
+unsafe fn home(x: usize, few: usize) -> usize
+//@ req true;
+//@ ens result == home(x, few) &*& 0 <= result &*& result <= few;
+//@ on_unwind_ens false;
+{
+    //@ produce_limits(few);
+    let j = x & few;
+    //@ produce_limits(j);
+    // Always so, as above.
+    if j <= few {
+        j
+    } else {
+        0
+    }
+}
+
 /// The hash of `w` bytes of `b` from `i` on.
 unsafe fn number(b: *const u8, i: usize, w: usize, a: u64, k: u64, mask: usize) -> usize
 //@ req [?f]b[..?n] |-> ?bs &*& 3 <= w &*& w <= 16 &*& i + w <= n &*& a <= 9223372036854775807 &*& k <= 9223372036854775807;
@@ -2703,29 +2719,30 @@ unsafe fn look(t: *const Table, b: *const u8, n: usize, i: usize, plain: bool, c
     //@ longest_match_nonneg(ps, h);
     //@ let s = salt(v.a, v.b, v.mask);
     //@ open table(t as *Table, v, ps, fs, us, hs, ws);
-    //@ buckets_at(ps, hs, 0, x, s);
-    //@ bucket_bounds(ps, x, s);
-    //@ bucket_skip(ps, h, x, s);
     if unsafe { at((*t).used, x) } == 0 {
-        //@ marks_at(us, hs, x);
+        //@ unused(ps, us, h, x, s);
         //@ close [f]table(t as *Table, v, ps, fs, us, hs, ws);
         return 0;
     }
     let mut best = 0;
-    let mut k = unsafe { word_at((*t).heads, x) };
+    let y = unsafe { home(x, (*t).few) };
+    //@ buckets_at(ps, hs, 0, y, s, v.few);
+    //@ bucket_bounds(ps, y, s, v.few);
+    //@ bucket_skip(ps, h, x, s, v.few);
+    let mut k = unsafe { word_at((*t).heads, y) };
     //@ close [f]table(t as *Table, v, ps, fs, us, hs, ws);
-    //@ if bucket(ps, x, s) != 0 { bucket_head(ps, x, s); }
-    //@ table_lengths(ps, s);
+    //@ if bucket(ps, y, s, v.few) != 0 { bucket_head(ps, y, s, v.few); }
+    //@ table_lengths(ps, s, v.few);
     // `k` only gets smaller: `next` leads to older patterns.
     loop {
         /*@ inv [f]table(t as *Table, v, ps, fs, us, hs, ws) &*& [g]b[..n] |-> bs &*& [c]chars[..16] |-> cs &*&
                 0 <= k &*& k <= length(ps) &*& 0 <= best &*& best <= longest_match(ps, h) &*&
-                k == 0 || number_of(head(drop(length(ps) - k, ps)), s) == x &*&
+                k == 0 || home_of(head(drop(length(ps) - k, ps)), s, v.few) == y &*&
                 bucket_match(ps, h, x, s) <= max_(best, bucket_match(drop(length(ps) - k, ps), h, x, s)); @*/
         if k == 0 {
             return best;
         }
-        //@ let p = table_at(ps, k, s);
+        //@ let p = table_at(ps, k, s, v.few);
         //@ let older = drop(length(ps) - k + 1, ps);
         //@ open table(t as *Table, v, ps, fs, us, hs, ws);
         let from = unsafe { word_at((*t).starts, k - 1) };
@@ -2740,10 +2757,10 @@ unsafe fn look(t: *const Table, b: *const u8, n: usize, i: usize, plain: bool, c
         }
         k = unsafe { word_at((*t).next, k - 1) };
         //@ close [f]table(t as *Table, v, ps, fs, us, hs, ws);
-        //@ bucket_skip(older, h, x, s);
-        //@ bucket_bounds(older, x, s);
-        //@ if bucket(older, x, s) != 0 { bucket_head(older, x, s); }
-        //@ drop_drop_(length(older) - bucket(older, x, s), length(ps) - length(older), ps);
+        //@ bucket_skip(older, h, x, s, v.few);
+        //@ bucket_bounds(older, y, s, v.few);
+        //@ if bucket(older, y, s, v.few) != 0 { bucket_head(older, y, s, v.few); }
+        //@ drop_drop_(length(older) - bucket(older, y, s, v.few), length(ps) - length(older), ps);
     }
 }
 
@@ -2879,10 +2896,7 @@ unsafe fn nothing(t: *const Table, b: *const u8, i: usize) -> bool
         let w = unsafe { word_at((*t).probes, c) };
         let x = unsafe { number(b, i, w, a, k, mask) };
         let used = unsafe { at((*t).used, x) };
-        //@ if used == 0 { marks_at(us, hs, x); }
-        //@ buckets_at(ps, hs, 0, x, s);
-        //@ bucket_bounds(ps, x, s);
-        //@ bucket_skip(ps, h, x, s);
+        //@ if used == 0 { unused(ps, us, h, x, s); }
         //@ close [f]table(t as *Table, v, ps, fs, us, hs, ws);
         if used != 0 {
             return false;
@@ -3243,39 +3257,39 @@ unsafe fn mark(stops: *mut u8)
 
 /// Fill in the arrays of a table for the `m` patterns that stand in `bytes`, one
 /// after the other, as `starts` says. Returns `probes_len`, `shortest` and `longest`.
-pub unsafe fn build(used: *mut u8, heads: *mut usize, next: *mut usize, starts: *const usize, bytes: *const u8, stops: *mut u8, probes: *mut usize, m: usize, a: u64, b: u64, mask: usize) -> (usize, usize, usize)
+pub unsafe fn build(used: *mut u8, heads: *mut usize, next: *mut usize, starts: *const usize, bytes: *const u8, stops: *mut u8, probes: *mut usize, m: usize, a: u64, b: u64, mask: usize, few: usize) -> (usize, usize, usize)
 /*@ req exists::<list<list<u8>>>(?ps) &*& length(ps) == m &*& all_long(ps, 3) == true &*&
         starts[..m + 1] |-> starts(ps) &*& bytes[..length(flat(ps))] |-> flat(ps) &*&
-        used[..mask + 1] |-> ?us0 &*& heads[..mask + 1] |-> ?hs0 &*& zeros(hs0) == true &*& next[..m] |-> ?ns0 &*& stops[..256] |-> ?fs0 &*& probes[..m] |-> ?ws0 &*&
+        used[..mask + 1] |-> ?us0 &*& heads[..few + 1] |-> ?hs0 &*& zeros(hs0) == true &*& next[..m] |-> ?ns0 &*& stops[..256] |-> ?fs0 &*& probes[..m] |-> ?ws0 &*&
         a <= 9223372036854775807 &*& b <= 9223372036854775807; @*/
 /*@ ens starts[..m + 1] |-> starts(ps) &*& bytes[..length(flat(ps))] |-> flat(ps) &*&
-        used[..mask + 1] |-> ?us &*& heads[..mask + 1] |-> ?hs &*& next[..m] |-> nexts(ps, salt(a, b, mask)) &*& stops[..256] |-> ?fs &*&
+        used[..mask + 1] |-> ?us &*& heads[..few + 1] |-> ?hs &*& next[..m] |-> nexts(ps, salt(a, b, mask), few) &*& stops[..256] |-> ?fs &*&
         probes[..result.0] |-> ?ws &*& (probes + result.0)[..m - result.0] |-> ?rest &*&
-        is_table(us, hs, ws, result.1, result.2, a, b, mask, ps, fs) == true; @*/
+        is_table(us, hs, ws, result.1, result.2, a, b, mask, few, ps, fs) == true; @*/
 //@ on_unwind_ens false;
 {
     //@ open exists(ps);
     //@ let s = salt(a, b, mask);
     //@ produce_limits(mask);
+    //@ produce_limits(few);
     let mut c = 0;
     let mut shortest = 16;
     let mut longest = 0;
     let mut k = 0;
-    //@ zeros_mark(us0, hs0);
-    //@ zeros_buckets(hs0, 0, s);
-    //@ table_lengths(ps, s);
+    //@ zeros_buckets(hs0, 0, s, few);
+    //@ table_lengths(ps, s, few);
     //@ close array::<usize>(probes, 0, nil);
     unsafe { mark(stops) };
     loop {
         /*@ inv starts[..m + 1] |-> starts(ps) &*& bytes[..length(flat(ps))] |-> flat(ps) &*&
-                used[..mask + 1] |-> ?us &*& heads[..mask + 1] |-> ?hs &*& next[..m] |-> ?ns &*& stops[..256] |-> ?fs &*&
+                used[..mask + 1] |-> ?us &*& heads[..few + 1] |-> ?hs &*& next[..m] |-> ?ns &*& stops[..256] |-> ?fs &*&
                 probes[..c] |-> ?ws &*& (probes + c)[..m - c] |-> ?rest &*&
-                0 <= c &*& c <= k &*& k <= m &*& take(k, ns) == nexts(drop(m - k, ps), s) &*&
-                is_table(us, hs, ws, shortest, longest, a, b, mask, drop(m - k, ps), fs) == true &*& shortest <= 16; @*/
+                0 <= c &*& c <= k &*& k <= m &*& take(k, ns) == nexts(drop(m - k, ps), s, few) &*&
+                is_table(us, hs, ws, shortest, longest, a, b, mask, few, drop(m - k, ps), fs) == true &*& shortest <= 16; @*/
         if k == m {
             return (c, shortest, longest);
         }
-        //@ let q = table_at(ps, k + 1, s);
+        //@ let q = table_at(ps, k + 1, s, few);
         //@ let older = drop(m - k, ps);
         //@ all_long_drop(ps, 3, m - k - 1);
         let from = unsafe { word_at(starts, k) };
@@ -3285,16 +3299,17 @@ pub unsafe fn build(used: *mut u8, heads: *mut usize, next: *mut usize, starts: 
         let p = unsafe { bytes.add(from) };
         let w = if n < 16 { n } else { 16 };
         let x = unsafe { number(p, 0, w, a, b, mask) };
-        //@ buckets_at(older, hs, 0, x, s);
-        let h = unsafe { word_at(heads, x) };
+        let y = unsafe { home(x, few) };
+        //@ buckets_at(older, hs, 0, y, s, few);
+        let h = unsafe { word_at(heads, y) };
         unsafe { put_word(next, k, h) };
         //@ put_next(k, h, ns);
-        unsafe { put_word(heads, x, k + 1) };
+        unsafe { put_word(heads, y, k + 1) };
         unsafe { put(used, x, 1) };
-        //@ marks_put(us, hs, x, k + 1);
-        //@ buckets_put(q, older, hs, 0, s);
-        //@ nth_put(0, x, 1, us);
-        //@ nth_put(0, x, k + 1, hs);
+        //@ all_used_put(older, us, x, s);
+        //@ buckets_put(q, older, hs, 0, s, few);
+        //@ nth_put(x, x, 1, us);
+        //@ nth_put(0, y, k + 1, hs);
         //@ close exists(older);
         unsafe { clear(stops, p, n) };
         //@ array_join(bytes as *u8 + from);

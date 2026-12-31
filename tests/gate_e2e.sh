@@ -180,7 +180,7 @@ openssl x509 -req -in "$WORK/tls.csr" -CA "$ETC/e2e-ca.pem" -CAkey "$WORK/ca.key
 chmod 600 "$WORK"/*.key "$WORK/real.pem"; chmod 644 "$ETC/e2e-ca.pem"
 cat > "$WORK/google.py" <<'PY'
 """Google's token service and storage (serve), and a program with a key file (use)."""
-import base64, http.server, json, os, ssl, subprocess, sys, tempfile, urllib.parse, urllib.request
+import base64, http.server, json, os, ssl, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 
 ASK = "https://oauth2.googleapis.com/token"
 GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer"
@@ -227,6 +227,7 @@ def use():
     path = os.environ["GOOGLE_APPLICATION_CREDENTIALS"]
     account = json.load(open(path))
     head, claims = {"alg": "RS256"}, {"iss": account["client_email"], "aud": ASK}
+    claims["exp"] = int(time.time()) + 3600
     text = ".".join(b64(json.dumps(part).encode()) for part in (head, claims))
     with tempfile.NamedTemporaryFile("w") as f:
         f.write(account["private_key"])
