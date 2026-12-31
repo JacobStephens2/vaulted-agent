@@ -149,6 +149,15 @@ impl Keyring {
         None
     }
 
+    /// The stand-ins a signer may be asked to sign for at `to`. A signed request does not carry
+    /// its secret, so the signer has to try each one. No key is in the result.
+    pub fn stand_ins<'a>(&'a self, to: &'a Dest) -> impl Iterator<Item = &'a [u8]> {
+        self.entries
+            .iter()
+            .filter(|e| bound(&e.dests, to) && allowed(&e.slots, &Slot::Login))
+            .map(|e| e.stand_in.as_slice())
+    }
+
     /// The scrubber for replies on their way to the agent. It knows every key
     /// of the session, not only those bound to the replying host.
     pub fn scrubber(&self) -> super::scrub::Patterns {

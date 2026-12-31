@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use super::aws;
 use super::conf::{split_url, Bind, GateConf};
 use super::core::{Keyring, Scheme, Slot};
 use crate::error::{Error, Result};
@@ -44,7 +45,11 @@ pub fn plan(
     names.sort();
     for var in names {
         let value = secrets[var].expose();
-        if value.is_empty() || conf.open.contains(var) || literals.contains(var) {
+        if value.is_empty()
+            || conf.open.contains(var)
+            || literals.contains(var)
+            || aws::is_plain(var, value)
+        {
             p.env.insert(var.clone(), value.to_string());
             continue;
         }
@@ -96,7 +101,8 @@ pub fn plan(
                 }
             }
         }
-        let binds = conf.binds_for(var);
+        let binds = aws::binds(var, conf);
+        let stand_in = aws::stand_in(var, value, &binds, random).unwrap_or(stand_in);
         if binds.is_empty() {
             unbound.push(var.clone());
         }
@@ -115,6 +121,7 @@ pub fn plan(
                     stand_in: stand_in.clone(),
                     was_url: None,
                 }),
+                Scheme::Aws => aws::no_express_sessions(&mut p.env),
                 _ => {}
             }
         }
