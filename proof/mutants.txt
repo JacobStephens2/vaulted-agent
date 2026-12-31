@@ -22,7 +22,7 @@ same == m; => same + 1 >= m;
 load8(b, i + w - 8) => load8(b, i + w - 7)
 j <= mask { => true {
 unsafe { at((*t).used, x) } == 0 { => unsafe { at((*t).used, x) } != 1 {
-word_at((*t).heads, x) }; => word_at((*t).heads, x) } / 2;
+word_at((*t).heads, y) }; => word_at((*t).heads, y) } / 2;
 k = unsafe { word_at((*t).next, k - 1) }; => k = 0;
 unsafe { at((*t).stops, c as usize) } != 0 { => true {
 if last { n } else { unsafe { cut(t, b, n) } }; => n;
@@ -34,7 +34,10 @@ if r > left { => if left == 0 {
 b'*') }; => 0) };
 return (k, left); => return (k, 0);
 put_word(next, k, h) => put_word(next, k, 0)
-put_word(heads, x, k + 1) => put_word(heads, x, k)
+put_word(heads, y, k + 1) => put_word(heads, y, k)
+j <= few { => true {
+let y = unsafe { home(x, (*t).few) }; => let y = unsafe { home(x + 1, (*t).few) };
+let y = unsafe { home(x, few) }; => let y = 0;
 put(used, x, 1) => put(used, x, 0)
 unsafe { clear(stops, p, n) }; => unsafe { clear(stops, p, n - 1) };
 if !unsafe { known(probes, c, w) } { => if c == 0 {
