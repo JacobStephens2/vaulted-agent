@@ -206,10 +206,10 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
 /// takes its time does not hold up the launch for long.
 fn risky(ctx: &Shared, logins: Vec<plan::Local>) -> Vec<String> {
     let (tell, told) = std::sync::mpsc::channel();
-    for l in logins {
-        let (tell, ctx) = (tell.clone(), ctx.clone());
+    for l in logins.clone() {
+        let (tell, ctx, all) = (tell.clone(), ctx.clone(), logins.clone());
         std::thread::spawn(move || {
-            if let Some(w) = postgres::warn(ctx, l) {
+            if let Some(w) = postgres::warn(ctx, l, all) {
                 let _ = tell.send(w);
             }
         });

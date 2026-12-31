@@ -55,6 +55,13 @@ pub fn plan(
             || is_plain(var, value)
         {
             p.env.insert(var.clone(), value.to_string());
+            // No listener, so what goes with the password names the server itself.
+            let open = conf.binds.get(var).filter(|_| conf.open.contains(var));
+            for b in open.into_iter().flatten() {
+                for (k, v) in beside(var, b, value, &b.dest.host, b.dest.port, true) {
+                    p.env.entry(k).or_insert(v);
+                }
+            }
             continue;
         }
         let own_bind = conf.binds.get(var);
@@ -301,6 +308,61 @@ fn by_neighbours(var: &str, secrets: &HashMap<String, SecretValue>) -> Option<Bi
 /// Endings of the name of a login password.
 const LOGIN_WORDS: &[&str] = &["PASSWORD", "PASSWD", "PASS", "PWD"];
 
+/// The variables that say where and as whom to log in with the password in `var`.
+/// `taken`: PGPASSWORD holds another one.
+fn beside(
+    var: &str,
+    bind: &Bind,
+    password: &str,
+    host: &str,
+    port: u16,
+    taken: bool,
+) -> Vec<(String, String)> {
+    let user = bind.user.clone().unwrap_or_default();
+    let set: Vec<(String, String)> = match bind.dest.scheme {
+        // With an AWS login there is no password whose name says more.
+        Scheme::Postgres if var == "PGPASSWORD" || aws::rds::is_for(bind) && !taken => {
+            vec![
+                ("PGPASSWORD".into(), password.into()),
+                ("PGHOST".into(), host.into()),
+                ("PGPORT".into(), port.to_string()),
+                ("PGUSER".into(), user),
+                (
+                    "PGDATABASE".into(),
+                    super::conf::unpercent(&bind.path).unwrap_or_default(),
+                ),
+            ]
+        }
+        Scheme::Mysql if var == "MYSQL_PWD" => vec![
+            ("MYSQL_HOST".into(), host.into()),
+            ("MYSQL_TCP_PORT".into(), port.to_string()),
+        ],
+        // DB_PASSWORD, DB_PASS, DBPASSWORD -> DB_HOST, DB_PORT
+        _ => LOGIN_WORDS
+            .iter()
+            .find_map(|s| var.strip_suffix(s))
+            .map(|stem| {
+                vec![
+                    (format!("{stem}HOST"), host.into()),
+                    (format!("{stem}PORT"), port.to_string()),
+                ]
+            })
+            .unwrap_or_default(),
+    };
+    set.into_iter().filter(|(_, v)| !v.is_empty()).collect()
+}
+
+/// Why a database login is refused, and the ways out. For the agent's client and
+/// for the operator at launch alike. MySQL clients cut a message at 512 bytes.
+pub fn refusal(var: &str, reader: &str, flaw: &str, better: &str) -> String {
+    format!(
+        "refused, because an agent could get {var} out: {reader} can read stored passwords, and \
+         {flaw}. If it is no secret (a local test database), add to \
+         /etc/vaulted-agent/gate.conf: open = {var} -- Or bind an ordinary user, or {better}. \
+         Then start the agent again"
+    )
+}
+
 /// Fill in what needed a port: the address of each database listener. Then
 /// apply aliases, which copy the finished value (never a key).
 pub fn finish(p: &mut Plan, ports: &[u16], aliases: &[(String, String)]) {
@@ -319,40 +381,9 @@ pub fn finish(p: &mut Plan, ports: &[u16], aliases: &[(String, String)]) {
             p.env.insert(l.var.clone(), url);
             continue;
         }
-        let set: Vec<(String, String)> = match l.bind.dest.scheme {
-            // With an AWS login there is no password whose name says more.
-            Scheme::Postgres
-                if l.var == "PGPASSWORD"
-                    || aws::rds::is_for(&l.bind) && !p.env.contains_key("PGPASSWORD") =>
-            {
-                vec![
-                    ("PGPASSWORD".into(), l.stand_in.clone()),
-                    ("PGHOST".into(), "127.0.0.1".into()),
-                    ("PGPORT".into(), port.to_string()),
-                    ("PGUSER".into(), user),
-                    (
-                        "PGDATABASE".into(),
-                        super::conf::unpercent(&l.bind.path).unwrap_or_default(),
-                    ),
-                ]
-            }
-            Scheme::Mysql if l.var == "MYSQL_PWD" => vec![
-                ("MYSQL_HOST".into(), "127.0.0.1".into()),
-                ("MYSQL_TCP_PORT".into(), port.to_string()),
-            ],
-            // DB_PASSWORD, DB_PASS, DBPASSWORD -> DB_HOST, DB_PORT
-            _ => LOGIN_WORDS
-                .iter()
-                .find_map(|s| l.var.strip_suffix(s))
-                .map(|stem| {
-                    vec![
-                        (format!("{stem}HOST"), "127.0.0.1".into()),
-                        (format!("{stem}PORT"), port.to_string()),
-                    ]
-                })
-                .unwrap_or_default(),
-        };
-        p.env.extend(set.into_iter().filter(|(_, v)| !v.is_empty()));
+        let taken = p.env.contains_key("PGPASSWORD");
+        let set = beside(&l.var, &l.bind, &l.stand_in, "127.0.0.1", *port, taken);
+        p.env.extend(set);
     }
     for (target, source) in aliases {
         if let Some(v) = p.env.get(source).cloned() {
@@ -607,6 +638,44 @@ mod tests {
         assert_eq!(p.env["REGION"], "eu-west-1");
         assert_eq!(p.env["EMPTY"], "");
         assert!(p.notes.is_empty());
+    }
+
+    #[test]
+    fn an_open_password_still_comes_with_its_server() {
+        let conf = "bind = PGPASSWORD = postgres://postgres@localhost:5433/dev\n\
+                    bind = CACHE_PASSWORD = redis://localhost\n\
+                    open = PGPASSWORD, CACHE_PASSWORD, CACHE_PORT";
+        let vars = [
+            ("PGPASSWORD", "pw"),
+            ("CACHE_PASSWORD", "pw"),
+            ("CACHE_PORT", "1"),
+        ];
+        let p = run(&vars, conf, &[]);
+        assert!(p.locals.is_empty());
+        for (k, v) in [
+            ("PGPASSWORD", "pw"),
+            ("PGHOST", "localhost"),
+            ("PGPORT", "5433"),
+            ("PGUSER", "postgres"),
+            ("PGDATABASE", "dev"),
+            ("CACHE_HOST", "localhost"),
+            ("CACHE_PORT", "1"),
+        ] {
+            assert_eq!(p.env[k], v, "{k}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_fits_a_mysql_message() {
+        let user = format!("the user {}", "u".repeat(32));
+        let flaw = "ANALYTICS_DATABASE_PASSWORD has fewer than 16 characters";
+        let better = "use a long random password with scram-sha-256";
+        let text = refusal("ANALYTICS_DATABASE_PASSWORD", &user, flaw, better);
+        assert!(
+            text.len() + "vaulted-agent gate: ".len() < 512,
+            "{}",
+            text.len()
+        );
     }
 
     #[test]

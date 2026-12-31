@@ -8,6 +8,7 @@ use super::account::{self, gid_of, uid_of};
 use super::conf::{split_url, Bind, GateConf};
 use super::core::Scheme;
 use super::postgres::SHORT;
+use super::scrub::secret_part;
 use super::setup::{agent_verdict, rule_agents};
 use crate::config::{Backend, Paths};
 use crate::inventory::Binding;
@@ -227,7 +228,13 @@ impl Gate {
             let value = (b.backend == Backend::Plainfile).then_some(e.value.as_str());
             match short_admin(conf, &e.var, value) {
                 Some(true) => {
-                    println!("  WARN: {} is a short password. {ADMIN}", e.var);
+                    let user = "the user postgres (a superuser on most servers)";
+                    let flaw = format!("{} has fewer than {SHORT} characters", e.var);
+                    let better = "use a long random password with scram-sha-256";
+                    println!(
+                        "  WARN: connections will be {}",
+                        super::plan::refusal(&e.var, user, &flaw, better)
+                    );
                     warnings += 1;
                 }
                 Some(false) => println!("      {ADMIN}"),
@@ -261,8 +268,8 @@ impl Gate {
     }
 }
 
-const ADMIN: &str = "The user postgres is a superuser on most servers. Agents can get at \
-     its password if that has fewer than 16 characters. A launch asks the server and warns.";
+const ADMIN: &str = "The user postgres is a superuser on most servers. With a password of \
+     fewer than 16 characters, or one stored as md5, the gate refuses such a login";
 
 /// Is this the password of PostgreSQL's usual superuser, and short (`true`) or of
 /// a length that only the vault knows (`false`)?
@@ -280,7 +287,7 @@ fn short_admin(conf: &GateConf, var: &str, value: Option<&str>) -> Option<bool> 
         return None;
     }
     match password {
-        Some(p) => (p.len() < SHORT).then_some(true),
+        Some(p) => (secret_part(p.as_bytes()).len() < SHORT).then_some(true),
         None => Some(false),
     }
 }
