@@ -350,6 +350,10 @@ impl Door {
             if !enough {
                 return Err(Fail::Gate("08001", doubt.unwrap_or_default()));
             }
+            // The handshake took the limits off. A server that then says nothing
+            // would hold this thread for good.
+            up.sock.set_read_timeout(Some(LOGIN))?;
+            up.sock.set_write_timeout(Some(LOGIN))?;
             let end = up.conn.peer_certificates().and_then(|c| c.first());
             let channel = match end.and_then(|c| net::end_point(c)) {
                 Some(hash) => Channel::Tied(hash),
