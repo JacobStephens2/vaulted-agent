@@ -29,7 +29,8 @@
 //!
 //! An account may be allowed to read `mysql.user`, where the password stands in
 //! a form that gives a short one away. Every such form is masked ([`stored`]),
-//! but SQL can turn a text around first, so [`warn`] tells of short passwords.
+//! but SQL can turn a text around first, so such an account gets no connection
+//! if its password is short ([`grants`]).
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -37,7 +38,8 @@ use std::net::{TcpListener, TcpStream};
 use ring::digest;
 
 use super::conf;
-use super::plan::Local;
+use super::grants::{self, Rights};
+use super::plan::{refusal, Local};
 use super::relay::{self, Filter, Link, Masker};
 use super::scrub::{secret_part, Patterns, BYTES};
 use super::stored;
@@ -321,6 +323,22 @@ impl Greeting {
 }
 
 impl Ask {
+    /// For a login of the gate's own.
+    fn new(user: Vec<u8>, db: Vec<u8>) -> Self {
+        Ask {
+            caps: LONG_PASSWORD,
+            max_packet: [0, 0, 0, 1],
+            // latin1, which every server knows.
+            charset: vec![8],
+            mariadb_caps: 0,
+            user,
+            answer: Vec::new(),
+            db,
+            plugin: Vec::new(),
+            attrs: Vec::new(),
+        }
+    }
+
     fn parse(b: &[u8]) -> Option<Self> {
         let mut f = Fields(b);
         let caps = f.u32()?;
@@ -461,55 +479,22 @@ struct Session<'a> {
     key: &'a [u8],
 }
 
-/// Log in once, to tell the operator if the agent could get at the password. Only
-/// a short one can be guessed, so for others the server is not asked. `None` also
-/// when the server cannot be reached, or when the binding names no user.
+/// Log in once, to tell the operator if agents will be refused. `None` also when
+/// the server lets the login in only later, or when the binding names no user.
 pub fn warn(ctx: &Ctx, local: &Local) -> Option<String> {
-    let Local { var, bind, .. } = local;
-    let (host, user) = (&bind.dest.host, bind.user.as_ref()?);
-    let key = ctx.ring.unlock(&bind.dest, local.stand_in.as_bytes())?;
-    if key.len() >= BYTES {
-        return None;
-    }
     let session = Session {
         ctx,
         patterns: &ctx.patterns,
         local,
-        key,
+        key: ctx
+            .ring
+            .unlock(&local.bind.dest, local.stand_in.as_bytes())?,
     };
-    let s = relay::dial(ctx, &bind.dest).ok()?;
-    let mut up = Chan { s, seq: 0 };
-    let hello = Greeting::parse(&up.read().ok()?)?;
-    let ask = Ask {
-        caps: LONG_PASSWORD,
-        max_packet: [0, 0, 0, 1],
-        charset: vec![hello.charset],
-        mariadb_caps: 0,
-        user: Vec::new(),
-        answer: Vec::new(),
-        db: Vec::new(),
-        plugin: Vec::new(),
-        attrs: Vec::new(),
-    };
-    let (mut up, answer) = session.log_in(up, hello, &ask).ok()?;
-    if answer.first() != Some(&0) {
+    if !session.is_short() {
         return None;
     }
-    let mut works = |query: &[u8]| {
-        up.seq = 0;
-        up.write(&[&[3], query].concat()).ok()?;
-        Some(up.read().ok()?.first()? != &0xff)
-    };
-    // A role that the agent would have to turn on. Older servers know none.
-    works(b"set role all")?;
-    works(b"select authentication_string from mysql.user limit 0")?.then(|| {
-        format!(
-            "{var} logs in to {host} as {user}, which can read stored passwords (a superuser, or \
-             close to one), and has fewer than {BYTES} characters. An agent can have the server \
-             compute on the stored form and guess the password from that. Give it a long random \
-             password, or bind an ordinary user"
-        )
-    })
+    let ask = Ask::new(local.bind.user.clone()?.into(), Vec::new());
+    session.refusal(&ask, session.rights(&ask).ok()?)
 }
 
 fn session(ctx: &Ctx, patterns: &Patterns, local: &Local, s: TcpStream) -> io::Result<()> {
@@ -579,6 +564,9 @@ fn session(ctx: &Ctx, patterns: &Patterns, local: &Local, s: TcpStream) -> io::R
         Ok(x) => x,
         Err(e) => return agent.fail(&e),
     };
+    if let Some(why) = session.forbidden(&answer, &ask) {
+        return agent.fail(&why);
+    }
     if !session.pass_answer(&mut agent, &answer, proof)? {
         return Ok(());
     }
@@ -843,6 +831,52 @@ impl Session<'_> {
         ))
     }
 
+    /// Could the password be guessed from its stored form?
+    fn is_short(&self) -> bool {
+        secret_part(self.key).len() < BYTES
+    }
+
+    /// Why the agent may not have this login although the server said yes. No
+    /// mask holds against SQL that computes on a stored password, so a login
+    /// that can read a short one gets no connection.
+    fn forbidden(&self, answer: &[u8], ask: &Ask) -> Option<String> {
+        if answer.first() != Some(&0) || !self.is_short() {
+            return None;
+        }
+        self.refusal(ask, self.rights(ask).unwrap_or(Rights::Unclear))
+    }
+
+    fn refusal(&self, ask: &Ask, rights: Rights) -> Option<String> {
+        let user = String::from_utf8_lossy(self.user(ask));
+        let reader = match rights {
+            Rights::Ordinary => return None,
+            Rights::Reads => format!("the user {user}"),
+            Rights::Unclear => format!("for all the gate can tell, the user {user}"),
+        };
+        Some(refusal(
+            &self.local.var,
+            &reader,
+            &format!("this one has fewer than {BYTES} characters"),
+            "use a long random password",
+        ))
+    }
+
+    /// What this login may do. Asked on a connection of its own, because that
+    /// changes settings. `Err` if the server does not let it in.
+    fn rights(&self, ask: &Ask) -> Result<Rights, String> {
+        let s = relay::dial(self.ctx, &self.local.bind.dest)?;
+        let mut up = Chan { s, seq: 0 };
+        let hello = up.read().map_err(|e| e.to_string())?;
+        let hello = Greeting::parse(&hello).ok_or("no greeting")?;
+        let mariadb = has(&hello.version, b"mariadb");
+        let own = Ask::new(self.user(ask).to_vec(), self.db(ask));
+        let (mut up, answer) = self.log_in(up, hello, &own)?;
+        if answer.first() != Some(&0) {
+            return Err("no login".into());
+        }
+        Ok(grants::rights(mariadb, &mut |sql| query(&mut up, sql)))
+    }
+
     /// Hand the server's answer to the agent. Was it a yes?
     fn pass_answer(
         &self,
@@ -891,7 +925,10 @@ impl Session<'_> {
         up.seq = 0;
         up.write(&m)?;
         let e = match self.finish(up, "") {
-            Ok(answer) => return self.pass_answer(agent, &answer, before),
+            Ok(answer) => match self.forbidden(&answer, &ask) {
+                None => return self.pass_answer(agent, &answer, before),
+                Some(why) => why,
+            },
             Err(Stop::Said(e)) => e,
             Err(Stop::NeedsTls) => {
                 "the server wants the password itself, which goes over verified TLS only".into()
@@ -900,6 +937,35 @@ impl Session<'_> {
         agent.fail(&e)?;
         Ok(false)
     }
+}
+
+/// Run a query on a connection of the gate's own (see [`Ask::new`]).
+fn query(up: &mut Chan<Link>, sql: &str) -> Option<grants::Answer> {
+    up.seq = 0;
+    up.write(&[&[3], sql.as_bytes()].concat()).ok()?;
+    let mut columns = match up.read().ok()?.as_slice() {
+        [0, ..] => return Some(Ok(Vec::new())),
+        [0xff, a, b, ..] => return Some(Err(u16::from_le_bytes([*a, *b]))),
+        [n @ 1..=250] => *n,
+        _ => return None,
+    };
+    let is_end = |b: &[u8]| b.len() < 9 && b.first() == Some(&0xfe);
+    while columns > 0 {
+        up.read().ok()?;
+        columns -= 1;
+    }
+    is_end(&up.read().ok()?).then_some(())?;
+    let mut rows = Vec::new();
+    while rows.len() < 10_000 {
+        let b = up.read().ok()?;
+        if is_end(&b) {
+            return Some(Ok(rows));
+        }
+        let mut f = Fields(&b);
+        let n = f.lenenc()?;
+        rows.push(String::from_utf8(f.bytes(n)?.to_vec()).ok()?);
+    }
+    None
 }
 
 fn add_attrs(ask: &Ask, b: &mut Vec<u8>) {
@@ -1347,43 +1413,79 @@ mod tests {
         assert_eq!(unsalted(b"0123456789password").as_deref(), Some(known));
     }
 
+    /// A server for any number of connections, whose `SHOW GRANTS` has `line`.
+    #[cfg(target_os = "linux")]
+    fn server_with(line: &'static str) -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || loop {
+            let mut c = Chan {
+                s: l.accept().unwrap().0,
+                seq: 0,
+            };
+            std::thread::spawn(move || {
+                let ok = [0, 0, 0, 2, 0, 0, 0];
+                let end = [0xfe, 0, 0, 2, 0];
+                c.write(&greeting(CARRIED)).unwrap();
+                c.read().unwrap();
+                c.write(&ok).unwrap();
+                loop {
+                    c.seq = 0;
+                    let Ok(q) = c.read() else { return };
+                    let row = [&[line.len() as u8], line.as_bytes()].concat();
+                    let sent = if q[0] == 0x11 || has(&q, b"set ") {
+                        c.write(&ok)
+                    } else if has(&q, b"from mysql.") {
+                        c.write(b"\xff\x76\x04#42000denied")
+                    } else {
+                        c.write_all(&[&[1], b"column", &end, &row, &end])
+                    };
+                    sent.unwrap();
+                }
+            });
+        });
+        port
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
-    fn a_short_password_is_pointed_out_if_the_login_reads_stored_ones() {
-        // The answer to the last question: two columns or so, or "denied".
-        let warning = |key: &str, last: &'static [u8]| {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = l.local_addr().unwrap().port();
-            let (done, asked) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let s = l.accept().unwrap().0;
-                s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                    .unwrap();
-                let mut c = Chan { s, seq: 0 };
-                c.write(&greeting(CARRIED)).unwrap();
-                let Ok(b) = c.read() else { return };
-                assert_eq!(Ask::parse(&b).unwrap().user, b"root");
-                c.write(&[0, 0, 0, 2, 0, 0, 0]).unwrap();
-                assert!(has(&c.read().unwrap(), b"set role all"));
-                c.write(b"\xff\x28\x04#42000no roles").unwrap();
-                assert!(has(&c.read().unwrap(), b"mysql.user"));
-                c.write(last).unwrap();
-                done.send(()).unwrap();
-            });
-            let url = format!("mysql://root:{key}@127.0.0.1:{port}/shop");
+    fn a_short_password_is_refused_to_a_login_that_can_read_stored_ones() {
+        const ADMIN: &str = "GRANT SELECT ON *.* TO `root`@`%`";
+        const USER: &str = "GRANT USAGE ON *.* TO `root`@`%`";
+        for (grants, key, good) in [
+            (USER, "tiger7", true),
+            (ADMIN, "tiger7", false),
+            (ADMIN, "a-long-password-0123456789", true),
+        ] {
+            let url = format!("mysql://root:{key}@127.0.0.1:{}/shop", server_with(grants));
             let (ctx, local) = gate_session(&url, me() + 1);
-            let w = warn(&ctx, &local);
-            if key.len() < BYTES {
-                let wait = std::time::Duration::from_secs(5);
-                asked.recv_timeout(wait).expect("not asked");
+            let warning = warn(&ctx, &local);
+            assert_eq!(warning.is_none(), good);
+            let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = gate.local_addr().unwrap();
+            std::thread::spawn(move || relay::accept(gate, me(), handler(ctx, local)));
+            let mut c = agent_at(at);
+            let g = Greeting::parse(&c.read().unwrap()).unwrap();
+            c.write(&login(STAND_IN, SHA2, &g.challenge)).unwrap();
+            if good {
+                assert_eq!(c.read().unwrap(), [1, 3]);
+                assert_eq!(c.read().unwrap()[0], 0);
+                continue;
             }
-            w
-        };
-        let w = warning("tiger7", b"\x01").unwrap();
-        assert!(w.contains("DB logs in to 127.0.0.1 as root"), "{w}");
-        assert!(!w.contains("tiger7"));
-        assert_eq!(warning("tiger7", b"\xff\x76\x04#42000denied"), None);
-        assert_eq!(warning("a-long-password-0123456789", b"\x01"), None);
+            let b = c.read().unwrap();
+            assert_eq!(b[0], 0xff);
+            // Clients cut an error at 512 bytes.
+            let text = String::from_utf8(b[9..].to_vec()).unwrap();
+            assert!(
+                text.len() < 512 && text.ends_with(&warning.unwrap()),
+                "{text}"
+            );
+            for part in ["root", "open = DB", "ordinary user", "long random"] {
+                assert!(text.contains(part), "{text}");
+            }
+            assert!(!text.contains(key));
+            assert!(c.read().is_err());
+        }
     }
 
     /// A server hands a clear password on to where it likes.

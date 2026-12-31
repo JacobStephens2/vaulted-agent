@@ -263,8 +263,8 @@ impl Gate {
 }
 
 const ADMIN: &str = "This user is a superuser on most servers, and agents could get at its \
-     password if that has fewer than 16 characters. The gate refuses such a login to PostgreSQL, \
-     and warns of one to MySQL at launch. If the password is no secret: open = NAME in gate.conf";
+     password if that has fewer than 16 characters. The gate refuses such a login. \
+     If the password is no secret: open = NAME in gate.conf";
 
 /// Is this the password of a database's usual superuser, and short (`true`) or of
 /// a length that only the vault knows (`false`)?
