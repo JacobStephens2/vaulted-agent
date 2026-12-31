@@ -80,9 +80,12 @@ pub fn plan(
                         p.env.insert(
                             var.clone(),
                             value.replacen(
+                                // Up to the last `@`, as `split_url` reads it:
+                                // a password may have one of its own.
                                 value
                                     .split_once("://")
-                                    .and_then(|(_, r)| r.split_once('@'))
+                                    .and_then(|(_, r)| r.split(['/', '?']).next())
+                                    .and_then(|authority| authority.rsplit_once('@'))
                                     .map(|(a, _)| a)
                                     .unwrap_or_default(),
                                 &format!("{user}:{stand_in}"),
@@ -193,6 +196,8 @@ fn is_plain(var: &str, value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.@:".contains(&b))
+        // `user:password@host`
+        && !value.rsplit_once('@').is_some_and(|(u, _)| u.contains(':'))
         && !PREFIXES.iter().any(|(p, _)| value.starts_with(p))
 }
 
@@ -324,6 +329,7 @@ fn local_query(scheme: Scheme, query: &str) -> String {
                 && !k.starts_with("tls")
                 && k != "channel_binding"
                 && k != "require_auth"
+                && k != "password"
         })
         .collect();
     // Only in place of another: not every client knows this option, and the
@@ -420,6 +426,26 @@ mod tests {
         let ports: Vec<u16> = (0..p.locals.len()).map(|i| 7000 + i as u16).collect();
         finish(&mut p, &ports, aliases);
         p
+    }
+
+    #[test]
+    fn no_part_of_a_password_in_a_url_is_left_behind() {
+        let p = run(
+            &[
+                ("FEED", "https://u:R3al@R3al2@feed.example.com/x"),
+                ("PROXY_HOST", "u:R3al@proxy.example.com"),
+                (
+                    "DATABASE_URL",
+                    "postgres://u:R3al@db.internal/a?password=R3al&x=1",
+                ),
+            ],
+            "",
+            &[],
+        );
+        for (k, v) in &p.env {
+            assert!(!v.contains("R3al"), "{k}={v}");
+        }
+        assert!(p.env["FEED"].ends_with("@feed.example.com/x"));
     }
 
     #[test]
