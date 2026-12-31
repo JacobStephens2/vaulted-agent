@@ -705,11 +705,11 @@ pub fn to_pem(der: &[u8]) -> String {
 mod tests {
     use super::*;
     use rcgen::{CertificateParams, DnType, IsCa, KeyPair};
-    use std::net::TcpListener;
 
     #[cfg(target_os = "linux")]
     #[test]
     fn a_local_connection_has_an_owner_once_it_is_accepted() {
+        use std::net::TcpListener;
         let net = Net::new(GateConf::default()).unwrap();
         // SAFETY: no arguments, cannot fail.
         let me = unsafe { libc::geteuid() };
