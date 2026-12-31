@@ -1070,22 +1070,25 @@ At GitHub, GitLab, Slack, Stripe and others whose keys begin in a known way (`gh
 `xoxb-`), a JSON reply is also held back if a field in it holds a new one.
 `allow_key_making = HOST` lets all of these through.
 
-**Database passwords must be long and random, or `open`.** Databases keep a form of
-each password from which a short one can be guessed, and SQL can reach that form by
-paths the gate cannot see: a view, a function, a grant made later. In PostgreSQL a
-form stored as md5 even logs in as it is. So for any PostgreSQL login an agent uses:
+**PostgreSQL passwords must be long and random, or `open`.** The server keeps a form
+of each password. A short password can be guessed from it, and one stored as md5
+logs in as it is. SQL reaches that form in ways the gate cannot see (a view, a
+function, a table with a copy), so the gate cannot prove that an agent does not get
+it. It therefore refuses every login whose password has fewer than 16 characters or
+is stored as md5, whatever the user may read, and the launch says so. It also refuses
+the other logins of the launch at that server, as one of them could read it. There
+are two ways out:
 
-- Give it a random password of 16 characters or more, with
-  `password_encryption = 'scram-sha-256'`.
-- Or, if the password is no secret, as with `postgres/postgres` on your own machine,
-  add `open = PGPASSWORD` to `gate.conf`. The agent then gets it as it is and connects
+- Give the user a random password of 16 characters or more, with
+  `password_encryption = 'scram-sha-256'`. With PgBouncer in front, set its
+  `auth_type = scram-sha-256` as well: under `md5` the gate cannot tell the two apart.
+- If the password is no secret, as with `postgres/postgres` on your own machine, add
+  `open = PGPASSWORD` to `gate.conf`. The agent then gets it as it is and connects
   directly, with `PGHOST` and so on filled in from the `bind =` line if there is one.
 
-For other passwords the gate only lowers the risk. It refuses a login that it can
-tell is able to read stored passwords, such as a superuser, masks whatever looks like
-a stored password in every reply, and warns at launch. Those masks also hit your own
-columns if they hold `md5` and 32 hex digits, or SCRAM verifiers, so a dump of those
-made through the gate is not complete.
+Whatever looks like a stored password (`md5` and 32 hex digits, or a SCRAM verifier)
+is also masked in every reply. If your own tables hold such text, it reads as stars,
+in a dump too.
 
 A PostgreSQL **replication** connection (`pg_basebackup`, a replica, change data
 capture) is refused whatever the password, because it can copy the whole server.

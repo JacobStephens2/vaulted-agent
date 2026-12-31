@@ -363,6 +363,18 @@ pub fn refusal(var: &str, reader: &str, flaw: &str, better: &str) -> String {
     )
 }
 
+/// Why a database login is refused for its password alone, and the ways out. For
+/// the agent's client and for the operator at launch alike. MySQL clients cut a
+/// message at 512 bytes.
+pub fn weak(var: &str, flaw: &str, better: &str) -> String {
+    format!(
+        "refused, because the database password {var} {flaw}. An agent could work it out from \
+         the form the server stores, which SQL reaches in ways that the gate cannot see. Use \
+         {better}. If it is no secret (a local test database), add to \
+         /etc/vaulted-agent/gate.conf: open = {var} -- Then start the agent again"
+    )
+}
+
 /// Fill in what needed a port: the address of each database listener. Then
 /// apply aliases, which copy the finished value (never a key).
 pub fn finish(p: &mut Plan, ports: &[u16], aliases: &[(String, String)]) {
@@ -667,15 +679,17 @@ mod tests {
 
     #[test]
     fn a_refusal_fits_a_mysql_message() {
+        let var = "ANALYTICS_DATABASE_PASSWORD";
         let user = format!("the user {}", "u".repeat(32));
-        let flaw = "ANALYTICS_DATABASE_PASSWORD has fewer than 16 characters";
-        let better = "use a long random password with scram-sha-256";
-        let text = refusal("ANALYTICS_DATABASE_PASSWORD", &user, flaw, better);
-        assert!(
-            text.len() + "vaulted-agent gate: ".len() < 512,
-            "{}",
-            text.len()
-        );
+        let flaw = format!("{var} has fewer than 16 characters");
+        let better = "a long random password with scram-sha-256";
+        for text in [
+            refusal(var, &user, &flaw, better),
+            weak(var, "is stored as md5, which logs in as it is", better),
+        ] {
+            let all = text.len() + "vaulted-agent gate: ".len();
+            assert!(all < 512, "{all}");
+        }
     }
 
     #[test]
