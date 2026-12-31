@@ -5,8 +5,9 @@ use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 
 use super::account::{self, gid_of, uid_of};
-use super::conf::GateConf;
+use super::conf::{split_url, Bind, GateConf};
 use super::core::Scheme;
+use super::postgres::SHORT;
 use super::setup::{agent_verdict, rule_agents};
 use crate::config::{Backend, Paths};
 use crate::inventory::Binding;
@@ -223,6 +224,15 @@ impl Gate {
             } else {
                 println!("    {} -> {}", e.var, places.join(", "));
             }
+            let value = (b.backend == Backend::Plainfile).then_some(e.value.as_str());
+            match short_admin(conf, &e.var, value) {
+                Some(true) => {
+                    println!("  WARN: {} is a short password. {ADMIN}", e.var);
+                    warnings += 1;
+                }
+                Some(false) => println!("      {ADMIN}"),
+                None => {}
+            }
         }
         if !unknown.is_empty() {
             println!(
@@ -248,6 +258,30 @@ impl Gate {
                 1
             }
         }
+    }
+}
+
+const ADMIN: &str = "The user postgres is a superuser on most servers. Agents can get at \
+     its password if that has fewer than 16 characters. A launch asks the server and warns.";
+
+/// Is this the password of PostgreSQL's usual superuser, and short (`true`) or of
+/// a length that only the vault knows (`false`)?
+fn short_admin(conf: &GateConf, var: &str, value: Option<&str>) -> Option<bool> {
+    let (binds, password) = match value.map(split_url) {
+        Some(Ok((bind, Some(password)))) => (vec![bind], Some(password)),
+        _ => (conf.binds_for(var), value.map(str::to_string)),
+    };
+    let admin = |b: &Bind| {
+        b.dest.scheme == Scheme::Postgres
+            && b.user.as_deref() == Some("postgres")
+            && b.option("iam").is_none()
+    };
+    if !binds.iter().any(admin) {
+        return None;
+    }
+    match password {
+        Some(p) => (p.len() < SHORT).then_some(true),
+        None => Some(false),
     }
 }
 
@@ -286,4 +320,31 @@ pub fn places(paths: &Paths, var: &str) -> Option<String> {
     } else {
         p.join(", ")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_password_of_the_usual_superuser_is_pointed_out() {
+        let conf = GateConf::parse(
+            "bind = ROOT_PW = postgres://postgres@db/d\nbind = APP_PW = postgres://app@db/d",
+        )
+        .unwrap();
+        let long = "k".repeat(SHORT);
+        let url = |pw: &str| format!("postgres://postgres:{pw}@db/d");
+        for (var, value, want) in [
+            ("ROOT_PW", None, Some(false)),
+            ("ROOT_PW", Some("tiger7"), Some(true)),
+            ("ROOT_PW", Some(&*long), None),
+            ("APP_PW", None, None),
+            ("APP_PW", Some("tiger7"), None),
+            ("DATABASE_URL", None, None),
+            ("DATABASE_URL", Some(&*url("tiger7")), Some(true)),
+            ("DATABASE_URL", Some(&*url(&long)), None),
+        ] {
+            assert_eq!(short_admin(&conf, var, value), want, "{var} {value:?}");
+        }
+    }
 }

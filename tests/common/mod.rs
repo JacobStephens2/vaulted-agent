@@ -5,7 +5,6 @@
 
 use std::env;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,6 +35,20 @@ pub fn run_retrying_on_busy<T>(label: &str, mut attempt: impl FnMut() -> std::io
         }
     }
     panic!("{label}: still ETXTBSY after retrying for a second")
+}
+
+/// Write an executable. A child process writes it, so that this one never holds
+/// it open for writing: a sibling thread's child could inherit that descriptor,
+/// and the program under test would then fail to run the script (ETXTBSY).
+pub fn write_script(path: &Path, body: &str) {
+    let text = tempfile::NamedTempFile::new().unwrap();
+    fs::write(text.path(), body).unwrap();
+    let done = Command::new("install")
+        .args(["-m", "755"])
+        .args([text.path(), path])
+        .status()
+        .unwrap();
+    assert!(done.success(), "cannot write {}", path.display());
 }
 
 /// Isolated environment for one CLI acceptance test.
@@ -93,10 +106,7 @@ impl CliSeam {
 
     pub fn write_executable(&self, name: &str, body: &str) -> PathBuf {
         let path = self.path_dir.join(name);
-        fs::write(&path, body).unwrap();
-        let mut perms = fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&path, perms).unwrap();
+        write_script(&path, body);
         path
     }
 
