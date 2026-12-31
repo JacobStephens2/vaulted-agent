@@ -206,11 +206,14 @@ fn session(paths: &Paths, args: &[String], agent_uid: u32) -> Result<account::Se
 /// takes its time does not hold up the launch for long.
 fn risky(ctx: &Shared, logins: &[plan::Local]) -> Vec<String> {
     let (tell, told) = std::sync::mpsc::channel();
+    let mut postgres = logins.to_vec();
+    postgres.retain(|l| l.bind.dest.scheme == Scheme::Postgres);
     for l in logins {
         let (tell, ctx, l) = (tell.clone(), ctx.clone(), l.clone());
+        let all = postgres.clone();
         std::thread::spawn(move || {
             let warning = match l.bind.dest.scheme {
-                Scheme::Postgres => postgres::warn(ctx, l),
+                Scheme::Postgres => postgres::warn(ctx, l, all),
                 Scheme::Mysql => mysql::warn(&ctx, &l),
                 _ => None,
             };

@@ -1057,11 +1057,19 @@ home.
 creating a token or reading stored variables, also through GraphQL.
 `allow_key_making = HOST` lets them through.
 
-**Database superusers.** A database login that can read stored passwords (a
-superuser, for one) can get the stored form of its own out with a little SQL, and a
-short password can be guessed from that. The launch warns of such logins. Bind an
-ordinary user, or use a long random password (in PostgreSQL with
-`scram-sha-256`).
+**Database superusers.** A PostgreSQL login that can read stored passwords (a
+superuser, for one) can get their stored form out with a little SQL. A password of
+fewer than 16 characters can be guessed from that, and one stored as md5 logs in as
+it is. The gate refuses such a login, and the launch says so too when the password
+is short. There are three ways out:
+
+- The password is no secret, as with `postgres/postgres` on your own machine: add
+  `open = PGPASSWORD` to `gate.conf`. The agent then gets it as it is and connects
+  directly, with `PGHOST` and so on filled in from the `bind =` line if there is one.
+- Bind an ordinary user.
+- Use a long random password with `password_encryption = 'scram-sha-256'`.
+
+A MySQL or MariaDB login of that kind can do the same, and gets a warning at launch.
 
 **What it does not do.** It stops theft, not misuse: while it runs, an agent can
 ask a service for anything its key allows. Every process of the agent's account

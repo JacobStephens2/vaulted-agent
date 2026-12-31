@@ -45,15 +45,23 @@ the last step, towards the service it is bound to, and ends with the agent.
   than that alone: a query can repeat a word list, and the mask would show which
   word is the password, while a database does not repeat the password it was
   given.
-- **PostgreSQL's stored passwords are masked for logins that can read them.** A
-  short password can be guessed offline from its stored form (`pg_authid`), and an
-  md5 form is as good as the password. The stored form is long, but masking it
-  still answers a guess: SQL computes `md5('guess' || 'role')`, and the server tells
-  the salt of a SCRAM one to anyone who starts a login. So the gate asks the server
-  at each login whether this user can read stored passwords (superusers,
-  `pg_read_all_data`, replication, members of such roles). If so, there is nothing
-  to be won by guessing, and the stored forms of the session's passwords are masked
-  whatever their length. If not, the form of a short password is left alone.
+- **A PostgreSQL login that could get a password out is refused.** Superusers,
+  members of `pg_read_all_data` and a few more can read the stored form of
+  passwords (`pg_authid`), and no mask holds against SQL that computes on it:
+  `reverse()`, one character per row. A short password can be guessed offline from
+  that form, and an md5 one logs in as it is. So the gate asks the server at each
+  login, before the client gets to speak, whether this user can read stored
+  passwords. If it can, and a password the gate holds for that server has fewer
+  than 16 secret characters or is stored as md5, the connection is refused, with the
+  ways out in the message. A server that does not answer, or oddly, counts as one
+  where the user can. For most throwaway databases (`postgres/postgres`) this is a
+  surprise, so the message has the one line that lifts it, `open = NAME`, and a
+  `bind =` line for the same name then still fills in the address.
+- **PostgreSQL's stored forms are masked as well, for logins that can read them.** With a long
+  password and SCRAM they are of no use, so this is a second layer. Other logins get
+  no such mask for a short password, as it would answer a guess: SQL computes
+  `md5('guess' || 'role')`, and the server tells the salt of a SCRAM form to anyone
+  who starts a login.
 - **The other databases' stored passwords are masked by shape.** MySQL's and
   MariaDB's forms (`*HEX`, `$A$005$`, `$5$` with 20 characters of salt, `P0:`),
   also in hex, become `*` in every reply, whoever they belong to: a mask for the bound password alone would answer guesses. The
@@ -123,19 +131,28 @@ Manager token this gives nothing new, as the account can start any Harness itsel
 With `auth_mode = prompt` it does: while a session runs, other processes of the
 account can use its keys, though not read them.
 
-**A PostgreSQL superuser can get at the stored form of its password.** The masks
-stop queries, dumps, `COPY`, logs and file reads that show it as text, hex or
-base64, but not SQL that computes on it: `reverse()`, `md5()`, one character per
-row, pieces of fewer than 16 characters, base64 broken into lines, a compressed
-base backup. A plain base backup also shows the SCRAM form of a password whose own
-login runs in clear or without a password. The same goes for every login that can read stored passwords. With a
-long random password and SCRAM the form is of no use. With a short password it can
-be guessed, and an md5 form logs in as it is. The launch asks the server and warns
-of such a login with fewer than 16 characters, if the server answers within two
-seconds. `va doctor` stays offline, so it can only point out bindings for the user
-`postgres`. Bind an ordinary user where you can.
+**What the check of PostgreSQL logins does not see.**
 
-**So can a MySQL or MariaDB login that may read `mysql.user`**, with
+- It runs once, when a connection opens. PostgreSQL applies a grant at once, so an
+  ordinary user who is given `pg_read_all_data` while connected can read stored
+  passwords until that connection ends; the next one is refused. The agent cannot
+  bring this about with the gate's keys: a login that could make the grant can read
+  stored passwords too, and is refused for the weak password next to it. It takes an
+  administrator outside the gate, who would be handing out those passwords anyway.
+- A function that an administrator made to hand out stored passwords (`SECURITY
+  DEFINER`, as in PgBouncer's `auth_query`) and left open to everyone.
+- Where the gate cannot look at the stored form itself (replication, roles that read
+  files, the console of a pooler), it goes by how the server asks for the password.
+  If a pooler in front hides an md5 form behind another method, it does not notice.
+  With replication, a login in clear or without a password is refused.
+
+A login with a long password and SCRAM still gets at the stored form, past the masks
+(`reverse()`, base64 in lines, a compressed base backup). Nobody can guess the
+password from it. The launch asks the server only about short passwords, for up to two
+seconds, so for one stored as md5 the first connection brings the news. `va doctor`
+stays offline and can only point out bindings for the user `postgres`.
+
+**A MySQL or MariaDB login that may read `mysql.user`** gets past the masks too, with
 `REVERSE(authentication_string)`, `TO_BASE64()`, another character set or a
 comparison with a guess. MariaDB's `ed25519` also gets out if the login hides from the gate that it
 asks for it, or joins it to other text. The launch asks and warns here too, and
