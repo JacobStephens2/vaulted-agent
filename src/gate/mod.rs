@@ -43,6 +43,8 @@ pub(crate) struct Ctx {
     pub ring: core::Keyring,
     pub patterns: scrub::Patterns,
     pub net: net::Net,
+    /// For being the server on loopback, with a certificate the agent trusts.
+    pub local_tls: Arc<rustls::ServerConfig>,
     /// The account the agent runs as.
     pub agent_uid: u32,
 }

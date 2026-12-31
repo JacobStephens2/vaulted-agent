@@ -71,32 +71,45 @@ impl Ca {
 
     /// The TLS settings for being `host`. Each host has its own, so a session
     /// with one cannot be resumed at another.
-    fn server(&self, host: &str) -> io::Result<Arc<ServerConfig>> {
+    fn server(&self, host: &str) -> Result<Arc<ServerConfig>> {
         let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(c) = hosts.get(host) {
             return Ok(c.clone());
         }
-        let mut p = params(vec![host.to_string()], host).map_err(io::Error::other)?;
-        p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-        p.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
-        p.use_authority_key_identifier_extension = true;
-        let cert = p
-            .signed_by(&self.leaf, &self.cert, &self.key)
-            .map_err(io::Error::other)?;
-        let mut c = ServerConfig::builder_with_provider(net::provider())
-            .with_safe_default_protocol_versions()
-            .map_err(io::Error::other)?
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.der().clone()],
-                PrivatePkcs8KeyDer::from(self.leaf.serialize_der()).into(),
-            )
-            .map_err(io::Error::other)?;
+        let mut c = self.config(&[host])?;
         c.alpn_protocols = vec![b"http/1.1".to_vec()];
         if hosts.len() >= 1000 {
             hosts.clear();
         }
         Ok(hosts.entry(host.to_string()).or_insert(Arc::new(c)).clone())
+    }
+
+    /// For the database listeners on loopback: some clients insist on TLS.
+    pub fn local_config(&self) -> Result<Arc<ServerConfig>> {
+        self.config(&["localhost", "127.0.0.1", "::1"])
+            .map(Arc::new)
+    }
+
+    fn config(&self, names: &[&str]) -> Result<ServerConfig> {
+        let e = |e: &dyn std::fmt::Display| Error::Message(format!("gate: {e}"));
+        let cn = names.first().copied().unwrap_or_default();
+        let names = names.iter().map(|n| n.to_string()).collect();
+        let mut p = params(names, cn).map_err(|x| e(&x))?;
+        p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        p.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        p.use_authority_key_identifier_extension = true;
+        let cert = p
+            .signed_by(&self.leaf, &self.cert, &self.key)
+            .map_err(|x| e(&x))?;
+        ServerConfig::builder_with_provider(net::provider())
+            .with_safe_default_protocol_versions()
+            .and_then(|b| {
+                b.with_no_client_auth().with_single_cert(
+                    vec![cert.der().clone()],
+                    PrivatePkcs8KeyDer::from(self.leaf.serialize_der()).into(),
+                )
+            })
+            .map_err(|x| e(&x))
     }
 }
 
@@ -261,7 +274,11 @@ impl Web {
                 ctx.net.tls(&host, tcp)
             })?;
         s.write_all(ESTABLISHED)?;
-        let conn = ServerConnection::new(self.ca.server(&to.host)?).map_err(io::Error::other)?;
+        let conn = self
+            .ca
+            .server(&to.host)
+            .map_err(io::Error::other)
+            .and_then(|c| ServerConnection::new(c).map_err(io::Error::other))?;
         let mut client = relay::Peer::new(conn.into(), s)?;
         let mut request = Vec::new();
         client.accept(early, &mut request)?;
