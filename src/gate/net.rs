@@ -13,8 +13,8 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::ParsedCertificate;
 use rustls::{
-    CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore,
-    SignatureScheme, StreamOwned,
+    CertificateError, ClientConfig, ClientConnection, Connection, DigitallySignedStruct,
+    RootCertStore, ServerConfig, ServerConnection, SignatureScheme, StreamOwned,
 };
 
 use super::conf::GateConf;
@@ -93,14 +93,7 @@ impl Net {
         let judge = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider())
             .build()
             .ok();
-        let mut unjudged = ClientConfig::builder_with_provider(provider())
-            .with_safe_default_protocol_versions()
-            .map_err(|e| Error::Message(format!("gate: {e}")))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(KeyOnly(provider())))
-            .with_no_client_auth();
-        // A resumed session shows no certificate to judge.
-        unjudged.resumption = rustls::client::Resumption::disabled();
+        let unjudged = unjudged()?;
         // Session tickets are per host in rustls, so resumption is safe here.
         tls.alpn_protocols = Vec::new();
         Ok(Self {
@@ -238,6 +231,19 @@ impl Net {
         }
         owner_of(tcp.peer_addr().ok()?, tcp.local_addr().ok()?)
     }
+}
+
+/// A client that takes any certificate and leaves it to [`Net::judge`].
+fn unjudged() -> Result<ClientConfig> {
+    let mut tls = ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Message(format!("gate: {e}")))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(KeyOnly(provider())))
+        .with_no_client_auth();
+    // A resumed session shows no certificate to judge.
+    tls.resumption = rustls::client::Resumption::disabled();
+    Ok(tls)
 }
 
 /// Which account holds the socket `local` that is connected to `remote`.
@@ -412,11 +418,10 @@ pub fn end_point(cert: &[u8]) -> Option<Vec<u8>> {
     Some(digest(alg, cert).as_ref().to_vec())
 }
 
-type Conn = Arc<Mutex<ClientConnection>>;
+type Conn = Arc<Mutex<Connection>>;
 
-/// The receiving half of a connection to a service, plain or TLS, for a thread
-/// of its own.
-pub struct UpRead {
+/// The receiving half of a connection, plain or TLS, for a thread of its own.
+pub struct ReadHalf {
     tls: Option<Conn>,
     sock: TcpStream,
     raw: Vec<u8>,
@@ -426,25 +431,57 @@ pub struct UpRead {
 
 /// The sending half. One thread only: records must leave in the order they
 /// were made.
-pub struct UpWrite {
+pub struct WriteHalf {
     tls: Option<Conn>,
     sock: TcpStream,
     raw: Vec<u8>,
 }
 
 /// Split a plain connection for two threads.
-pub fn split_tcp(sock: TcpStream) -> io::Result<(UpRead, UpWrite)> {
+pub fn split_tcp(sock: TcpStream) -> io::Result<(ReadHalf, WriteHalf)> {
     halves(None, sock)
 }
 
 /// Split a TLS connection for two threads.
-pub fn split_tls(up: TlsUp) -> io::Result<(UpRead, UpWrite)> {
+pub fn split_tls(up: TlsUp) -> io::Result<(ReadHalf, WriteHalf)> {
     let StreamOwned { conn, sock } = up;
-    halves(Some(Arc::new(Mutex::new(conn))), sock)
+    halves(Some(Arc::new(Mutex::new(conn.into()))), sock)
 }
 
-fn halves(tls: Option<Conn>, sock: TcpStream) -> io::Result<(UpRead, UpWrite)> {
-    let read = UpRead {
+/// Be the TLS server on `sock`, then split it for two threads.
+pub fn accept_tls(
+    tls: Arc<ServerConfig>,
+    mut sock: TcpStream,
+) -> io::Result<(ReadHalf, WriteHalf)> {
+    let mut conn = ServerConnection::new(tls).map_err(io::Error::other)?;
+    while conn.is_handshaking() {
+        conn.complete_io(&mut sock)?;
+    }
+    halves(Some(Arc::new(Mutex::new(conn.into()))), sock)
+}
+
+/// The certificate `tls` shows for `localhost`. rustls does not give it out, so
+/// this connects to it, in memory.
+pub fn certificate_of(tls: &Arc<ServerConfig>) -> Option<Vec<u8>> {
+    let config = unjudged().ok()?;
+    let mut client = ClientConnection::new(Arc::new(config), "localhost".try_into().ok()?).ok()?;
+    let mut server = ServerConnection::new(tls.clone()).ok()?;
+    let mut wire = Vec::new();
+    client.write_tls(&mut wire).ok()?;
+    server.read_tls(&mut wire.as_slice()).ok()?;
+    server.process_new_packets().ok()?;
+    wire.clear();
+    server.write_tls(&mut wire).ok()?;
+    let mut wire = wire.as_slice();
+    while !wire.is_empty() && client.peer_certificates().is_none() {
+        client.read_tls(&mut wire).ok()?;
+        client.process_new_packets().ok()?;
+    }
+    client.peer_certificates()?.first().map(|c| c.to_vec())
+}
+
+fn halves(tls: Option<Conn>, sock: TcpStream) -> io::Result<(ReadHalf, WriteHalf)> {
+    let read = ReadHalf {
         raw: vec![0; if tls.is_some() { 1 << 16 } else { 0 }],
         tls: tls.clone(),
         sock: sock.try_clone()?,
@@ -452,14 +489,14 @@ fn halves(tls: Option<Conn>, sock: TcpStream) -> io::Result<(UpRead, UpWrite)> {
         end: 0,
     };
     let raw = Vec::new();
-    Ok((read, UpWrite { tls, sock, raw }))
+    Ok((read, WriteHalf { tls, sock, raw }))
 }
 
-fn lock(c: &Conn) -> MutexGuard<'_, ClientConnection> {
+fn lock(c: &Conn) -> MutexGuard<'_, Connection> {
     c.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl Read for UpRead {
+impl Read for ReadHalf {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let Some(tls) = &self.tls else {
             return self.sock.read(out);
@@ -506,7 +543,7 @@ impl Read for UpRead {
     }
 }
 
-impl Write for UpWrite {
+impl Write for WriteHalf {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         let Some(tls) = &self.tls else {
             return self.sock.write(b);
@@ -527,7 +564,7 @@ impl Write for UpWrite {
     }
 }
 
-impl UpWrite {
+impl WriteHalf {
     /// Say that nothing more will be sent. The other direction stays open.
     pub fn close(&mut self) {
         if let Some(tls) = &self.tls {
