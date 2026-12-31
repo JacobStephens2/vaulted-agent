@@ -75,6 +75,15 @@ the key allows, for as long as it runs. A service that returns the key
 transformed (reversed, encrypted, escaped twice in different ways) is beyond
 scrubbing. Logins the agent creates and stores itself are its own.
 
+**The account is the boundary, not the Harness.** Two sessions of one account can
+use each other's stand-ins and ssh socket: the system shows each process the
+environment of the others, and `/proc/net/unix` lists every socket. A random socket
+name, or a check that the caller descends from the agent, would look like a wall
+and not be one, and the second would break jobs that detach. With a stored
+Manager token this gives nothing new, as the account can start any Harness itself.
+With `auth_mode = prompt` it does: while a session runs, other processes of the
+account can use its keys, though not read them.
+
 **A PostgreSQL superuser can get at the stored form of its password.** The masks
 stop queries, dumps, `COPY`, logs and file reads that show it as text, hex or
 base64, but not SQL that computes on it: `reverse()`, `md5()`, one character per

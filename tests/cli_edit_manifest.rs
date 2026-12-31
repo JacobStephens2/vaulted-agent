@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::CliSeam;
+use common::{write_script, CliSeam};
 use std::fs;
 
 fn seam_with_manifests(seam: &CliSeam) {
@@ -77,16 +77,10 @@ fn an_edit_that_puts_a_reference_in_a_comment_is_caught() {
     let seam = CliSeam::new();
     seam_with_manifests(&seam);
     let editor = seam.work_dir.join("comment-ref.sh");
-    fs::write(
+    write_script(
         &editor,
         "#!/usr/bin/env bash\nprintf '# see op://Vault/item/field for details\\nA=op://V/item/a\\n' > \"$1\"\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let out = seam
         .vaulted_agent()
         .env("EDITOR", &editor)
@@ -109,16 +103,10 @@ fn an_edit_that_breaks_a_reference_is_reported_not_accepted_silently() {
     // An "editor" that writes a reference op cannot parse — the failure that
     // takes every other variable in the file down with it at launch.
     let editor = seam.work_dir.join("break-it.sh");
-    fs::write(
+    write_script(
         &editor,
         "#!/usr/bin/env bash\nprintf 'A=op://V/db-admin (rw)/pass\\n' > \"$1\"\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let out = seam
         .vaulted_agent()
         .env("EDITOR", &editor)
@@ -194,16 +182,10 @@ fn a_placeholder_the_launch_refuses_is_reported_with_the_launch_s_wording() {
     )
     .unwrap();
     let editor = seam.work_dir.join("placeholder.sh");
-    fs::write(
+    write_script(
         &editor,
         "#!/usr/bin/env bash\nprintf 'X=REPLACE_WITH_UUID\\n' > \"$1\"\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let out = seam
         .vaulted_agent()
         .env("EDITOR", &editor)
