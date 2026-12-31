@@ -215,7 +215,15 @@ impl Parsed {
         }
 
         fill_headers(ctx, to, &mut h);
+        let before = target.clone();
         fill_query(ctx, to, &mut target);
+        if target != before && known::logs_addresses(&to.host, &target) {
+            return Err(refuse(
+                403,
+                "the owner of a storage bucket can log the addresses it is asked for, so the key \
+                 is not put into this one. Send it in the header x-goog-api-key instead",
+            ));
+        }
         // A key with a line break in it would otherwise end the header early.
         if !h.iter().all(|(_, v)| head::is_value(v)) || target.bytes().any(|c| c <= 0x20) {
             return Err(refuse(

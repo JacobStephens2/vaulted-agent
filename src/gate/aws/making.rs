@@ -49,6 +49,12 @@ const MAKING: &[&str] = &[
     "gettemporarygluetablecredentials",
     // lightsail
     "createbucketaccesskey",
+    "createcontainerserviceregistrylogin",
+    "downloaddefaultkeypair",
+    "getinstanceaccessdetails",
+    "getrelationaldatabasemasteruserpassword",
+    // emr
+    "getclustersessioncredentials",
 ];
 
 /// Everything else `sts` does is making credentials, now and in the future.

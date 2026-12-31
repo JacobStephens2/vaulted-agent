@@ -1,6 +1,8 @@
 //! AWS signature version 4: reading a signature out of a request, computing
 //! one, and putting a new one in.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use ring::{digest, hmac};
 
 use super::{header, params, Headers};
@@ -297,6 +299,29 @@ pub fn decode(s: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+/// `20260102T030405Z` in seconds since 1970.
+pub fn seconds(date: &str) -> Option<u64> {
+    let n = |from: usize, to: usize| {
+        let part = date.get(from..to)?;
+        part.bytes().all(|b| b.is_ascii_digit()).then_some(())?;
+        part.parse::<u64>().ok()
+    };
+    let (y, m, d) = (n(0, 4)?, n(4, 6)?, n(6, 8)?);
+    // Years begin in March here, so that a leap day is the last of one.
+    let (y, m) = if m > 2 {
+        (y, m - 3)
+    } else {
+        (y.checked_sub(1)?, m + 9)
+    };
+    let days = (365 * y + y / 4 + y / 400 + (153 * m + 2) / 5 + d).checked_sub(y / 100 + 719469)?;
+    Some(days * 86400 + n(9, 11)? * 3600 + n(11, 13)? * 60 + n(13, 15)?)
+}
+
+pub fn now() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.unwrap_or_default().as_secs()
 }
 
 pub fn key(k: &[u8]) -> hmac::Key {

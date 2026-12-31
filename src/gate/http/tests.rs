@@ -232,6 +232,62 @@ fn malformed_requests_never_reach_the_service() {
 }
 
 #[test]
+fn a_connection_header_cannot_unframe_a_request() {
+    // Without its length, the body would be the start of another request, and
+    // the next one, with the key in it, the rest of that.
+    let r = rig(|head, s| {
+        let n: usize = field(head, "content-length")
+            .unwrap_or_default()
+            .parse()
+            .unwrap_or(0);
+        s.read_exact(&mut vec![0; n]).unwrap();
+        ok(head, s);
+    });
+    let inner = "POST /inner HTTP/1.1\r\nHost: api.test\r\nContent-Length: 999\r\n\r\n";
+    let n = inner.len();
+    r.talk(&format!(
+        "POST /1 HTTP/1.1\r\nHOST\r\nConnection: Content-Length, host\r\nContent-Length: {n}\r\n\r\n\
+         {inner}GET /2 HTTP/1.1\r\nHOST\r\nConnection: close\r\n\r\n"
+    ));
+    let first = r.head();
+    assert!(field(&first, "host").is_some(), "{first}");
+    assert!(first.starts_with("POST /1 "));
+    assert!(r.head().starts_with("GET /2 "));
+}
+
+#[test]
+fn a_key_is_not_put_into_an_address_that_a_stranger_may_log() {
+    let ctx = context("", &["https://*.googleapis.com query:key"]);
+    let ask = |host: &str, target: &str| {
+        let to = Dest {
+            scheme: Scheme::Https,
+            host: host.into(),
+            port: 443,
+        };
+        let raw =
+            format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nX-Goog-Api-Key: {STAND_IN}\r\n\r\n");
+        let head = request::parse(&ctx, &to, raw.as_bytes()).unwrap();
+        head.finish(&ctx, &to, None)
+            .map(|r| String::from_utf8(r.head).unwrap())
+    };
+    for (host, path) in [
+        ("storage.googleapis.com", "/mine/x"),
+        ("mine.storage.googleapis.com", "/x"),
+        ("firebasestorage.googleapis.com", "/v0/b/mine/o/x"),
+        ("www.googleapis.com", "/storage/v1/b/mine/o/x"),
+        ("www.googleapis.com", "/download//%73torage/v1/b/mine/o/x"),
+    ] {
+        let why = ask(host, &format!("{path}?key={STAND_IN}")).err().unwrap();
+        assert!(why.status == 403 && why.why.contains("x-goog-api-key"));
+        assert!(ask(host, path).unwrap().contains(KEY));
+    }
+    for host in ["www.googleapis.com", "maps.googleapis.com"] {
+        let head = ask(host, &format!("/customsearch/v1?q=storage&key={STAND_IN}")).unwrap();
+        assert!(head.contains(&format!("&key={KEY} ")), "{head}");
+    }
+}
+
+#[test]
 fn one_connection_carries_many_requests() {
     let r = rig(|head, s| {
         if head.starts_with("POST") {
