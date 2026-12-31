@@ -36,6 +36,10 @@ fn ctx(conf: &str) -> Ctx {
         patterns: p.ring.scrubber(),
         ring: p.ring,
         net: crate::gate::net::Net::new(conf).unwrap(),
+        local_tls: crate::gate::http::Ca::new()
+            .unwrap()
+            .local_config()
+            .unwrap(),
         agent_uid: 0,
         local_tls: crate::gate::http::Ca::new()
             .unwrap()
@@ -516,4 +520,22 @@ fn the_agent_gets_a_working_set_of_variables() {
         "{:?}",
         p.notes
     );
+}
+
+#[test]
+fn only_amazons_own_replies_pass_unread() {
+    for host in [
+        "b.s3.us-east-1.amazonaws.com",
+        "s3.cn-north-1.amazonaws.com.cn",
+    ] {
+        assert!(is_amazons_own(host), "{host}");
+    }
+    for host in [
+        "x.execute-api.us-east-1.amazonaws.com",
+        "x.lambda-url.us-east-1.on.aws",
+        "api.corp.example",
+        "s3.amazonaws.com.evil.example",
+    ] {
+        assert!(!is_amazons_own(host), "{host}");
+    }
 }

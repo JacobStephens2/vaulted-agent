@@ -331,6 +331,13 @@ fn somebodys_code(host: &str) -> bool {
             .any(|l| l == "execute-api" || l.starts_with("appsync"))
 }
 
+/// Is this one of Amazon's own services? None of them repeats a login, so a
+/// compressed object may pass although the gate cannot look into it.
+pub fn is_amazons_own(host: &str) -> bool {
+    (host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn"))
+        && !somebodys_code(host)
+}
+
 /// Does `gate.conf` name exactly this host?
 fn named(ctx: &Ctx, to: &Dest) -> bool {
     let at = aws(to);

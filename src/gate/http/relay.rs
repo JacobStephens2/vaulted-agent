@@ -14,10 +14,11 @@ use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 use super::body::{self, Body};
+use super::gzip::Repack;
 use super::head;
 use super::range::Cut;
 use super::reply::{self, Then};
-use super::request::{self, refuse, Expected, Refusal};
+use super::request::{self, refuse, Expected, Parsed, Refusal, Request};
 use super::ws::Frames;
 use super::Web;
 use crate::gate::aws::BodyMode;
@@ -157,6 +158,13 @@ fn again(e: &io::Error) -> bool {
 /// What is happening with the agent's request.
 enum Ask {
     Head,
+    /// Taking in the whole body, because the head cannot be signed without it.
+    Collect {
+        head: Box<Parsed>,
+        body: Body,
+        data: Vec<u8>,
+        most: usize,
+    },
     Body {
         body: Body,
         chunked: bool,
@@ -173,6 +181,7 @@ enum Tell<'p> {
     Body {
         body: Body,
         chunked: bool,
+        gzip: Option<Box<Repack>>,
         cut: Option<Cut>,
         scrub: Scrubber<'p>,
     },
@@ -213,6 +222,8 @@ struct Relay<'a> {
     /// Replies delivered on this connection.
     served: usize,
     close: bool,
+    /// There is more to unpack, once the agent has taken what it was sent.
+    unpacking: bool,
 }
 
 /// Relay until one side ends. `early` is what the agent sent already.
@@ -235,6 +246,7 @@ pub fn run(web: &Web, to: &Dest, client: Peer, early: Vec<u8>, up: TlsUp) -> io:
         continued: false,
         served: 0,
         close: false,
+        unpacking: false,
     };
     let mut buf = vec![0; PIECE];
     let stop = loop {
@@ -245,7 +257,7 @@ pub fn run(web: &Web, to: &Dest, client: Peer, early: Vec<u8>, up: TlsUp) -> io:
             break stop;
         }
     };
-    let more = matches!(r.ask, Ask::Body { .. }) || !r.from_client.is_empty();
+    let more = matches!(r.ask, Ask::Body { .. } | Ask::Collect { .. }) || !r.from_client.is_empty();
     match stop {
         Stop::Done => r.client.part(more),
         Stop::Refuse(why) if !r.begun => answer(web, r.client, &why),
@@ -271,25 +283,26 @@ pub fn refuse_all(web: &Web, mut client: Peer, mut early: Vec<u8>, why: &Refusal
 }
 
 fn answer(web: &Web, mut client: Peer, why: &Refusal) {
-    let mut text = format!("vaulted-agent gate: {}", why.why).into_bytes();
-    web.patterns.mask_all(&mut text);
-    let text = String::from_utf8_lossy(&text);
+    let text = format!("vaulted-agent gate: {}", why.why);
     // Both places where the clients of web services look for a message.
-    let body = serde_json::json!({
+    let json = serde_json::json!({
         "message": text,
         "error": { "message": text, "type": "vaulted_agent_gate", "code": why.status },
-    })
-    .to_string();
-    client.send(
-        format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-             Connection: close\r\n\r\n{body}",
-            why.status,
-            super::reason(why.status),
-            body.len()
-        )
-        .as_bytes(),
-    );
+    });
+    let (kind, body) = why
+        .body
+        .clone()
+        .unwrap_or_else(|| ("application/json", json.to_string()));
+    let mut all = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        why.status,
+        super::reason(why.status),
+        body.len()
+    )
+    .into_bytes();
+    web.patterns.mask_all(&mut all);
+    client.send(&all);
     client.part(true);
 }
 
@@ -316,6 +329,10 @@ impl Relay<'_> {
         self.client.flush();
         if self.client.deaf {
             return Err(Stop::Cut);
+        }
+        if self.unpacking && !self.client.unsent() {
+            self.unpacking = false;
+            return Ok(());
         }
         let hear_client = !self.up.unsent() && self.from_client.len() < 2 * head::MAX;
         let hear_up = !self.client.unsent() && !self.up.ended;
@@ -391,19 +408,54 @@ impl Relay<'_> {
                     return Ok(());
                 };
                 let raw: Vec<u8> = input.drain(..n).collect();
-                let r = request::prepare(&self.web.ctx, self.to, &raw)?;
-                self.up.send(&r.head);
-                self.asked = r.reply;
-                self.tell = Tell::Head;
-                self.ask = if r.body.done() {
-                    Ask::Sent
-                } else {
-                    Ask::Body {
-                        body: r.body,
-                        chunked: r.chunked,
-                        mode: r.mode,
+                let (ctx, to) = (&self.web.ctx, self.to);
+                let head = request::parse(ctx, to, &raw)?;
+                let body = head.body();
+                match head.needs_body(ctx, to) {
+                    Some(most) if !body.done() => {
+                        if head.waits {
+                            self.client.send(b"HTTP/1.1 100 Continue\r\n\r\n");
+                        }
+                        self.ask = Ask::Collect {
+                            head: Box::new(head),
+                            body,
+                            data: Vec::new(),
+                            most,
+                        };
                     }
-                };
+                    need => {
+                        let r = head.finish(ctx, to, need.map(|_| &[][..]))?;
+                        self.send_head(r);
+                    }
+                }
+            }
+            Ask::Collect {
+                body, data, most, ..
+            } => {
+                body.read(input, data).map_err(bad)?;
+                if data.len() > *most {
+                    let why = format!("to sign this call its body may be {most} bytes at most");
+                    return Err(refuse(413, why).into());
+                }
+                if body.done() {
+                    let Ask::Collect { head, data, .. } =
+                        std::mem::replace(&mut self.ask, Ask::Sent)
+                    else {
+                        return Ok(());
+                    };
+                    let chunked = head.chunked;
+                    let r = head.finish(&self.web.ctx, self.to, Some(&data))?;
+                    self.send_head(r);
+                    self.ask = Ask::Sent;
+                    if chunked {
+                        let mut out = Vec::with_capacity(data.len() + 32);
+                        body::chunk(&mut out, &data);
+                        body::last_chunk(&mut out, &Vec::new());
+                        self.up.send(&out);
+                    } else {
+                        self.up.send(&data);
+                    }
+                }
             }
             Ask::Body {
                 body,
@@ -413,10 +465,10 @@ impl Relay<'_> {
                 let mut data = Vec::new();
                 body.read(input, &mut data).map_err(bad)?;
                 if let BodyMode::Rechunk(signer) = mode {
-                    let sign = |e| Stop::Refuse(refuse(403, e));
-                    data = signer.push(&data).map_err(sign)?;
+                    // Too late to say why: the head has gone out.
+                    data = signer.push(&data).map_err(|_| Stop::Cut)?;
                     if body.done() {
-                        data.extend(signer.finish().map_err(sign)?);
+                        data.extend(signer.finish().map_err(|_| Stop::Cut)?);
                     }
                 }
                 if *chunked {
@@ -434,6 +486,21 @@ impl Relay<'_> {
             }
         }
         Ok(())
+    }
+
+    fn send_head(&mut self, r: Request) {
+        self.up.send(&r.head);
+        self.asked = r.reply;
+        self.tell = Tell::Head;
+        self.ask = if r.body.done() {
+            Ask::Sent
+        } else {
+            Ask::Body {
+                body: r.body,
+                chunked: r.chunked,
+                mode: r.mode,
+            }
+        };
     }
 
     fn tell(&mut self) -> Result<(), Stop> {
@@ -458,20 +525,36 @@ impl Relay<'_> {
             Tell::Body {
                 body,
                 chunked,
+                gzip,
                 cut,
                 scrub,
             } => {
+                // A little gzip can become very much, so one piece at a time.
+                let later = match gzip {
+                    Some(_) if self.client.unsent() => {
+                        self.unpacking = true;
+                        return Ok(());
+                    }
+                    Some(_) => self.from_up.split_off(self.from_up.len().min(4096)),
+                    None => Vec::new(),
+                };
                 let mut data = Vec::new();
-                if body.read(&mut self.from_up, &mut data).is_err() {
+                let read = body.read(&mut self.from_up, &mut data);
+                self.from_up.extend(later);
+                if read.is_err() {
                     return Err(Stop::Cut);
                 }
-                let last = body.done() || (self.up.ended && body.is_until_close());
-                if self.up.ended && !last {
+                let end = self.up.ended && (gzip.is_none() || self.from_up.is_empty());
+                let last = body.done() || (end && body.is_until_close());
+                if end && !last {
                     // Cut the line, so that the agent sees it is incomplete.
                     return Err(Stop::Cut);
                 }
                 if data.is_empty() && !last {
                     return Ok(());
+                }
+                if let Some(gzip) = gzip {
+                    data = gzip.unpack(&data, last).map_err(|_| Stop::Cut)?;
                 }
                 let mut clean = scrub.push(&data);
                 if last {
@@ -479,6 +562,9 @@ impl Relay<'_> {
                 }
                 if let Some(cut) = cut {
                     clean = cut.apply(clean);
+                }
+                if let Some(gzip) = gzip {
+                    clean = gzip.pack(&clean, last);
                 }
                 if *chunked {
                     let mut out = Vec::with_capacity(clean.len() + 32);
@@ -531,10 +617,16 @@ impl Relay<'_> {
                 return Ok(());
             }
             Then::Websocket => self.tell = Tell::Frames(Frames::new(&self.web.patterns)),
-            Then::Body { body, chunked, cut } => {
+            Then::Body {
+                body,
+                chunked,
+                gzip,
+                cut,
+            } => {
                 self.tell = Tell::Body {
                     body,
                     chunked,
+                    gzip: gzip.then(|| Box::new(Repack::new())),
                     cut,
                     scrub: Scrubber::new(&self.web.patterns),
                 };
