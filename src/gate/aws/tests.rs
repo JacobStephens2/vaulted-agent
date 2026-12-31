@@ -20,6 +20,11 @@ const REAL: [(&str, &str); 3] = [
     ("AWS_SESSION_TOKEN", "FwoGZXIvYXdzEXAMPLE/+token=="),
 ];
 
+/// A cluster is one more place: AWS itself stays bound.
+const CLUSTER: &str = "0a1b.gr7.us-east-1.eks.amazonaws.com";
+const WITH_CLUSTER: &str =
+    "bind = AWS_SECRET_ACCESS_KEY = aws://0A1B.gr7.us-east-1.eks.amazonaws.com/my-cluster";
+
 fn planned(secrets: &[(&str, &str)], conf: &GateConf) -> Plan {
     let secrets: HashMap<_, _> = secrets
         .iter()
@@ -131,7 +136,7 @@ fn refused(r: &mut Req, ctx: &Ctx) -> String {
 
 #[test]
 fn a_request_comes_out_as_if_signed_with_the_real_login() {
-    let ctx = ctx("");
+    let ctx = ctx(WITH_CLUSTER);
     for (name, v) in vectors() {
         let (mut got, want) = (Req::read(&v, "sent"), Req::read(&v, "want"));
         assert!(handles(&ctx, &https(&got.host)));
@@ -228,6 +233,67 @@ fn requests_that_are_not_ours_go_on_untouched() {
     }
     assert!(!handles(&ctx, &https("api.example.com")));
     assert!(!handles(&ctx, &https("amazonaws.com.evil.example")));
+}
+
+#[test]
+fn a_cluster_is_left_alone_until_gate_conf_names_it() {
+    assert!(!handles(&ctx(""), &https(CLUSTER)));
+    assert!(handles(&ctx(WITH_CLUSTER), &https(CLUSTER)));
+    assert!(handles(&ctx(""), &https("eks.us-east-1.amazonaws.com")));
+}
+
+#[test]
+fn a_cluster_token_is_made_anew_in_its_exact_form_only() {
+    let ctx_ = ctx(WITH_CLUSTER);
+    let token = |r: &Req| -> String {
+        let auth = &r.headers.iter().find(|h| h.0 == "Authorization").unwrap().1;
+        let b = &auth[b"Bearer k8s-aws-v1.".len()..];
+        String::from_utf8(crate::gate::scrub::unb64(b).unwrap()).unwrap()
+    };
+    let with = |url: &str| {
+        let mut r = vector("EKS token");
+        let b = String::from_utf8(crate::gate::scrub::b64(url.as_bytes())).unwrap();
+        set_header(
+            &mut r.headers,
+            "authorization",
+            format!("Bearer k8s-aws-v1.{b}"),
+        );
+        r
+    };
+    let good = token(&vector("EKS token"));
+    with(&good).sign(&ctx_).unwrap();
+    for (from, to, want) in [
+        ("GetCallerIdentity", "AssumeRole", "not one"),
+        ("%2Fsts%2F", "%2Fs3%2F", "not one"),
+        ("host%3Bx-k8s-aws-id", "host", "not one"),
+        ("https://sts.", "https://sts2.", "was not made with"),
+        ("X-Amz-Expires=60", "X-Amz-Expires=61", "was not made with"),
+    ] {
+        assert!(good.contains(from), "{good}");
+        let e = refused(&mut with(&good.replace(from, to)), &ctx_);
+        assert!(e.contains(want), "{to}: {e}");
+    }
+    let other = ctx(&WITH_CLUSTER.replace("my-cluster", "other"));
+    let e = refused(&mut with(&good), &other);
+    assert!(e.contains("for the cluster other"), "{e}");
+    // At any other host the token stays a stand-in.
+    let mut r = with(&good);
+    r.host = "s3.amazonaws.com".into();
+    let before = r.shown();
+    r.sign(&ctx_).unwrap();
+    assert_eq!(r.shown(), before);
+}
+
+#[test]
+fn a_git_password_is_for_one_repository() {
+    let mut r = vector("CodeCommit password");
+    r.target = r.target.replace("my-repo", "other");
+    assert!(refused(&mut r, &ctx("")).contains("was not made with"));
+    let mut r = vector("CodeCommit password");
+    r.target = "/v1/repos/my-repo/git-receive-pack".into();
+    let before = r.shown();
+    r.sign(&ctx("")).unwrap();
+    assert_ne!(r.shown(), before);
 }
 
 /// Service, host, target, headers, body.
