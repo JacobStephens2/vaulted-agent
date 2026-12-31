@@ -23,21 +23,15 @@ load8(b, i + w - 8) => load8(b, i + w - 7)
 j <= mask { => true {
 unsafe { at((*t).used, x) } == 0 { => unsafe { at((*t).used, x) } != 1 {
 word_at((*t).heads, x) }; => word_at((*t).heads, x) } / 2;
-&& to - from > best { => && best == 0 {
 k = unsafe { word_at((*t).next, k - 1) }; => k = 0;
-if r > best { => if r < best {
-n - k + 1 >= unsafe { (*t).longest } => n - k + 2 >= unsafe { (*t).longest }
 unsafe { at((*t).stops, c as usize) } != 0 { => true {
 if last { n } else { unsafe { cut(t, b, n) } }; => n;
 let mut left = carry; => let mut left = 0;
 if left == 0 && n - i >= s => if n - i >= s
 delimiter(t, b, i + s - 1) } => true }
 { k - i } else { s }; => { k - i } else { s + 1 };
-let r = unsafe { hit(t, b, n, i) }; => let r = unsafe { hit(t, b, k, i) };
 if r > left { => if left == 0 {
-if left > 0 { => if left > 1 {
 b'*') }; => 0) };
-left -= 1; => left -= left;
 return (k, left); => return (k, 0);
 put_word(next, k, h) => put_word(next, k, 0)
 put_word(heads, x, k + 1) => put_word(heads, x, k)
@@ -46,3 +40,49 @@ unsafe { clear(stops, p, n) }; => unsafe { clear(stops, p, n - 1) };
 if !unsafe { known(probes, c, w) } { => if c == 0 {
 if n < shortest { => if n > shortest {
 if n > longest { => if longest == 0 {
+c as usize - 55 => c as usize - 54
+x * 16 + y => x + y * 16
+unsafe { hex2(b, n, i + 2) } => unsafe { hex2(b, n, i) }
+if j - i == digits || d >= base || v >= 1099511627776 { => if j - i == digits || d >= base {
+if v == 6385008 { 38 } => if v == 6385008 { 39 }
+numeral(b, n, i + 2, 16, 4, 3) => numeral(b, n, i + 2, 16, 5, 3)
+numeral(b, n, i + 1, 10, 5, 2) => numeral(b, n, i + 1, 10, 5, 3)
+if k == 7 || i + k == n { => if k == 8 || i + k == n {
+if k == 7 || i + k == n { => if k == 7 {
+k <= 3 && unsafe { at(b, j - 1) } == b'\\' { => k <= 3 {
+return (k + 3) * 256 + v; => return (k + 2) * 256 + v;
+if same == m { o - i } => if same + 1 >= m { o - i }
+let w = if e - s < 16 { e - s } else { 16 }; => let w = 1;
+if escaped && unsafe { at(b, i) } != 0 { => if escaped {
+if read < as_is { => if as_is < read {
+(*t).bytes, from, to, near) => (*t).bytes, from, to, false)
+if m == 16 { => if m == 15 {
+put(chars, m, c as u8) => put(chars, 0, c as u8)
+let m = if plain { 0 } => let m = if true { 0 }
+if w <= m { => if w < m {
+if w <= n - i { => if w < n - i {
+if used != 0 { => if used == 2 {
+(n - k + 1) / 8 >= unsafe { (*t).longest } => (n - k + 2) / 8 >= unsafe { (*t).longest }
+(n - k + 1) / 8 >= unsafe { (*t).longest } => n - k + 1 >= unsafe { (*t).longest }
+if (c == 0) as usize + => if
++ (c == b'%') as usize => 
+if j == n || j - i >= 256 { => if j - i >= 256 {
+i = j; => i = j + 1;
+let is = 1 <= c && c <= 32 => let is = c <= 32
+c <= 32 || c == 34 || c == 39 || c == 44 || c == 91 || c == 93 || c == 123 || c == 125; => c <= 32 || c == 35;
+b.reserve(n); => 
+rest.reserve(len - k); => 
+scan(t, p, len, carry, last, chars) => scan(t, p, len, 0, last, chars)
+scan(t, p, len, carry, last, chars) => scan(t, p, len, carry, true, chars)
+append_fit(rest, p.add(k), len - k) => append_fit(rest, p, len - k)
+append_fit(b, piece, n) => append_fit(b, piece, 0)
+b.set_len(k) => b.set_len(len)
+done.1 => 0
+hit(t, b, n, i, clean, chars) => hit(t, b, n, i, true, chars)
+hit(t, b, n, i, clean, chars) => hit(t, b, k, i, clean, chars)
+let clean = plain == n || plain - i >= 16; => let clean = plain - i >= 15;
+if j == k || until - j < 16 || => if j == k ||
+if j == k || until - j < 16 || => if until - j < 16 ||
+if left == 0 { => if true {
+let most = if r > left { r } else { left }; => let most = if r > left { left } else { r };
+most - 1 => 0

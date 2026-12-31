@@ -35,11 +35,13 @@ the last step, towards the service it is bound to, and ends with the agent.
   decides where a key may go and masks replies. It has no I/O and is proved
   (proof/README.md).
 - **Replies are scrubbed** of the key and its common encodings, because services
-  echo requests. A mask also answers a guess, so only runs that
-  carry 16 characters of a key's secret part are masked, or the whole of a
-  shorter one. Database replies leave keys shorter than that alone: a query can
-  repeat a word list, and the mask would show which word is the password, while a
-  database does not repeat the password it was given.
+  echo requests. The scrubber undoes escapes (URL, JSON, HTML, UTF-16) as it
+  reads, so a key is found with any of its characters escaped. A mask also
+  answers a guess, so only runs that carry 16 characters of a key's secret part
+  are masked, or the whole of a shorter one. Database replies leave keys shorter
+  than that alone: a query can repeat a word list, and the mask would show which
+  word is the password, while a database does not repeat the password it was
+  given.
 
 ## Invariants (additions to CONTEXT.md)
 
@@ -57,10 +59,10 @@ the last step, towards the service it is bound to, and ends with the agent.
 
 ## What this does not do
 
-It stops theft, not misuse: an agent can still ask the service to do anything the
-key allows, for as long as it runs. A service that returns the key transformed
-(reversed, encrypted) is beyond scrubbing. Logins the agent creates and stores
-itself are its own.
+It stops theft, not misuse: an agent can still ask the service to do anything
+the key allows, for as long as it runs. A service that returns the key
+transformed (reversed, encrypted, escaped twice in different ways) is beyond
+scrubbing. Logins the agent creates and stores itself are its own.
 
 ## Rejected
 
