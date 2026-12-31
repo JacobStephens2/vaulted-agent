@@ -1089,6 +1089,12 @@ are two ways out:
   `open = PGPASSWORD` to `gate.conf`. The agent then gets it as it is and connects
   directly, with `PGHOST` and so on filled in from the `bind =` line if there is one.
 
+The gate does not notice one server behind two addresses: a tunnel, a container's own
+address beside its published port, a pooler on another machine, a replica. Nor does it
+notice a long password stored as md5 while its own address is down. A login that is let
+in could then read the stored form of a short or md5 one. With a long random password
+under `scram-sha-256` for every database login the agent uses, that form is of no use.
+
 Whatever looks like a stored password (`md5` and 32 hex digits, or a SCRAM verifier)
 is also masked in every reply. If your own tables hold such text, it reads as stars,
 in a dump too.
