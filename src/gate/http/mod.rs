@@ -7,6 +7,7 @@
 //! (`reply`, `ws`).
 
 mod body;
+mod gzip;
 mod head;
 mod range;
 mod relay;
@@ -194,6 +195,7 @@ fn reason(status: u16) -> &'static str {
         400 => "Bad Request",
         403 => "Forbidden",
         405 => "Method Not Allowed",
+        413 => "Content Too Large",
         421 => "Misdirected Request",
         _ => "Bad Gateway",
     }

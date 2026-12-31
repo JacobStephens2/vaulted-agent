@@ -291,8 +291,8 @@ fn a_reply_can_begin_before_the_request_ends() {
 fn a_compressed_or_broken_reply_is_refused() {
     let r = rig(|head, s| {
         let _ = match head.split(' ').nth(1).unwrap() {
-            "/gzip" => s.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\nzz",
+            "/br" => s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 2\r\n\r\nzz",
             ),
             "/two" => {
                 s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nzz")
@@ -301,7 +301,7 @@ fn a_compressed_or_broken_reply_is_refused() {
         };
     });
     for (path, why) in [
-        ("/gzip", "compressed"),
+        ("/br", "compressed"),
         ("/two", "more than one Content-Length"),
         ("/upgrade", "not asked for"),
     ] {
@@ -311,6 +311,45 @@ fn a_compressed_or_broken_reply_is_refused() {
             "{got}"
         );
     }
+}
+
+#[test]
+fn a_gzip_reply_stays_one_and_loses_the_key() {
+    let r = rig(|head, s| {
+        let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(9));
+        // Unpacks to far more than the gate holds at a time.
+        z.write_all(&vec![b'.'; 3_000_000]).unwrap();
+        z.write_all(head.as_bytes()).unwrap();
+        let z = z.finish().unwrap();
+        let start = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length";
+        write!(s, "{start}: {}\r\n\r\n", z.len()).unwrap();
+        for piece in z.chunks(100) {
+            s.write_all(piece).unwrap();
+        }
+    });
+    let mut s = r.connect();
+    let ask = format!("Authorization: Bearer {STAND_IN}\r\nAccept-Encoding: br, gzip;q=0.5");
+    write!(
+        s,
+        "GET / HTTP/1.1\r\nHost: api.test\r\n{ask}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    assert_eq!(
+        field(&read_head(&mut s).unwrap(), "content-encoding").unwrap(),
+        "gzip"
+    );
+    let (mut wire, mut packed) = (Vec::new(), Vec::new());
+    let _ = s.read_to_end(&mut wire);
+    let mut b = body::Body::chunked();
+    b.read(&mut wire, &mut packed).unwrap();
+    assert!(b.done());
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(&packed[..])
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(field(&r.head(), "accept-encoding").unwrap(), "gzip");
+    assert!(text.starts_with(&".".repeat(3_000_000)));
+    assert!(text.contains("Bearer sk-proj-*****") && !text.contains(SECRET));
 }
 
 #[test]

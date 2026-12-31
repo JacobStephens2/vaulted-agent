@@ -15,12 +15,15 @@ use crate::gate::Ctx;
 pub struct Refusal {
     pub status: u16,
     pub why: String,
+    /// Content type and body, where the service has a form of its own.
+    pub body: Option<(&'static str, String)>,
 }
 
 pub fn refuse(status: u16, why: impl Into<String>) -> Refusal {
     Refusal {
         status,
         why: why.into(),
+        body: None,
     }
 }
 
@@ -43,6 +46,8 @@ pub struct Expected {
     /// The agent wants the connection closed afterwards.
     pub close: bool,
     pub part: Option<Part>,
+    /// A compressed reply passes unread: only signatures go to this service.
+    pub exact: bool,
 }
 
 /// Headers that make some servers act on another path or host than the one the
@@ -79,13 +84,21 @@ pub fn authority(to: &Dest) -> String {
     }
 }
 
-/// Check the complete request head `raw` for `to`, put keys in, and write it
-/// anew.
-pub fn prepare(ctx: &Ctx, to: &Dest, raw: &[u8]) -> Result<Request, Refusal> {
+/// A request head that is valid, meant for this service and allowed.
+pub struct Parsed {
+    method: String,
+    target: String,
+    headers: Headers,
+    pub chunked: bool,
+    length: u64,
+    pub waits: bool,
+}
+
+/// Check the complete request head `raw` for `to`.
+pub fn parse(ctx: &Ctx, to: &Dest, raw: &[u8]) -> Result<Parsed, Refusal> {
     let bad = |why: &str| refuse(400, format!("this request is not valid HTTP: {why}"));
-    let (line, mut h) = head::parse(raw).map_err(bad)?;
+    let (line, h) = head::parse(raw).map_err(bad)?;
     let (method, target) = head::request_line(line).map_err(bad)?;
-    let mut target = target.to_string();
     if !(target.starts_with('/') || (target == "*" && method == "OPTIONS")) {
         return Err(bad("the target has to be a path"));
     }
@@ -99,6 +112,7 @@ pub fn prepare(ctx: &Ctx, to: &Dest, raw: &[u8]) -> Result<Request, Refusal> {
     if chunked && length.is_some() {
         return Err(bad("it has both Content-Length and Transfer-Encoding"));
     }
+    let length = length.unwrap_or(0);
 
     let mut methods = vec![method.to_string()];
     for n in OVERRIDES {
@@ -107,7 +121,7 @@ pub fn prepare(ctx: &Ctx, to: &Dest, raw: &[u8]) -> Result<Request, Refusal> {
     if !ctx.net.conf().allow_key_making.contains(&to.host)
         && methods
             .iter()
-            .any(|m| known::makes_a_key(&to.host, m, &target))
+            .any(|m| known::makes_a_key(&to.host, m, target))
     {
         return Err(refuse(
             403,
@@ -119,69 +133,118 @@ pub fn prepare(ctx: &Ctx, to: &Dest, raw: &[u8]) -> Result<Request, Refusal> {
             ),
         ));
     }
-
-    let connection = head::words(&h, "connection");
-    let websocket = connection.iter().any(|w| w == "upgrade")
-        && head::words(&h, "upgrade") == ["websocket"]
-        && method == "GET";
-    let waits = head::words(&h, "expect") == ["100-continue"] && (chunked || length > Some(0));
-    head::strip_hop(&mut h);
-    head::remove(&mut h, REROUTING);
-    head::remove(
-        &mut h,
-        &["expect", "accept-encoding", "sec-websocket-extensions"],
-    );
-    let part = range::widen(method, &mut h);
-
-    h.retain(|(n, _)| !n.eq_ignore_ascii_case("host"));
-    h.insert(0, ("Host".into(), authority(to).into_bytes()));
-    // A compressed reply could hide a key from the scrubber.
-    head::set(&mut h, "Accept-Encoding", "identity");
-    let close = connection.iter().any(|w| w == "close");
-    if websocket {
-        head::set(&mut h, "Connection", "Upgrade");
-        head::set(&mut h, "Upgrade", "websocket");
-    } else if close {
-        head::set(&mut h, "Connection", "close");
-    }
-    if chunked {
-        head::set(&mut h, "Transfer-Encoding", "chunked");
-    }
-    if waits {
-        head::set(&mut h, "Expect", "100-continue");
-    }
-
-    fill_headers(ctx, to, &mut h);
-    fill_query(ctx, to, &mut target);
-    let mode = if aws::handles(ctx, to) {
-        aws::sign(ctx, to, method, &mut target, &mut h, None).map_err(|why| refuse(403, why))?
-    } else {
-        BodyMode::AsIs
-    };
-    // A key with a line break in it would otherwise end the header early.
-    if !h.iter().all(|(_, v)| head::is_value(v)) || target.bytes().any(|c| c <= 0x20) {
-        return Err(refuse(
-            502,
-            "the key for this service has a line break or control character in it, so it \
-             cannot be sent. Correct it where it is stored",
-        ));
-    }
-    Ok(Request {
-        head: head::write(format!("{method} {target} HTTP/1.1").as_bytes(), &h),
-        body: match (chunked, length) {
-            (true, _) => Body::chunked(),
-            (false, n) => Body::length(n.unwrap_or(0)),
-        },
+    Ok(Parsed {
+        method: method.to_string(),
+        target: target.to_string(),
         chunked,
-        mode,
-        reply: Expected {
-            head_only: method == "HEAD",
-            websocket,
-            waits,
-            close,
-            part,
-        },
+        length,
+        waits: head::words(&h, "expect") == ["100-continue"] && (chunked || length > 0),
+        headers: h,
     })
+}
+
+impl Parsed {
+    pub fn body(&self) -> Body {
+        if self.chunked {
+            Body::chunked()
+        } else {
+            Body::length(self.length)
+        }
+    }
+
+    /// The largest body to accept, if the whole of it is needed to sign the head.
+    pub fn needs_body(&self, ctx: &Ctx, to: &Dest) -> Option<usize> {
+        if !aws::handles(ctx, to) {
+            return None;
+        }
+        aws::needs_body(to, &self.target, &self.headers)
+    }
+
+    /// Put keys in and write the head anew. `body` is there if it was needed.
+    pub fn finish(self, ctx: &Ctx, to: &Dest, body: Option<&[u8]>) -> Result<Request, Refusal> {
+        let chunked = self.chunked;
+        let read = self.body();
+        // The agent has been told to go ahead already.
+        let waits = self.waits && body.is_none();
+        let (method, mut target, mut h) = (self.method, self.target, self.headers);
+
+        let mut mode = BodyMode::AsIs;
+        let signs = aws::handles(ctx, to);
+        if signs {
+            // First of all, because the signature covers the headers as they are.
+            // Whatever changes below is what `aws` leaves out of its own.
+            mode =
+                aws::sign(ctx, to, &method, &mut target, &mut h, body).map_err(|why| Refusal {
+                    body: Some(aws::refusal(&target, &h, &why)),
+                    ..refuse(403, why)
+                })?;
+        } else {
+            head::remove(&mut h, REROUTING);
+            h.retain(|(n, _)| !n.eq_ignore_ascii_case("host"));
+            h.insert(0, ("Host".into(), authority(to).into_bytes()));
+        }
+
+        let connection = head::words(&h, "connection");
+        let websocket = connection.iter().any(|w| w == "upgrade")
+            && head::words(&h, "upgrade") == ["websocket"]
+            && method == "GET";
+        head::strip_hop(&mut h);
+        head::remove(&mut h, &["expect", "sec-websocket-extensions"]);
+        let part = range::widen(&method, &mut h);
+        // Objects are stored compressed on S3, and have to arrive as they are.
+        let exact = !ctx.ring.guards(to) && aws::is_amazons_own(&to.host);
+        let gzip = !exact
+            && part.is_none()
+            && head::words(&h, "accept-encoding")
+                .iter()
+                .any(|w| matches!(w.split(';').next(), Some("gzip" | "x-gzip")) && !none(w));
+        let accept = if gzip { "gzip" } else { "identity" };
+        head::set(&mut h, "Accept-Encoding", accept);
+        let close = connection.iter().any(|w| w == "close");
+        if websocket {
+            head::set(&mut h, "Connection", "Upgrade");
+            head::set(&mut h, "Upgrade", "websocket");
+        } else if close {
+            head::set(&mut h, "Connection", "close");
+        }
+        if chunked {
+            head::set(&mut h, "Transfer-Encoding", "chunked");
+        }
+        if waits {
+            head::set(&mut h, "Expect", "100-continue");
+        }
+
+        fill_headers(ctx, to, &mut h);
+        fill_query(ctx, to, &mut target);
+        // A key with a line break in it would otherwise end the header early.
+        if !h.iter().all(|(_, v)| head::is_value(v)) || target.bytes().any(|c| c <= 0x20) {
+            return Err(refuse(
+                502,
+                "the key for this service has a line break or control character in it, so it \
+                 cannot be sent. Correct it where it is stored",
+            ));
+        }
+        Ok(Request {
+            head: head::write(format!("{method} {target} HTTP/1.1").as_bytes(), &h),
+            body: read,
+            chunked,
+            mode,
+            reply: Expected {
+                head_only: method == "HEAD",
+                websocket,
+                waits,
+                close,
+                part,
+                exact,
+            },
+        })
+    }
+}
+
+/// `gzip;q=0` is a refusal of it.
+fn none(word: &str) -> bool {
+    word.split_once("q=")
+        .is_some_and(|(_, q)| q.trim().parse() == Ok(0.0))
 }
 
 fn check_host(to: &Dest, h: &Headers) -> Result<(), Refusal> {
