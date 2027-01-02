@@ -951,6 +951,16 @@ holds the keys. Each launch starts one gate, which gives the agent
 which puts the real key in on the way to the service it belongs to. The gate
 ends with its agent. There is no daemon.
 
+The agent reaches bound services through an HTTPS proxy the launcher points it
+at (`HTTPS_PROXY` and the CA variables in its environment), where the gate swaps
+the stand-in for the real key. A client that honors those — `curl`, `git`,
+`requests`, `httpx`, `boto3`, Node — works with no change. One that ignores them
+sends the stand-in straight to the service, and the call fails closed: the
+stand-in is not a key, so the request fails and nothing leaks. Python `aiohttp`
+is the known case that ignores the environment unless the code passes
+`ClientSession(trust_env=True)`; AGENTS.md tells the agent to honor the proxy or
+route the call through a client that does.
+
 `setup gate` creates the account, adds one narrow sudo rule
 (`AGENT ALL=(va-gate) NOPASSWD: /usr/local/bin/vaulted-agent gate serve *`),
 closes the files that hold keys, writes a commented `gate.conf` and sets
