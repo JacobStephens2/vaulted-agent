@@ -58,6 +58,11 @@ const STARTER_CONF: &str = "\
 # bind = DEPLOY_KEY = ssh://git@github.com
 # known_host = github.com ssh-ed25519 AAAA...
 #
+# One server reached by two addresses that no name shows together (a tunnel, a
+# pooler, a replica): a short or md5 password at one then locks the logins at the
+# others too. The gate does not guess this; only you know it is one server.
+# same = db.internal tunnel.local
+#
 # Not a secret, so the agent gets it as it is:
 # open = AWS_REGION
 #
