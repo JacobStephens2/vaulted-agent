@@ -178,6 +178,11 @@ impl Net {
         if a.scheme != b.scheme || name(a) == name(b) {
             return a.scheme == b.scheme;
         }
+        // The operator can declare two addresses one server that no name or
+        // address shows together (a tunnel, a pooler, a replica).
+        if self.conf.grouped(&a.host, &b.host) {
+            return true;
+        }
         match (self.addresses(&a.host), self.addresses(&b.host)) {
             (Some(a), Some(b)) => a.iter().any(|ip| b.contains(ip)),
             // No answer is no proof that they differ.
@@ -928,6 +933,46 @@ mod tests {
         let net = Net::new(GateConf::default()).unwrap();
         let [a, b] = ["mysql://h:1", "postgres://h:1"].map(|u| split_url(u).unwrap().0.dest);
         assert!(!net.same_server(&a, &b));
+    }
+
+    #[test]
+    fn an_operator_can_declare_two_addresses_one_server() {
+        // Addresses no name or address shows together: a tunnel, a pooler on
+        // another machine, a replica. Without the line they are two servers.
+        let conf = "resolve = db.internal = 10.0.0.1\nresolve = tunnel.local = 10.0.0.2\n\
+                    resolve = other.db = 10.0.0.9\n\
+                    same = db.internal, tunnel.local";
+        let net = Net::new(GateConf::parse(conf).unwrap()).unwrap();
+        let dest = |u: &str| split_url(&format!("mysql://{u}")).unwrap().0.dest;
+        let same = |a: &str, b: &str| {
+            let (a, b) = (dest(a), dest(b));
+            assert_eq!(
+                net.same_server(&a, &b),
+                net.same_server(&b, &a),
+                "{a:?} {b:?}"
+            );
+            net.same_server(&a, &b)
+        };
+        // Declared siblings are one server though their addresses differ.
+        assert!(same("db.internal", "tunnel.local"));
+        assert!(same("DB.INTERNAL.", "tunnel.local:3307"));
+        // A host not in the group still goes by its address.
+        assert!(!same("db.internal", "other.db"));
+        // Without the declaration the same two addresses are two servers.
+        let bare = Net::new(
+            GateConf::parse(
+                "resolve = db.internal = 10.0.0.1\n\
+                                             resolve = tunnel.local = 10.0.0.2",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let (a, b) = (dest("db.internal"), dest("tunnel.local"));
+        assert!(!bare.same_server(&a, &b));
+        // The declaration never crosses schemes.
+        let pg = split_url("postgres://db.internal:5432").unwrap().0.dest;
+        let my = split_url("mysql://tunnel.local:3306").unwrap().0.dest;
+        assert!(!net.same_server(&pg, &my));
     }
 
     #[cfg(target_os = "linux")]

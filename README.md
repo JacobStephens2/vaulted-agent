@@ -1033,6 +1033,21 @@ bind = AWS_SECRET_ACCESS_KEY = postgres://app@db1.x.eu-west-1.rds.amazonaws.com:
 ca = /etc/vaulted-agent/rds.pem for *.rds.amazonaws.com
 ```
 
+**One server reached by two addresses.** A short or md5 database password is
+refused on its own binding whatever a login may read, because SQL reaches the
+stored form by paths the gate cannot see. When the same server is reached by
+addresses that no name shows together — a tunnel, a pooler on another machine, a
+container's address beside its published port — say so, and that refusal extends
+to every login there, so a long-password superuser at one address cannot read the
+weak one's stored form:
+
+```ini
+same = db.internal tunnel.local
+```
+
+The gate does not guess this: from the outside a second address is as likely a
+replica or another server, and only you know it is the same one.
+
 **Private certificate authorities.** Whoever runs a CA that the gate trusts could
 pose as any service that CA counts for, and collect its key. So say how far it goes:
 

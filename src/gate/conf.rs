@@ -112,6 +112,11 @@ pub struct GateConf {
     pub known_hosts: Vec<String>,
     /// Hosts on which calls that make new keys are let through.
     pub allow_key_making: Vec<String>,
+    /// Groups of host names the operator declares to be one database server,
+    /// each reached by addresses that no name shows together (a tunnel, a
+    /// pooler on another machine, a container address beside its published
+    /// port, a replica). A weak password at one locks the gate's logins at all.
+    pub same_server: Vec<Vec<String>>,
 }
 
 impl GateConf {
@@ -155,6 +160,18 @@ impl GateConf {
                         .map_err(|_| bad(n, &format!("'{ip}' is not an IP address")))?;
                     c.resolve.insert(normal_host(host), ip);
                 }
+                "same" => {
+                    let hosts: Vec<String> = value
+                        .split([' ', '\t', ','])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(normal_host)
+                        .collect();
+                    if hosts.len() < 2 {
+                        return Err(bad(n, "same expects two or more host names"));
+                    }
+                    c.same_server.push(hosts);
+                }
                 "known_host" => c.known_hosts.push(value.to_string()),
                 "allow_key_making" => {
                     c.allow_key_making
@@ -174,6 +191,14 @@ impl GateConf {
             Some(b) => b.clone(),
             None => known::binds(var),
         }
+    }
+
+    /// Did the operator declare these two hosts the same server with `same =`?
+    pub fn grouped(&self, a: &str, b: &str) -> bool {
+        let (a, b) = (normal_host(a), normal_host(b));
+        self.same_server
+            .iter()
+            .any(|g| g.contains(&a) && g.contains(&b))
     }
 }
 
@@ -407,6 +432,35 @@ mod tests {
         ] {
             assert!(GateConf::parse(&format!("ca = {bad}")).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn same_groups_hosts_that_no_address_shows_together() {
+        let c = GateConf::parse(
+            "same = db.internal TUNNEL.local, pooler.host.\nsame = a.example b.example\n",
+        )
+        .unwrap();
+        // One group, normalized (lower case, no trailing dot), split on spaces
+        // or commas.
+        assert_eq!(
+            c.same_server[0],
+            ["db.internal", "tunnel.local", "pooler.host"]
+        );
+        assert!(c.grouped("db.internal", "pooler.host"));
+        assert!(c.grouped("DB.internal.", "tunnel.local"));
+        assert!(c.grouped("a.example", "b.example"));
+        // Hosts from different lines are not one group.
+        assert!(!c.grouped("db.internal", "a.example"));
+        // A host not named at all.
+        assert!(!c.grouped("db.internal", "other.host"));
+        // Fewer than two hosts is refused with the line number.
+        let e = GateConf::parse("# x\nsame = only.one\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.starts_with("gate.conf:2:") && e.contains("two or more"),
+            "{e}"
+        );
     }
 
     #[test]

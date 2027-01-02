@@ -204,7 +204,9 @@ account can use its keys, though not read them.
 - That two bindings lead to the same server, if their addresses differ: a tunnel, a
   pooler on another machine, a container's own address beside its published port, a
   replica. A short or md5 password is still refused itself, but a superuser at the
-  other address could read its stored form.
+  other address could read its stored form. The operator declares these one server with
+  `same =` in `gate.conf` (below), which the gate cannot tell apart from a replica on
+  its own.
 - That a long password is stored as md5, while nothing answers at the name or port it
   is bound to and another login reaches the same server.
 - What a pooler stores. If PgBouncer asks for md5, the login is refused, even if the
@@ -214,9 +216,15 @@ account can use its keys, though not read them.
 The remedy for the first three is the rule itself: a long random password, stored as
 `scram-sha-256`, for every database login the agent uses. A login that is let in may
 then read the stored form of another one, past the masks too (`reverse()`), and has
-nothing it could guess or log in with. So the gate does not look further for servers
-with two addresses. Comparing PostgreSQL's system identifier would need a login at
+nothing it could guess or log in with. So the gate does not look for servers with two
+addresses on its own: comparing PostgreSQL's system identifier would need a login at
 every binding, has no like in MySQL, and takes a replica or a copy for the same server.
+An operator who knows two addresses are one server, and cannot give every login there a
+long random password, declares it instead: `same = db.internal tunnel.local` in
+`gate.conf` names the addresses of one server, and a short or md5 password at any of
+them then refuses the logins at the others too. The operator declares it because only
+they can tell a shared server from a replica; the gate never groups addresses it was
+not told to.
 
 The launch waits up to two seconds for the servers, so if one takes longer, the first
 connection brings the news about md5. `va doctor` stays offline and sees only what a
