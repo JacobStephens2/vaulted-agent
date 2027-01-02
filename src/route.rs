@@ -29,6 +29,9 @@ pub enum Verb {
     Pick,
     Run,
     EditManifest,
+    /// Started by the launcher under the gate account. Never shadowed by a
+    /// Harness: that would launch an agent with the keys in reach.
+    Gate,
 }
 
 impl Verb {
@@ -48,6 +51,7 @@ impl Verb {
         ("pick", Verb::Pick),
         ("run", Verb::Run),
         ("edit-manifest", Verb::EditManifest),
+        ("gate", Verb::Gate),
         ("help", Verb::Help),
         ("--help", Verb::Help),
         ("-h", Verb::Help),
@@ -138,6 +142,7 @@ pub fn route(
     // Global version / help only in the command position.
     match args.first().map(|s| Verb::parse(s)) {
         Some(Some(Verb::Version)) => return Ok(verb_route(Verb::Version, Vec::new())),
+        Some(Some(Verb::Gate)) => return Ok(verb_route(Verb::Gate, args[1..].to_vec())),
         Some(Some(Verb::Help)) if args.len() == 1 => return Ok(verb_route(Verb::Help, Vec::new())),
         _ => {}
     }

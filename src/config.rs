@@ -348,7 +348,7 @@ impl Harness {
                 // These are real settings, just not per-harness ones. Saying
                 // only "unknown key" sends people looking for a typo in a line
                 // that is spelled correctly and merely in the wrong file.
-                "service_user" | "auth_mode" | "default_backend" | "allow_run"
+                "service_user" | "gate_user" | "auth_mode" | "default_backend" | "allow_run"
                 | "extra_manifest" => {
                     return Err(Error::HarnessParse {
                         name: name.to_string(),

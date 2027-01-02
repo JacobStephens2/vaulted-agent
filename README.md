@@ -22,7 +22,7 @@ Latest: [v0.4.27](https://github.com/JacobStephens2/vaulted-agent/releases/tag/v
 
 - [Quick start](#quick-start) · [Everyday commands](#everyday-commands)
 - [How it works](#how-it-works) · [Honest claim](#the-honest-claim)
-- [Install details](#install-details) · [Configuration](#configuration) · [Backends](#backends)
+- **[The gate](#the-gate-agents-use-keys-and-never-hold-them)** · [Install details](#install-details) · [Configuration](#configuration) · [Backends](#backends)
 - [Uninstall](#uninstall) · [MIGRATION.md](MIGRATION.md) · **[AGENTS.md](AGENTS.md)** (agent-oriented contract)
 
 ## Quick start
@@ -264,6 +264,10 @@ Latest: [v0.4.27](https://github.com/JacobStephens2/vaulted-agent/releases/tag/v
 
 ## The honest claim
 
+This section describes a machine **without** the
+[gate](#the-gate-agents-use-keys-and-never-hold-them). With it, the agent holds
+no key and cannot read the vault token.
+
 This is **not** automatically "no secrets on disk." With `auth_mode=file`, one
 credential stays on disk: the vault service-account token in `op.env` or
 `bws.env` (mode `0640`, readable by the service account). With
@@ -301,7 +305,7 @@ credential handling should not leave you to discover these:
   accidents and casual reuse by tools that read `OP_SERVICE_ACCOUNT_TOKEN` or
   `BWS_ACCESS_TOKEN` on sight - but it is not a wall against an agent that goes
   looking. Treat manifests as blast radius control, not as containment. Making
-  them containment needs privilege separation; see below. Prompt auth removes
+  them containment needs privilege separation, which is what the gate is. Prompt auth removes
   the on-disk token file but does not stop an agent that already holds resolved
   secrets.
 - **No TTY for a token prompt** when one agent shells out to another. Use
@@ -932,34 +936,188 @@ Rotating a secret’s **value** in SM needs no refresh - the next launch fetches
 it live. Placeholder values (`REPLACE_…`, all-zero UUIDs, …) are rejected by
 `secrets validate`, `doctor`, and every launch before talking to the vault.
 
-## Making the manifest a real boundary
+## The gate: agents use keys and never hold them
 
-As shipped, the launcher runs as the service account, reads the backend
-credential as that account, and `exec`s the agent as that same account. The
-agent can therefore read the credential file itself. Manifests bound what each
-harness is *handed*, not what it can *obtain*.
-
-If you need the stronger property, separate the two roles:
-
-```
-  you  --sudo-->  root  reads the token (0600 root:root)
-                        resolves the manifest into its own environment
-                        drops the token, scrubs the environment
-                        setpriv --reuid=agent --regid=agent --init-groups
-                          --> exec the agent, which now cannot read the token
+```bash
+sudo vaulted-agent setup gate     # says what it will change, asks, then tests itself
+va claude                         # as before
+sudo vaulted-agent setup gate --off
 ```
 
-`setpriv` from util-linux preserves the environment across the privilege drop,
-which is what makes this work: the resolved secrets survive, the credential
-that produced them does not, and `agent` never had permission to read it in
-the first place.
+Without a gate, the agent's account can read every key it was given, and the
+vault token too. With it, a third account (`va-gate`) owns the token files and
+holds the keys. Each launch starts one gate, which gives the agent
+**stand-ins**: values that look like the keys and work only through the gate,
+which puts the real key in on the way to the service it belongs to. The gate
+ends with its agent. There is no daemon.
 
-The cost is that the launcher briefly runs as root, so a bug in it is worth
-more. That is the usual privilege-separation trade, and it is why the launcher
-is small enough to read in one sitting.
+`setup gate` creates the account, adds one narrow sudo rule
+(`AGENT ALL=(va-gate) NOPASSWD: /usr/local/bin/vaulted-agent gate serve *`),
+closes the files that hold keys, writes a commented `gate.conf` and sets
+`gate_user` in `defaults.conf`. It then launches a small program with a planted
+key and reports whether the key could be used and could not be read. Run it
+again at any time: it repairs what has drifted and changes nothing else.
 
-This is not wired up here yet. If you adopt the pattern and need containment
-rather than blast-radius control, this is the shape to build.
+**Where a key may go.** Well-known variables (`OPENAI_API_KEY`, `GITHUB_TOKEN`,
+...) and database URLs that carry their own password need no configuration.
+Name the rest in `/etc/vaulted-agent/gate.conf`:
+
+```ini
+bind = CORP_API_KEY = https://api.example.com
+bind = DB_PASSWORD = postgres://app@db.internal:5432/app?sslmode=verify-full
+bind = CHAT_TOKEN = https://api.chat.example path:/bot
+open = AWS_REGION
+```
+
+A key goes into the usual login headers. Words after the address name another
+place, and there may be several:
+
+| After the address | The key goes |
+|---|---|
+| `header:NAME` | into that header |
+| `query:NAME` | into that parameter: `?NAME=KEY` |
+| `path:/TEXT` | into the path, right after exactly `/TEXT` and up to the next `/`. With `path:/bot`, `/botKEY/send` works; for `/hook/KEY` write `path:/hook/` |
+
+A web address with a secret inside needs no line either: a Slack, Discord or
+Teams webhook, a Sentry DSN, `https://user:password@host/?token=...`. The agent
+gets the same address with stand-ins in the secret parts. Short words, numbers
+and version names in it count as not secret, and the launch names those that stay
+readable beside a hidden part. If one is a secret after all
+(`https://app:PASSWORD@host/hook/letmein`), name the text before it:
+
+```ini
+bind = HOOK_URL = https://host path:/hook/
+```
+
+The same line without `path:` says that you have looked. An address with
+nothing secret-looking in it is given to the agent as it is, and the launch says
+so.
+
+**Private keys that sign web tokens.** The key file of a Google service account
+(its JSON in any variable, or the file's path in
+`GOOGLE_APPLICATION_CREDENTIALS`) and a GitHub App's key
+(`GITHUB_APP_PRIVATE_KEY`, or any variable with
+`bind = NAME = https://api.github.com`) stay with the gate too. The agent gets a
+private key of its own, in the same form. The gate signs again what a program
+signs with it, and the access token that Google or GitHub answers with becomes a
+stand-in as well. A key file named by its path must be readable by the gate's
+account only. Not possible: Google's ID tokens, and Google libraries that use
+gRPC, because the gate does not speak HTTP/2 (many have a REST option).
+
+`va doctor` lists each variable and where its key may go, Harness by Harness:
+the answer to "what can this agent reach?". For Manifests your account cannot
+read, `sudo vaulted-agent secrets which` gives the same. A key with no known
+service gets a stand-in that works nowhere, and the launch says so.
+
+A Refs file may stay closed to other accounts, and `setup gate` lets the gate's
+group read it. An agent cannot choose a closed file with `-m`, because it may
+hold keys. A plain value in a closed file counts as a possible secret unless
+`open =` names it.
+
+A PostgreSQL user on RDS or Aurora that logs in with IAM has no password. Bind
+the AWS secret with the region, and the gate makes a login token for each
+connection. The agent finds the database under `PGHOST`, `PGPORT` and so on:
+
+```ini
+bind = AWS_SECRET_ACCESS_KEY = postgres://app@db1.x.eu-west-1.rds.amazonaws.com:5432/app?iam=eu-west-1
+ca = /etc/vaulted-agent/rds.pem for *.rds.amazonaws.com
+```
+
+**Private certificate authorities.** Whoever runs a CA that the gate trusts could
+pose as any service that CA counts for, and collect its key. So say how far it goes:
+
+| Line in `gate.conf` | Counts for |
+|---|---|
+| `ca = PATH for db.internal, *.corp.example` | those hosts, when the gate connects. The agent's own programs do not trust it, because a file of roots cannot be limited to some hosts |
+| `ca = PATH` | every host except the public services the gate knows by itself (`api.openai.com`, `github.com`, `*.amazonaws.com`, ...) |
+| `ca = PATH for *` | every host. Needed behind a company proxy that opens TLS |
+
+The file must be unwritable by the agent's account, like `gate.conf`.
+
+**Which account agents run as.** It must not be able to become root without a
+password, so passwordless `sudo` and the `docker`, `lxd`, `libvirt` and `disk`
+groups are refused, at set-up and at each launch. Your own account with
+password-protected `sudo` is accepted, with one thing to know: an agent running
+as you could wait for you to type that password. Do not type it in the agent's
+terminal, or give agents an account of their own, which rules this out:
+
+```bash
+sudo vaulted-agent setup gate --agent-user va-agent   # created if missing
+```
+
+**Commands that need the vault token** run as root now, because your account
+can no longer read it: `sudo vaulted-agent secrets validate`, `refresh`,
+`secrets which`, `setup <backend> --set-token`, and `edit-manifest` for a file
+that holds keys. Run without `sudo`, they print the exact command.
+`sudo -u va-gate -H vaulted-agent secrets validate` checks as the gate itself.
+That matters for `pass`, whose store and GPG key must be in the gate account's
+home.
+
+**Calls that hand out keys** are refused at the services the gate knows, such as
+creating a token or reading stored variables, also through GraphQL. For AWS the
+list is made from Amazon's own descriptions of its services, so it also covers calls
+such as `ec2 create-key-pair` and `apigateway create-api-key`. Calls that list or
+describe things are answered unless a secret is really among them, for example the
+password of an Amplify app or the shared key of a VPN. For services that are newer
+than the list, an AWS reply is cut off where a `SecretAccessKey` or a session,
+access, refresh or bearer token begins. Objects in S3 are left alone.
+For Google, GitHub and some 35 other services the list was made from their own
+descriptions and official packages. It also covers calls that put a login of the
+agent's own on the account, such as adding an SSH key, and batch calls whose parts the
+gate does not read. So a few commands do not work: `vercel env pull`,
+`doctl databases`, and the `gcloud compute` commands that use Google's `/batch`.
+At GitHub, GitLab, Slack, Stripe and others whose keys begin in a known way (`ghs_`,
+`xoxb-`), a JSON reply is also held back if a field in it holds a new one.
+`allow_key_making = HOST` lets all of these through.
+
+**PostgreSQL passwords must be long and random, or `open`.** The server keeps a form
+of each password. A short password can be guessed from it, and one stored as md5
+logs in as it is. SQL reaches that form in ways the gate cannot see (a view, a
+function, a table with a copy), so the gate cannot prove that an agent does not get
+it. It therefore refuses every login whose password has fewer than 16 characters or
+is stored as md5, whatever the user may read, and the launch says so. It also refuses
+the other logins of the launch at that server, as one of them could read it. The same
+server means the same address after resolving names, whatever the port, and all
+addresses of this machine are one. So a throwaway database on `localhost` closes
+the tunnel to production on the next port, until its password is long or `open`. There
+are two ways out:
+
+- Give the user a random password of 16 characters or more, with
+  `password_encryption = 'scram-sha-256'`. With PgBouncer in front, set its
+  `auth_type = scram-sha-256` as well: under `md5` the gate cannot tell the two apart.
+- If the password is no secret, as with `postgres/postgres` on your own machine, add
+  `open = PGPASSWORD` to `gate.conf`. The agent then gets it as it is and connects
+  directly, with `PGHOST` and so on filled in from the `bind =` line if there is one.
+
+The gate does not notice one server behind two addresses: a tunnel, a container's own
+address beside its published port, a pooler on another machine, a replica. Nor does it
+notice a long password stored as md5 while its own address is down. A login that is let
+in could then read the stored form of a short or md5 one. With a long random password
+under `scram-sha-256` for every database login the agent uses, that form is of no use.
+
+Whatever looks like a stored password (`md5` and 32 hex digits, or a SCRAM verifier)
+is also masked in every reply. If your own tables hold such text, it reads as stars,
+in a dump too.
+
+A PostgreSQL **replication** connection (`pg_basebackup`, a replica, change data
+capture) is refused whatever the password, because it can copy the whole server.
+Run those without the gate.
+
+The gate refuses every MySQL or MariaDB password of fewer than 16 characters that it
+holds, whatever the login may read, and says so at launch. While it holds one, it also
+refuses the other MySQL and MariaDB logins to the same server, because they could read
+the stored form. The same server means the same address after resolving names, whatever
+the port.
+
+**What it does not do.** It stops theft, not misuse: while it runs, an agent can
+ask a service for anything its key allows. Every process of the agent's account
+can start a session for any Harness on the machine, and can use the stand-ins and
+the ssh socket of any session that is running. So a Harness with fewer keys does
+not hold back an agent while another one runs under the same account. A job that outlives its
+agent (`nohup`) loses its keys when the agent ends. With `auth_mode = prompt`
+the token passes through a process of the agent's account, before the agent
+starts. A key exported in your shell's start-up files is outside all of this.
+The design is in [docs/adr/0007-the-gate.md](docs/adr/0007-the-gate.md).
 
 ## Seven, actually
 

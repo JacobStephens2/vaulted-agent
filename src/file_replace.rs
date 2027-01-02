@@ -24,9 +24,13 @@ pub enum Perms {
     /// The replaced file's mode (`& 0o7777`) and, best effort, its owner and
     /// group. A new file gets `0644`.
     Keep,
-    /// This mode and, when given, this group, applied even when the bytes are
-    /// unchanged.
-    Exact { mode: u32, gid: Option<u32> },
+    /// This mode and, when given, this owner and group, applied even when the
+    /// bytes are unchanged.
+    Exact {
+        mode: u32,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    },
 }
 
 /// Replace `path` with `bytes` under `perms`. Creates the parent directory.
@@ -34,9 +38,9 @@ pub fn replace(path: &Path, bytes: &[u8], perms: Perms) -> io::Result<()> {
     let target = resolve(path);
     let existing = fs::metadata(&target).ok();
     if existing.is_some() && fs::read(&target).is_ok_and(|cur| cur == bytes) {
-        if let Perms::Exact { mode, gid } = perms {
-            if gid.is_some() {
-                std::os::unix::fs::chown(&target, None, gid)?;
+        if let Perms::Exact { mode, uid, gid } = perms {
+            if uid.or(gid).is_some() {
+                std::os::unix::fs::chown(&target, uid, gid)?;
             }
             fs::set_permissions(&target, fs::Permissions::from_mode(mode))?;
         }
@@ -55,9 +59,9 @@ pub fn replace(path: &Path, bytes: &[u8], perms: Perms) -> io::Result<()> {
             }
             None => 0o644,
         },
-        Perms::Exact { mode, gid } => {
-            if gid.is_some() {
-                std::os::unix::fs::chown(tmp.path(), None, gid)?;
+        Perms::Exact { mode, uid, gid } => {
+            if uid.or(gid).is_some() {
+                std::os::unix::fs::chown(tmp.path(), uid, gid)?;
             }
             mode
         }
@@ -209,6 +213,7 @@ mod tests {
         let ino = fs::metadata(&p).unwrap().ino();
         let exact = Perms::Exact {
             mode: 0o640,
+            uid: None,
             gid: None,
         };
         replace(&p, b"T=x\n", exact).unwrap();
@@ -274,6 +279,7 @@ mod tests {
         let p = dir.path().join("bws.env");
         let exact = Perms::Exact {
             mode: 0o640,
+            uid: None,
             gid: Some(gid),
         };
         replace(&p, b"T=x\n", exact).unwrap();

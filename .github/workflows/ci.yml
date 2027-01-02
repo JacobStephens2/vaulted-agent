@@ -25,3 +25,29 @@ jobs:
         run: cargo test --locked
       - name: Release build
         run: cargo build --release --locked
+
+  # Real accounts, a real sudo rule and real launches, so on a machine of its own.
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --locked
+      - name: ACL tools
+        run: sudo apt-get install -y acl
+      # Everyone may write there on these runners, and setup refuses that.
+      - name: Close /usr/local/bin to other accounts
+        run: sudo chown root /usr/local /usr/local/bin && sudo chmod go-w /usr/local /usr/local/bin
+      - name: Gate end to end
+        run: sudo tests/gate_e2e.sh target/debug/vaulted-agent
+
+  # The proof of src/gate/proved.rs; see proof/README.md.
+  proof:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Nix, to fetch the pinned checker
+        run: sudo apt-get update && sudo apt-get install -y nix-bin
+      - name: Check the proof
+        run: proof/check.sh

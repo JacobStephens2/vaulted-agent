@@ -50,6 +50,8 @@ vaulted-agent version   # expect 0.4.27 (git stamp may appear in parentheses)
 | **Manager token** | Vault SA token (`op.env` / `bws.env` or prompt) - used only to resolve, then dropped |
 | **Token capture** | `setup`-only: obtain a manager token (TTY paste, or piped stdin under `--set-token`), verify it live, then write the token file. Never on the launch path |
 | **Service user** | Optional OS account; launcher re-execs via `sudo -u` so the agent runs as that user |
+| **Gate** | With `gate_user` set, a second account that holds the keys for the length of one launch. You get **stand-ins** |
+| **Stand-in** | A value that looks like the key and works only through the gate, towards the service it belongs to |
 | **Conductor link** | `*-conductor` → fixed harness; no `-H` / `-m` override |
 
 ## Machine layout (defaults)
@@ -60,6 +62,7 @@ vaulted-agent version   # expect 0.4.27 (git stamp may appear in parentheses)
 | `/etc/vaulted-agent/harnesses.d/*.conf` | Harnesses |
 | `/etc/vaulted-agent/manifests/*` | Refs / manifests |
 | `/etc/vaulted-agent/op.env` | `OP_SERVICE_ACCOUNT_TOKEN=…` when `auth_mode=file` (often `0640` root:service_user) |
+| `/etc/vaulted-agent/gate.conf` | Where each key may go (`bind`, `open`, `known_host`, ...); no secrets |
 | `/etc/vaulted-agent/bws.env` | `BWS_ACCESS_TOKEN=…` when `auth_mode=file` |
 
 Override root: `VAULTED_AGENT_CONFIG_DIR` (does **not** cross the privilege hop;
@@ -85,6 +88,7 @@ elevated launches always read the machine config dir).
 | Interactive install-time config | `va setup` (the installer asks its own questions, then calls `auth-mode`, `setup <backend> --wire-only` and `setup <backend> --set-token`) |
 | Wire day-one Harnesses to a Backend, no token | `sudo va setup bitwarden --wire-only` (also `onepassword`, `pass`; `sops` records `default_backend` only). Asks no questions and never touches the token |
 | Store / rotate the manager token | `printf %s "$TOKEN" \| sudo va setup bitwarden --set-token` |
+| Keep keys away from agents | `sudo va setup gate [--agent-user NAME] [--gate-user NAME] [--yes]`; back with `sudo va setup gate --off` |
 | Replace the installed launcher binary | `va update` (latest GitHub release) / `va update v0.4.27` |
 | Uninstall | `sudo va uninstall` |
 
@@ -130,6 +134,24 @@ already agree on a Backend and Manifest gives new Harnesses that binding, not
 day-one. Updaters
 through v0.4.23 replace only the binary: after upgrading from one of those,
 run `va update --sync-harnesses` (or `va update` again) with the new binary.
+
+### The gate
+
+If `defaults.conf` has `gate_user`, the credentials in your environment are
+**stand-ins**. Use them as you would the keys: `curl`, `gh`, SDKs, `psql`,
+`redis-cli` and `ssh` work through the proxy settings and addresses you were
+given.
+
+- Do not unset `HTTPS_PROXY` or the CA variables, and do not turn off TLS checks.
+  A stand-in sent any other way is an invalid key.
+- A stand-in works only at the service its key is bound to. A 401 elsewhere is
+  not a reason to look for the key. Ask the operator to add
+  `bind = NAME = https://host` to `gate.conf`.
+- Do not look for the real key. You cannot read it, and trying looks like theft.
+- Stand-ins end with the session, so do not save them, and expect a `nohup` job
+  to lose them.
+- Commands that need the vault token print the `sudo` command the operator has
+  to run. Do not ask for the sudo password.
 
 ### Prompt auth
 
@@ -282,6 +304,14 @@ Interpret carefully:
 
 | Symptom | Meaning |
 |---------|---------|
+| `the gate did not start as …` | The line above it is the reason. If it mentions sudo: `sudo vaulted-agent setup gate` |
+| `the account … is as good as root` | Passwordless sudo, or a group such as `docker`. Take it away, or `sudo vaulted-agent setup gate --agent-user va-agent` |
+| `refused, because the database password X …` | The password is under 16 characters, or in PostgreSQL stored as md5. The gate refuses it whatever the login may read, because SQL can reach the stored form by paths it cannot see; it also refuses the other logins at that server. For the operator: a long random password (in PostgreSQL with `scram-sha-256`; with PgBouncer set its `auth_type = scram-sha-256` too), or `open = X` in `gate.conf` if it is no secret (a local test database). Then start the agent again |
+| `refused, because a replication connection can copy the whole server …` | `pg_basebackup`, replicas and change data capture do not go through the gate. The operator runs them without it |
+| `no known service for X` | The key has nowhere to go: add `bind = X = https://host` to `gate.conf`, or `open = X` if it is not a secret |
+| `… is closed to other accounts, so as a manifest chosen with -m …` | An agent cannot pick a closed file. Name it in a Harness, or `chmod 644` it if it holds references only |
+| `the gate account cannot read …` | `sudo vaulted-agent setup gate` gives it access |
+| `gate: … can be changed by …` / `… other accounts may read it` | Ownership or mode has drifted. `sudo vaulted-agent setup gate` repairs it |
 | `op.env: missing` | File really absent (or not a file) |
 | `op.env: unreadable` (`… exists but cannot be read as …`) | Present but EACCES - often need `service_user` or group/ACL, **not** a paste of the vault SA token |
 | `op.env: malformed` / `… is malformed (line N: …)` | The token file is there but a line does not parse, so it holds no usable token. Launches fail closed (no paste prompt), `setup` refuses it and `doctor` counts it as an error. Not a permissions fault: rewrite it with `printf %s "$TOKEN" \| sudo va setup <backend> --set-token` |

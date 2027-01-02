@@ -52,6 +52,9 @@ pub struct Defaults {
     /// The Backend a Harness or Extra manifest without one uses.
     pub default_backend: Backend,
     pub service_user: Option<String>,
+    /// The account that holds the keys (ADR 0007). Set, every launch is gated.
+    /// No env override: the caller must not be able to turn the gate off.
+    pub gate_user: Option<String>,
     /// Whether `run` may execute while a Service user is configured.
     pub allow_run: bool,
     /// Every `extra_manifest =` value as written, in file order. Inventory
@@ -66,6 +69,7 @@ impl Default for Defaults {
             auth_mode: AuthMode::File,
             default_backend: Backend::OnePassword,
             service_user: None,
+            gate_user: None,
             allow_run: false,
             extra_manifests: Vec::new(),
         }
@@ -93,6 +97,7 @@ impl Defaults {
         let mut auth_mode = None;
         let mut default_backend = None;
         let mut service_user = None;
+        let mut gate_user = None;
         let mut allow_run = None;
         let mut extra_manifests = Vec::new();
         for line in conf.lines() {
@@ -119,6 +124,9 @@ impl Defaults {
                 }
                 "service_user" if service_user.is_none() => {
                     service_user = Some(value.to_string());
+                }
+                "gate_user" if gate_user.is_none() => {
+                    gate_user = Some(value.to_string());
                 }
                 "allow_run" if allow_run.is_none() => {
                     allow_run = Some(match value {
@@ -152,6 +160,7 @@ impl Defaults {
             auth_mode: auth_mode.unwrap_or(builtin.auth_mode),
             default_backend,
             service_user,
+            gate_user,
             allow_run: allow_run.unwrap_or(builtin.allow_run),
             extra_manifests,
         })
@@ -212,6 +221,7 @@ mod tests {
                 auth_mode: AuthMode::Prompt,
                 default_backend: Backend::Bitwarden,
                 service_user: Some("conductor".into()),
+                gate_user: None,
                 allow_run: true,
                 extra_manifests: vec!["/srv/a.env".into()],
             }

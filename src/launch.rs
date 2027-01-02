@@ -2,18 +2,22 @@
 //! hop. Select and check one Backend and Manifest, resolve Secret values, drop
 //! Manager tokens, preflight the Workdir, then build and hand off the Launch plan.
 
+use std::collections::HashMap;
 use std::env;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
-use crate::auth::{TokenCache, TokenSource};
+use crate::auth::{TokenCache, TokenKind, TokenRoute, TokenSource};
 use crate::backend::{self, ResolveInput};
 use crate::config::{Backend, Harness, Paths};
 use crate::defaults::Defaults;
 use crate::env_scrub::{parent_env_snapshot, MANAGER_TOKEN_VARS};
 use crate::error::{Error, Result};
+use crate::gate::account;
+use crate::gate::client::{self, Want};
 use crate::inventory::Binding;
 use crate::launch_plan::{self, LaunchCommand, LaunchFacts, LaunchPlan};
+use crate::secret::SecretValue;
 use crate::workdir::{self, CallerContext};
 
 /// How to hand off to the agent process.
@@ -35,6 +39,8 @@ impl HandoffMode {
 
 struct SelectedLaunch<'a> {
     binding: Binding,
+    /// What to ask the gate for, when the machine has one.
+    want: Want<'a>,
     command: LaunchCommand,
     workdir: Option<&'a str>,
     extra_args: &'a [String],
@@ -126,6 +132,10 @@ pub fn named(
         prompt_auth,
         SelectedLaunch {
             binding,
+            want: Want::Harness {
+                name,
+                manifest: manifest_override,
+            },
             command: LaunchCommand {
                 argv: harness.command,
                 bin_dir: harness.bin_dir,
@@ -210,12 +220,17 @@ pub fn run(paths: &Paths, args: &[String], prompt_auth: bool) -> Result<()> {
     }
     let manifest = manifest.ok_or_else(|| Error::Message("run: need -m/--manifest".into()))?;
     let binding = select_binding(paths, &defaults, backend, ManifestRequest::Named(manifest))?;
+    let backend_name = binding.backend.as_str();
     execute(
         paths,
         &defaults,
         prompt_auth,
         SelectedLaunch {
             binding,
+            want: Want::Run {
+                manifest,
+                backend: backend_name,
+            },
             command: LaunchCommand {
                 argv: command.to_vec(),
                 ..LaunchCommand::default()
@@ -230,10 +245,16 @@ fn execute(
     paths: &Paths,
     defaults: &Defaults,
     prompt_auth: bool,
-    launch: SelectedLaunch<'_>,
+    mut launch: SelectedLaunch<'_>,
 ) -> Result<()> {
     let service_user = defaults.service_user.as_deref();
     let token_source = TokenSource::from_configured_mode(defaults.auth_mode, prompt_auth);
+    if let Some(gate_user) = defaults.gate_user.as_deref() {
+        let secrets = through_gate(paths, defaults, gate_user, token_source, &launch)?;
+        // The gate has applied them; its answer already names every variable.
+        launch.command.aliases.clear();
+        return hand_over(launch, service_user, secrets);
+    }
     let resolved = backend::resolve_with(
         ResolveInput::Launch(&launch.binding),
         paths,
@@ -275,6 +296,71 @@ fn execute(
         }
     };
 
+    hand_over(launch, service_user, secrets)
+}
+
+/// Ask the gate account for a session (ADR 0007). What comes back are stand-ins
+/// and loopback addresses; no key and no Manager token on disk is ever within
+/// this account's reach. A token typed at the prompt is the one exception: it
+/// passes through on its way to the gate, before any agent runs.
+fn through_gate(
+    paths: &Paths,
+    defaults: &Defaults,
+    gate_user: &str,
+    source: TokenSource,
+    launch: &SelectedLaunch<'_>,
+) -> Result<HashMap<String, SecretValue>> {
+    let kind = match launch.binding.backend {
+        Backend::Bitwarden => Some(TokenKind::Bws),
+        Backend::OnePassword => Some(TokenKind::Op),
+        _ => None,
+    };
+    if let Some(k) = kind.filter(|k| env::var(k.env_var()).is_ok_and(|v| !v.is_empty())) {
+        eprintln!(
+            "vaulted-agent: WARNING: {} is exported in this shell, where every program of \
+             this account can read it, the agent included. The gate has its own copy: \
+             unset {0} and rotate it.",
+            k.env_var()
+        );
+    }
+    let typed = match kind {
+        // Anything but the token file is this side's to ask for: the gate has
+        // no terminal, and its environment starts empty.
+        Some(k)
+            if source.route(env::var(k.env_var()).is_ok_and(|v| !v.is_empty()))
+                != TokenRoute::File =>
+        {
+            // Not typed for an account that is refused anyway.
+            account::check_agent_account(gate_user)?;
+            // Agents launched earlier may be running as this account.
+            account::close_memory();
+            let mut tokens =
+                TokenCache::for_launch(paths, source, defaults.service_user.as_deref());
+            Some((k.env_var(), tokens.get(k)?.clone()))
+        }
+        _ => None,
+    };
+    // sudo is most of the time a launch takes, so the check runs beside the
+    // gate's start. What the gate answers is of use only if both succeed.
+    std::thread::scope(|s| {
+        let fit = s.spawn(|| account::check_agent_account(gate_user));
+        let answer = client::open(
+            gate_user,
+            &launch.want,
+            typed.as_ref().map(|(var, t)| (*var, t.expose())),
+        );
+        fit.join()
+            .map_err(|_| Error::Message("cannot check the agent's account".into()))??;
+        client::accept(answer?)
+    })
+}
+
+/// Workdir, plan, and the handoff to the agent.
+fn hand_over(
+    launch: SelectedLaunch<'_>,
+    service_user: Option<&str>,
+    secrets: HashMap<String, SecretValue>,
+) -> Result<()> {
     // The resolver's cache has dropped the token it loaded. Clear the
     // manager-token vars from the launcher process env too.
     // Residual plaintext in this process's heap is out of scope for the threat

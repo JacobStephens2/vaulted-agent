@@ -13,7 +13,6 @@ use std::env;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::config::expand_home;
 use crate::error::{Error, Result};
@@ -248,12 +247,12 @@ fn audit_paths(raw: Option<&str>, ctx: &CallerContext) -> Vec<PathBuf> {
 /// false-negative a `setfacl …:x` fix (issue #56).
 #[cfg(unix)]
 fn is_traversable(path: &Path) -> bool {
-    // `test -x` follows the same search rules as path resolution.
-    Command::new("test")
-        .arg("-x")
-        .arg(path)
-        .status()
-        .is_ok_and(|s| s.success())
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: a valid C string that outlives the call.
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
 }
 
 #[cfg(not(unix))]

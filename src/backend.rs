@@ -308,7 +308,7 @@ fn resolve_onepassword(
             },
         }));
     }
-    let raw = parse_dotenv_keys(&String::from_utf8_lossy(&out.stdout))?;
+    let raw = parse_resolved("op inject", &String::from_utf8_lossy(&out.stdout))?;
     Ok(secret_values(raw))
 }
 
@@ -324,8 +324,21 @@ fn resolve_pass(checked: CheckedManifest<'_>) -> Result<HashMap<String, SecretVa
     Ok(out)
 }
 
+/// Parse text that holds secret values. A fault is named by its line only: the
+/// parser's own message can quote part of a secret.
+fn parse_resolved(source: &str, text: &str) -> Result<HashMap<String, String>> {
+    if let Some(fault) = crate::manifest_entry::parse(text).faults.first() {
+        return Err(Error::Message(format!(
+            "{source}: line {} of the output is not KEY=value. \
+             A value of several lines needs double quotes around it",
+            fault.line
+        )));
+    }
+    parse_dotenv_keys(text)
+}
+
 fn check_decrypted_dotenv(text: &str) -> Result<HashMap<String, String>> {
-    let values = parse_dotenv_keys(text)?;
+    let values = parse_resolved("sops", text)?;
     // Fail closed on clear misconfiguration only — not on legitimate secret values
     // that happen to contain substrings like "REPLACE".
     for (var, val) in &values {

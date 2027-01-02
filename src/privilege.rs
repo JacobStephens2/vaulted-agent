@@ -40,14 +40,68 @@ pub fn current_user() -> String {
         .arg("-un")
         .output()
         .ok()
-        .and_then(|o| {
-            if o.status.success() {
-                Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
-            } else {
-                None
-            }
-        })
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default()
+}
+
+/// [`current_user`] without starting a program, for the way to a launch.
+pub fn launch_user() -> String {
+    // SAFETY: no arguments, cannot fail.
+    account(Who::Uid(unsafe { libc::geteuid() })).map_or_else(current_user, |a| a.name)
+}
+
+/// What the account database says about one account.
+pub struct Account {
+    pub name: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub home: String,
+}
+
+pub enum Who<'a> {
+    Uid(u32),
+    Name(&'a str),
+}
+
+/// Ask the C library, which is much cheaper than a run of `id`. `None` is not
+/// a final answer: the static release build knows `/etc/passwd` only, not a
+/// directory server's accounts, so callers go on to ask `id` or `getent`.
+pub fn account(who: Who<'_>) -> Option<Account> {
+    use std::ffi::{CStr, CString};
+    let mut buf = vec![0 as libc::c_char; 1 << 16];
+    // SAFETY: an all-zero passwd is valid, being integers and null pointers.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found = std::ptr::null_mut();
+    // SAFETY: every pointer is valid for the call, and `buf` has the length given.
+    let failed = unsafe {
+        match who {
+            Who::Uid(uid) => {
+                libc::getpwuid_r(uid, &mut entry, buf.as_mut_ptr(), buf.len(), &mut found)
+            }
+            Who::Name(name) => {
+                let name = CString::new(name).ok()?;
+                libc::getpwnam_r(
+                    name.as_ptr(),
+                    &mut entry,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut found,
+                )
+            }
+        }
+    };
+    if failed != 0 || found.is_null() || entry.pw_name.is_null() || entry.pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: a found entry's strings are in `buf`, which is still there.
+    let text = |p| unsafe { CStr::from_ptr(p) }.to_str().ok().map(String::from);
+    Some(Account {
+        name: text(entry.pw_name)?,
+        uid: entry.pw_uid,
+        gid: entry.pw_gid,
+        home: text(entry.pw_dir)?,
+    })
 }
 
 /// Where the launcher is installed: `VAULTED_AGENT_BIN_DIR`, else
@@ -62,6 +116,10 @@ pub fn bin_dir() -> PathBuf {
 /// absolute. `getent passwd` on Linux, `dscl` on macOS. The account name is
 /// passed as an argument, never interpolated into a shell command.
 pub fn account_home(user: &str) -> Option<PathBuf> {
+    if let Some(a) = account(Who::Name(user)) {
+        let home = PathBuf::from(a.home);
+        return home.is_absolute().then_some(home);
+    }
     let output = if cfg!(target_os = "macos") {
         Command::new("dscl")
             .args([".", "-read", &format!("/Users/{user}"), "NFSHomeDirectory"])
@@ -90,7 +148,7 @@ impl ReexecFacts {
     /// Fails when `defaults.conf` does not load: skipping the hop would run
     /// the agent as the caller.
     pub fn from_runtime(paths: &Paths, argv0: &str, orig_argv: &[String]) -> Result<Self> {
-        let current_user = current_user();
+        let current_user = launch_user();
         let service_user = Defaults::load(paths)?.service_user;
         let caller_cwd = env::var("VAULTED_AGENT_CALLER_CWD").unwrap_or_else(|_| {
             env::current_dir()

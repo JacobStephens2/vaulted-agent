@@ -1,3 +1,27 @@
+# Migration: the gate (unreleased)
+
+**Opt-in.** Nothing changes until `sudo vaulted-agent setup gate` sets
+`gate_user` in `defaults.conf`. From then on:
+
+- **Every launch is gated.** Agents get stand-ins in place of keys. A key whose
+  service is not known works nowhere until `gate.conf` names it, and the launch
+  says which. `va doctor` lists them beforehand.
+- **`op.env`, `bws.env`, `age.key` and Manifests that hold values** belong to the
+  gate account, mode `0600`. Commands that need them run as root
+  (`sudo vaulted-agent secrets validate`, `refresh`, `secrets which`, ...), and
+  print that command when run without it. Scripts and timers that run them as
+  the service account must change.
+- **`-m` and `run -m`** reach only files in the Manifest directory, and Manifests
+  and Extra manifests that are already configured. A Refs file chosen that way
+  must be readable by everyone (`0644`). A Harness's own Manifest may be closed:
+  `setup gate` makes it `root:va-gate 0640`.
+- **`pass`** needs its store and GPG key in the gate account's home. Vault
+  programs must be in a system directory such as `/usr/local/bin`.
+- **An account with passwordless sudo, or in a group such as `docker`**, cannot
+  run agents. `--agent-user NAME` creates one that can.
+
+`sudo vaulted-agent setup gate --off` puts file ownership and `service_user` back.
+
 # Migration: a Bitwarden reference with a newline is rejected (v0.4.27)
 
 **Behaviour change.** A Bitwarden reference containing a newline or a carriage

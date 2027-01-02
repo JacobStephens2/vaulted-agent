@@ -116,7 +116,7 @@ fn setup_backend(name: &str) -> Result<Backend> {
     match Backend::parse_loose(name) {
         Some(be) if be != Backend::Plainfile => Ok(be),
         _ => Err(Error::Message(format!(
-            "setup: unknown backend '{name}' (want bitwarden, onepassword, pass, sops)"
+            "setup: unknown backend '{name}' (want bitwarden, onepassword, pass, sops, or gate)"
         ))),
     }
 }
