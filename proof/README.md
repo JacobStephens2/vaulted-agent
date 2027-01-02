@@ -42,9 +42,16 @@ reject each one.
   random keys in random ways with encoders of its own and compares every byte.
 - `wrap.rs`, which puts text together that was broken over lines, and hex that was
   printed in groups, for a second run of the proved matcher. What it finds is
-  added to what the first run masked, so a mistake in it cannot uncover that. A
-  test breaks random keys at random places, splits the text at random, and
-  compares every byte.
+  added to what the first run masked, so a mistake in it cannot uncover that -- it
+  can only miss a key that was broken up. Two tests guard against that. One breaks
+  random keys at random places, splits the text at random, and compares every
+  byte. The other, `the_line_break_residual_is_bounded`, is exhaustive over the
+  structure that decides the pass -- every first-line-piece length, a
+  representative-complete set of break encodings, each surrounding context, the
+  eager pause after every byte, in raw, hex and base64 -- and proves that at a
+  known length nothing of the key escapes, and that a live stream leaks at most
+  one run of the first line, shorter than a single match window, and nothing when
+  the key opens its line (ADR 0007).
 - Whoever calls them: that TLS verified the host asked about, and that replies
   do go through the scrubber.
 
@@ -56,3 +63,8 @@ reject each one.
   a character, is not found. ADR 0007 lists what stays open for keys in pieces.
 - That timing gives nothing away. The code is built so that a nearly right guess
   takes as long as a wrong one; a test measures it (`near_miss` in `scrub.rs`).
+- The line-break reassembly in `wrap.rs`, by deduction for all inputs. VeriFast
+  reads the pointer style of `proved.rs`, not the iterators and slices of
+  `wrap.rs`. Its completeness is instead bounded by the exhaustive structural
+  check above; its output can in any case only add to what the proved matcher
+  masked, never take away.

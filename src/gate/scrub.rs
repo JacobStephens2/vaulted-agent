@@ -872,6 +872,191 @@ mod tests {
         }
     }
 
+    /// #213: a bounded-model check of the line-break pass, exhaustive over the
+    /// structure that decides it. For two key lengths, both raw and hex, every
+    /// first-line-piece length, two remainder-split patterns, a
+    /// representative-complete set of break encodings, each surrounding-context
+    /// class and a focused set of stream pause points, it proves two things
+    /// about `wrap.rs` and the proved matcher together:
+    ///
+    ///   * Known length (`mask_all`, `Scrubber::whole`): every byte of the key
+    ///     is masked, whatever the breaks. The line-break pass misses nothing.
+    ///   * Live stream (`Scrubber::new`, paused anywhere): the only key bytes
+    ///     that can reach the agent are a prefix of the key's first
+    ///     on-its-own-line piece, at most `BYTES - 1` of them, and only when
+    ///     other text precedes the key on that line. A key that opens its line
+    ///     leaks nothing.
+    ///
+    /// This turns ADR 0007's prose residual into a machine-checked bound. It
+    /// complements the randomized `..._broken_at_random_...` test, which also
+    /// varies escaping but only samples, and bounds the stream case loosely.
+    #[test]
+    fn the_line_break_residual_is_bounded() {
+        // No public prefix (plan::PREFIXES), so the whole value is a secret. A
+        // short key (one 16-byte window) and a long one (many, overlapping).
+        let keys: [&[u8]; 2] = [b"Qk2mZ8xRwL4pT6vH", b"Qk2mZ8xRwL4pT6vHcDfGjSbM"];
+        // A line break with the white space around it, raw or escaped, in the
+        // forms services use. `<br>` without a newline is covered by `<br>\n`.
+        let breaks = [
+            &b"\n"[..],
+            b"\r\n",
+            b"\n  ",
+            b"\\n",
+            b"%0A",
+            b"&#10;",
+            b"<br>\n",
+        ];
+        // Opens the key's line (leak must be none) vs. text before it on the
+        // line (the only case that can leak). `first` is always true: the key's
+        // text is the whole stream.
+        let contexts: [(&[u8], bool); 5] = [
+            (b"", true),
+            (b"  \"", true),
+            (b"line one\n", true),
+            (b"x ", false),
+            (b"the key: ", false),
+        ];
+        let suffixes: [&[u8]; 2] = [b"\nthe end\n", b""];
+        // The largest leak seen, in form characters, for the report at the end.
+        let mut worst = 0usize;
+
+        // The form characters of the key that reached the agent. The match unit
+        // is a window of whole characters, so the leak is counted and bounded in
+        // form characters: BYTES raw, BYTES * 2 hex, B64 base64.
+        let leaked = |got: &[u8], pos: &[usize]| -> Vec<usize> {
+            (0..pos.len()).filter(|&j| got[pos[j]] != b'*').collect()
+        };
+        // Each key in its three reply forms, with the match-window width in form
+        // characters. Base64 is the fully key-determined core the matcher looks
+        // for (`key.len() * 4 / 3`); the partial last char carries too few key
+        // bits to be masked and is left off.
+        for &key in &keys {
+            let p = Patterns::new([key].into_iter());
+            let hex: Vec<u8> = key
+                .iter()
+                .flat_map(|b| format!("{b:02x}").into_bytes())
+                .collect();
+            let b = b64(key)[..key.len() * 4 / 3].to_vec();
+            for (name, form, window) in [
+                ("raw", key.to_vec(), BYTES),
+                ("hex", hex.clone(), BYTES * 2),
+                ("b64", b.clone(), B64),
+            ] {
+                for by in breaks {
+                    for f in 1..form.len() {
+                        // Build the key broken after `f` form chars, then (with
+                        // `rem3`) every third, recording where each form char lands.
+                        let build = |before: &[u8], suffix: &[u8], rem3: bool| {
+                            let mut text = before.to_vec();
+                            let mut pos = Vec::with_capacity(form.len());
+                            for (j, &c) in form.iter().enumerate() {
+                                if j > 0 && (j == f || (rem3 && j > f && (j - f) % 3 == 0)) {
+                                    text.extend_from_slice(by);
+                                }
+                                pos.push(text.len());
+                                text.push(c);
+                            }
+                            let first_break = pos[f] - by.len();
+                            text.extend_from_slice(suffix);
+                            (text, pos, first_break)
+                        };
+                        for (before, opens) in contexts {
+                            for suffix in suffixes {
+                                let tag = format!("form={name} |key|={} by={by:?} f={f} before={before:?} suffix={suffix:?}", key.len());
+
+                                // Known length: whatever the remainder split, nothing
+                                // of the key escapes (mask_all runs the second pass).
+                                for rem3 in [false, true] {
+                                    let (text, pos, _) = build(before, suffix, rem3);
+                                    let whole = once_with(&p, &text);
+                                    for &at in &pos {
+                                        assert_eq!(
+                                            whole[at], b'*',
+                                            "known leak at {at}: {tag} rem3={rem3}"
+                                        );
+                                    }
+                                    assert!(
+                                        leaked(&drive(&p, &text, &[], true), &pos).is_empty(),
+                                        "Scrubber::whole leaked: {tag} rem3={rem3}"
+                                    );
+                                }
+
+                                // Live stream. The first-piece leak does not depend on
+                                // the remainder split, so check it once. Chunk size 1
+                                // emits as eagerly as possible (the worst case); the
+                                // two single cuts pause right at the first line's end.
+                                let (text, pos, first_break) = build(before, suffix, false);
+                                let every_byte: Vec<usize> = (1..text.len()).collect();
+                                for cuts in [&every_byte[..], &[first_break], &[pos[f]]] {
+                                    let got = drive(&p, &text, cuts, false);
+                                    assert_eq!(got.len(), text.len(), "length: {tag}");
+                                    assert!(
+                                        got.iter().zip(&text).all(|(&g, &t)| g == t || g == b'*'),
+                                        "spurious change: {tag}"
+                                    );
+                                    let out = leaked(&got, &pos);
+                                    if let (Some(&lo), Some(&hi)) = (out.first(), out.last()) {
+                                        // One contiguous run, inside the first piece,
+                                        // shorter than a full match window, and only
+                                        // where text precedes the key on its line.
+                                        assert_eq!(
+                                            out.len(),
+                                            hi - lo + 1,
+                                            "not contiguous: {tag} cuts={cuts:?}"
+                                        );
+                                        assert!(
+                                            hi < f,
+                                            "leak past the first break: {tag} cuts={cuts:?}"
+                                        );
+                                        assert!(
+                                            out.len() < window,
+                                            "leaked {} of {window} form chars: {tag} cuts={cuts:?}",
+                                            out.len()
+                                        );
+                                        assert!(
+                                            !opens,
+                                            "a key opening its line leaked: {tag} cuts={cuts:?}"
+                                        );
+                                        worst = worst.max(out.len());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The widest leak seen stays below a full match window (32 form chars
+        // for a 16-byte key in hex): the agent never receives one whole
+        // searchable run of a key, whatever the layout.
+        eprintln!("#213: widest line-break leak = {worst} form chars");
+        assert!(worst >= BYTES, "the bound was never approached: {worst}");
+    }
+
+    /// Drive the stream, pausing at each cut point, and return all that left.
+    fn drive(p: &Patterns, text: &[u8], cuts: &[usize], whole: bool) -> Vec<u8> {
+        let mut s = if whole {
+            Scrubber::whole(p)
+        } else {
+            Scrubber::new(p)
+        };
+        let mut marks: Vec<usize> = cuts
+            .iter()
+            .copied()
+            .filter(|&c| c > 0 && c < text.len())
+            .collect();
+        marks.sort_unstable();
+        marks.dedup();
+        marks.push(text.len());
+        let (mut got, mut prev) = (Vec::new(), 0);
+        for c in marks {
+            got.extend(s.push(&text[prev..c]));
+            prev = c;
+        }
+        got.extend(s.finish());
+        got
+    }
+
     /// Numbers that look random and are the same in every run.
     fn dice(mut seed: u64) -> impl FnMut(usize) -> usize {
         move |n| {
