@@ -188,6 +188,18 @@ Of a key that is broken into pieces of fewer than 16 characters, these stay open
   within one chunk or one message, or on a line that is nothing but the key: there
   the gate waits.
 
+This last case is the whole of the line-break residual, and an exhaustive check
+pins it. `the_line_break_residual_is_bounded` (in `scrub.rs`) enumerates every
+first-line-piece length, a representative-complete set of break encodings, each
+surrounding-context class and, for the stream, the eager pause after every byte,
+in the raw, hex and base64 forms. It proves that at a known length the line-break
+pass masks the key in full, and that a live stream leaks at most one contiguous
+run of the first line, always shorter than a single match window (fewer than 16
+key characters; at most 31 of the 32 a 16-byte key takes in hex), and nothing at
+all when the key opens its line. The encoding matcher it feeds is proved for all
+inputs by VeriFast (`proof/`); this check bounds the reassembly around it over
+that structural domain.
+
 **The account is the boundary, not the Harness.** Two sessions of one account can
 use each other's stand-ins and ssh socket: the system shows each process the
 environment of the others, and `/proc/net/unix` lists every socket. A random socket
