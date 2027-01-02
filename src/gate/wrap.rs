@@ -351,12 +351,90 @@ impl Text<'_> {
         }
     }
 
+    /// The length of a line break or blank at `p`, raw or escaped, found
+    /// without `space` so that `esc_char` does not recurse. Zero if none. It
+    /// mirrors the white-space arms of `space`, including the `\n`/`\r`/`\t`
+    /// letter escapes that `first` reports by their letter, not their value.
+    fn break_len(&self, p: usize) -> usize {
+        let rest = match self.b.get(p) {
+            None => return 0,
+            Some(b' ' | b'\t' | b'\r' | b'\n' | 0) => return 1,
+            Some(b'<') => {
+                return TAGS
+                    .iter()
+                    .find(|t| self.b[p..].starts_with(t))
+                    .map_or(0, |t| t.len());
+            }
+            Some(b'\\' | b'%' | b'&') => &self.b[p..],
+            Some(_) => return 0,
+        };
+        // SAFETY: `first` reads no further than `rest`.
+        let one = unsafe { proved::first(rest.as_ptr(), rest.len(), 0) };
+        let (n, c) = (one / 256, (one % 256) as u8);
+        match c {
+            b' ' | b'\t' | b'\r' | b'\n' if n > 0 => n,
+            b'n' | b'r' | b't' if rest[0] == b'\\' && n > 1 => n,
+            _ => 0,
+        }
+    }
+
+    /// From `p`, past any line breaks or blanks, to the next other byte.
+    fn past_breaks(&self, mut p: usize) -> usize {
+        loop {
+            let n = self.break_len(p);
+            if n == 0 {
+                return p;
+            }
+            p += n;
+        }
+    }
+
+    /// Does the backslash at `i` begin a `\u` or `\x` escape, even when it is
+    /// split over lines? Such a backslash is part of a key, like the `%` of a
+    /// `%2F`, not a line continuation, so it must stay in the run.
+    fn esc_char(&self, i: usize) -> bool {
+        let mut p = self.past_breaks(i + 1);
+        let digits = match self.b.get(p) {
+            Some(b'u') => 4,
+            Some(b'x') => 2,
+            _ => return false,
+        };
+        p += 1;
+        let mut val = 0u32;
+        for _ in 0..digits {
+            p = self.past_breaks(p);
+            match self.b.get(p).and_then(|c| (*c as char).to_digit(16)) {
+                Some(d) => {
+                    val = val * 16 + d;
+                    p += 1;
+                }
+                None => return false,
+            }
+        }
+        // A `\u`/`\x` whose value is white space (e.g. `\u000a`) is a line break,
+        // not key content, so leave it for `space` to resolve.
+        !matches!(val, 0x00 | 0x09 | 0x0A | 0x0D | 0x20)
+    }
+
+    /// A NUL at `i` that pairs with a key byte is a UTF-16 half, so it is part
+    /// of the key, not white space.
+    fn half(&self, i: usize) -> bool {
+        self.b
+            .get(self.past_breaks(i + 1))
+            .is_some_and(|c| c.is_ascii_graphic())
+    }
+
     /// White space that begins with an escape at `i`: how long it is, and which.
     fn space(&self, i: usize) -> Option<(usize, u8)> {
         let rest = &self.b[i..];
         if rest[0] == b'<' {
             let tag = TAGS.iter().find(|t| rest.starts_with(t))?;
             return Some((tag.len(), b'<'));
+        }
+        // A `\u`/`\x` escape broken over lines, or a NUL that is a UTF-16 half,
+        // is part of a key, not white space.
+        if rest[0] == b'\\' && self.esc_char(i) || rest[0] == 0 && self.half(i) {
+            return None;
         }
         // SAFETY: `first` reads no further than `rest`.
         let one = unsafe { proved::first(rest.as_ptr(), rest.len(), 0) };
@@ -381,7 +459,7 @@ impl Text<'_> {
                 return Is::Unknown;
             }
             let found = match b.get(at) {
-                Some(0) => Some((1, b' ')),
+                Some(0) if !self.half(at) => Some((1, b' ')),
                 Some(&c) if blank(c) || line_end(&c) => Some((1, c)),
                 Some(b':' | b'-') if hex => Some((1, b' ')),
                 Some(_) if escaped => self.space(at),
