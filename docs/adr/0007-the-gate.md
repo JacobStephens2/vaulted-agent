@@ -262,4 +262,8 @@ call them (checked with 6.2 and 7.0).
   read the token file, or start its own resolver.
 - **Network-level redirection (iptables, a network namespace)**: needs root per
   launch and has no equivalent on macOS. Programs that ignore the proxy settings
-  reach the service with a stand-in, which fails closed.
+  reach the service with a stand-in, which fails closed - the call fails, no key
+  leaks. Most clients honor `HTTPS_PROXY` and the CA variables; Python `aiohttp`
+  is the known one that does not, unless the code passes
+  `ClientSession(trust_env=True)`. AGENTS.md tells the agent to make its client
+  honor the proxy, or to route the call through one that does.

@@ -144,6 +144,15 @@ given.
 
 - Do not unset `HTTPS_PROXY` or the CA variables, and do not turn off TLS checks.
   A stand-in sent any other way is an invalid key.
+- Make your HTTP client honor `HTTPS_PROXY` and the CA variables. One that
+  ignores them sends the stand-in straight to the service, which fails closed
+  (the stand-in is not a key) - the call fails, nothing leaks. `curl`, `gh`,
+  `git`, `requests`, `httpx`, `urllib`, `boto3` and Node (the launcher sets
+  `NODE_USE_ENV_PROXY`) pick the proxy up on their own. Python `aiohttp` is the
+  known exception: it ignores the proxy in the environment unless you pass
+  `aiohttp.ClientSession(trust_env=True)` (the CA it already takes from
+  `SSL_CERT_FILE`). If a client cannot be made to honor the proxy, run that call
+  through one that can rather than look for the key.
 - A stand-in works only at the service its key is bound to. A 401 elsewhere is
   not a reason to look for the key. Ask the operator to add
   `bind = NAME = https://host` to `gate.conf`.
