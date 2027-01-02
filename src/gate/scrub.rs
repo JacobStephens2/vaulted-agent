@@ -724,6 +724,42 @@ mod tests {
         assert!(!b.iter().any(u8::is_ascii_alphanumeric), "{lines}");
     }
 
+    /// Each byte of `s` written as the escape `how`, per `escape()`.
+    fn all_escaped(s: &str, how: usize) -> String {
+        s.bytes().map(|c| escape(c, how)).collect()
+    }
+
+    // KNOWN LEAK, tracked in #213: a key written as `\uXXXX`, `\xXX` or UTF-16
+    // AND broken over lines is not re-stitched, so it reaches the agent
+    // unmasked. The contiguous encoded key, and the raw key broken over lines,
+    // are each masked; only the combination falls through, because `\`+newline is
+    // read as a line continuation rather than the start of a split escape. The
+    // fix belongs in wrap.rs run reassembly and must be re-checked by the
+    // VeriFast proof and the reply-scrubber fuzzer before it ships.
+    #[test]
+    #[ignore = "known leak, see #213: escaped keys broken over lines are not re-stitched yet"]
+    fn a_key_escaped_and_then_broken_over_lines_is_masked() {
+        let p = pat();
+        let key = std::str::from_utf8(&KEY[3..]).unwrap();
+        // 3,4: \uXXXX  6,7: \xXX  15: UTF-16 (a zero then the byte).
+        for how in [3usize, 4, 6, 7, 15] {
+            let enc = all_escaped(key, how);
+            for by in ["\n", "\r\n", "\r", " \n ", "\r\n ", "\\n"] {
+                for n in [1usize, 2, 3, 6] {
+                    let written = broken_up(&enc, n, by);
+                    let mut b = format!("{{\"key\": \"{written}\", \"more\": 1}}").into_bytes();
+                    p.mask_all(&mut b);
+                    let want = format!("{{\"key\": \"{}\", \"more\": 1}}", but_for(&written, by));
+                    assert_eq!(
+                        String::from_utf8_lossy(&b),
+                        want,
+                        "how={how} by={by:?} n={n}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_header_that_is_folded_keeps_its_line_ends() {
         let key = std::str::from_utf8(&KEY[3..]).unwrap();
